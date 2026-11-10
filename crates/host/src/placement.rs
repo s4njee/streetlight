@@ -3,9 +3,16 @@
 //! KWin opens a new window on the active screen, which at the start of a
 //! stream is the PC's own (Steam Big Picture opened on the main monitor,
 //! not the stream's). While a stream runs an app, a KWin script sends every
-//! new normal window to the stream's output, keeping full screen if the
-//! window had it, and sends it back there if it goes full screen elsewhere
-//! (games pick a monitor of their own). Only windows that open during the
+//! new normal window to the stream's output (KWin keeps a full-screen
+//! window full screen on the new output), and sends it back there if it
+//! goes full screen elsewhere (games pick a monitor of their own), but
+//! only twice: a game that keeps returning to its monitor is left there.
+//! Moving it back and forth made Final Fantasy VII Remake rebuild its
+//! swapchain over and over until the PC ran out of memory and froze, and
+//! an earlier version also toggled full screen off and on after each move,
+//! which such a game answers by going full screen on its monitor again.
+//! Every move is logged as a KWin warning (`journalctl --user -t
+//! kwin_wayland | grep streetlight`). Only windows that open during the
 //! stream are touched; the script is unloaded when the stream ends.
 //! Loaded through KWin's scripting D-Bus API with `busctl`.
 
@@ -34,19 +41,35 @@ fn script(output: &str) -> String {
     format!(
         r#"// Streetlight: windows opened during an app stream go to its monitor
 const NAME = {name};
+// Times a window is brought back after going full screen elsewhere
+const RETURNS = 2;
+const returned = {{}};
 function target() {{ return workspace.screens.find(o => o.name === NAME); }}
-function place(w) {{
+function log(w, what) {{
+    console.warn(`streetlight: ${{what}}: "${{w.caption}}" (${{w.resourceClass}}) from ${{w.output ? w.output.name : "?"}}, full screen ${{w.fullScreen}}`);
+}}
+function place(w, why) {{
     const t = target();
     if (!t || !w || !w.normalWindow || w.output === t) return;
-    const full = w.fullScreen;
+    log(w, why);
     workspace.sendClientToScreen(w, t);
-    if (full) {{ w.fullScreen = false; w.fullScreen = true; }}
 }}
 workspace.windowAdded.connect(w => {{
-    place(w);
-    // A game going full screen on another monitor comes back
-    w.fullScreenChanged.connect(() => {{ if (w.fullScreen) place(w); }});
+    place(w, "new window to the stream's monitor");
+    // A game going full screen on another monitor comes back, a few times
+    w.fullScreenChanged.connect(() => {{
+        const t = target();
+        if (!w.fullScreen || !t || w.output === t) return;
+        const id = String(w.internalId);
+        returned[id] = (returned[id] || 0) + 1;
+        if (returned[id] > RETURNS) {{
+            if (returned[id] === RETURNS + 1) log(w, "left on its own monitor, it keeps going back");
+            return;
+        }}
+        place(w, "back to the stream's monitor");
+    }});
 }});
+workspace.windowRemoved.connect(w => {{ delete returned[String(w.internalId)]; }});
 "#
     )
 }
@@ -86,5 +109,12 @@ mod tests {
     fn script_quotes_the_output_name() {
         let s = super::script(r#"Virtual-a"b"#);
         assert!(s.contains(r#"const NAME = "Virtual-a\"b";"#));
+    }
+
+    #[test]
+    fn script_never_toggles_full_screen_and_caps_returns() {
+        let s = super::script("Virtual-x");
+        assert!(!s.contains("fullScreen = "), "{s}");
+        assert!(s.contains("const RETURNS = 2;"));
     }
 }
