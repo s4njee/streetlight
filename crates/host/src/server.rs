@@ -528,10 +528,22 @@ async fn input_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
                             }
                         }
                         if let Err(e) = inj.as_mut().unwrap().inject(&ev) { tracing::debug!("inject {ev:?}: {e}"); }
+                        // A press from the client means the stream's monitor should have the focus
+                        if is_press(&ev) { crate::placement::focus(); }
                     }
                 });
             }
         }
+    }
+}
+
+/// A button, key, tap or click going down (not movement)
+fn is_press(ev: &InputEvent) -> bool {
+    match ev {
+        InputEvent::Key { down, .. } | InputEvent::MouseButton { down, .. } => *down,
+        InputEvent::Touch { phase, .. } => matches!(phase, control::TouchPhase::Down),
+        InputEvent::Gamepad(s) => s.buttons != 0 || s.lt > 128 || s.rt > 128,
+        _ => false,
     }
 }
 

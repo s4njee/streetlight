@@ -15,13 +15,32 @@
 //! kwin_wayland | grep streetlight`). Only windows that open during the
 //! stream are touched; the script is unloaded when the stream ends.
 //! Loaded through KWin's scripting D-Bus API with `busctl`.
+//!
+//! The script also registers a shortcut with no key, [`FOCUS`], which the
+//! host invokes through kglobalaccel ([`focus`]) when the client presses
+//! something: the top window on the stream's monitor gets the keyboard
+//! focus back if a window elsewhere took it. A game without focus gets no
+//! controller (Steam Input feeds the focused game only; Final Fantasy VII
+//! got nothing while a desktop app on the PC's monitor had focus), and
+//! keys and clicks would go to the wrong window.
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 const PLUGIN: &str = "streetlight-placement";
+/// The script's shortcut that focuses the stream's monitor
+const FOCUS: &str = "Streetlight: focus the stream";
+/// At most one focus request this often
+const FOCUS_EVERY: Duration = Duration::from_secs(2);
+
+/// A placement script is loaded (one stream at a time)
+static LOADED: AtomicBool = AtomicBool::new(false);
+static LAST_FOCUS: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub struct Placement {
     file: PathBuf,
@@ -38,6 +57,7 @@ fn busctl(args: &[&str]) -> Result<String> {
 fn script(output: &str) -> String {
     // The name as a JS string literal
     let name = serde_json::to_string(output).unwrap_or_else(|_| "\"\"".into());
+    let focus = serde_json::to_string(FOCUS).expect("a str");
     format!(
         r#"// Streetlight: windows opened during an app stream go to its monitor
 const NAME = {name};
@@ -70,6 +90,17 @@ workspace.windowAdded.connect(w => {{
     }});
 }});
 workspace.windowRemoved.connect(w => {{ delete returned[String(w.internalId)]; }});
+// The host's: the stream's monitor gets the focus back when the client
+// presses something and a window elsewhere has it
+registerShortcut({focus}, {focus}, "", () => {{
+    const t = target();
+    const a = workspace.activeWindow;
+    if (!t || (a && a.output === t)) return;
+    const top = workspace.stackingOrder.filter(w => w.output === t && w.normalWindow && !w.minimized).pop();
+    if (!top) return;
+    console.warn(`streetlight: focus to the stream's monitor: "${{top.caption}}" (${{top.resourceClass}}), from "${{a ? a.caption : ""}}"`);
+    workspace.activeWindow = top;
+}});
 "#
     )
 }
@@ -89,13 +120,41 @@ impl Placement {
         let id: i32 = loaded.split_whitespace().nth(1).and_then(|s| s.parse().ok()).context("loadScript's reply")?;
         anyhow::ensure!(id >= 0, "KWin didn't load the placement script");
         busctl(&[&format!("/Scripting/Script{id}"), "org.kde.kwin.Script", "run"])?;
+        LOADED.store(true, Ordering::SeqCst);
         tracing::info!(output, "new windows go to the stream's monitor");
         Ok(Self { file })
     }
 }
 
+/// The client pressed something: focus the stream's monitor if a window
+/// elsewhere has the focus. Returns at once; at most every [`FOCUS_EVERY`],
+/// and nothing without a placement script.
+pub fn focus() {
+    if !LOADED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let mut last = LAST_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < FOCUS_EVERY) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    std::thread::spawn(|| {
+        let out = Command::new("busctl")
+            .args(["--user", "call", "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component", "invokeShortcut", "s", FOCUS])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!("focusing the stream's monitor: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => tracing::warn!("focusing the stream's monitor: {e}"),
+        }
+    });
+}
+
 impl Drop for Placement {
     fn drop(&mut self) {
+        LOADED.store(false, Ordering::SeqCst);
         if let Err(e) = busctl(&["/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", PLUGIN]) {
             tracing::warn!("unloading the placement script: {e:#}");
         }
@@ -116,5 +175,6 @@ mod tests {
         let s = super::script("Virtual-x");
         assert!(!s.contains("fullScreen = "), "{s}");
         assert!(s.contains("const RETURNS = 2;"));
+        assert!(s.contains(r#"registerShortcut("Streetlight: focus the stream""#));
     }
 }
