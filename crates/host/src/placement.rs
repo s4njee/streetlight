@@ -23,11 +23,20 @@
 //! controller (Steam Input feeds the focused game only; Final Fantasy VII
 //! got nothing while a desktop app on the PC's monitor had focus), and
 //! keys and clicks would go to the wrong window.
+//!
+//! The stream's monitor is also made the primary one while the stream
+//! runs ([`Primary`]): Wine games go full screen on the X11 primary
+//! monitor, which Xwayland takes from KWin's output priority (a client
+//! can't set it there), so Forza Horizon went back to DP-3 each time it
+//! went full screen until the cap above left it there. Plasma moves the
+//! primary monitor's panel and desktop with it, so the PC's monitors get
+//! their order back when the stream ends, before its monitor goes (or
+//! KScreen would remember the stream's monitor as the primary one).
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +53,123 @@ static LAST_FOCUS: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub struct Placement {
     file: PathBuf,
+    _primary: Primary,
+}
+
+/// Outputs by priority (the first is the primary), from KScreen's JSON;
+/// disabled outputs (priority 0) left out
+fn parse_priorities(json: &[u8]) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        outputs: Vec<Out>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Out {
+        name: String,
+        #[serde(default)]
+        priority: u32,
+    }
+    let mut outs: Vec<Out> = serde_json::from_slice::<Doc>(json)?.outputs.into_iter().filter(|o| o.priority > 0).collect();
+    outs.sort_by_key(|o| o.priority);
+    Ok(outs.into_iter().map(|o| o.name).collect())
+}
+
+fn priorities() -> Result<Vec<String>> {
+    let out = Command::new("kscreen-doctor").arg("-j").output().context("running kscreen-doctor")?;
+    anyhow::ensure!(out.status.success(), "kscreen-doctor -j: {}", out.status);
+    parse_priorities(&out.stdout)
+}
+
+fn set_priorities(order: &[String]) -> Result<()> {
+    let status = Command::new("kscreen-doctor")
+        .args(order.iter().enumerate().map(|(i, name)| format!("output.{name}.priority.{}", i + 1)))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .context("running kscreen-doctor")?;
+    anyhow::ensure!(status.success(), "kscreen-doctor failed: {status}");
+    Ok(())
+}
+
+/// `order` with `first` moved to the front
+fn with_first(order: &[String], first: &str) -> Vec<String> {
+    std::iter::once(first.to_string()).chain(order.iter().filter(|n| *n != first).cloned()).collect()
+}
+
+/// `before`'s order for the outputs there now, any others after them
+fn restored(before: &[String], now: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = before.iter().filter(|n| now.contains(n)).cloned().collect();
+    order.extend(now.iter().filter(|n| !before.contains(n)).cloned());
+    order
+}
+
+/// The stream's monitor as the primary one until dropped. On a thread of
+/// its own: the output can show up in KScreen after the stream starts, and
+/// KScreen can apply a saved configuration to it a moment later, so it
+/// checks for 10 s and sets it at most 3 times.
+struct Primary {
+    stop: Arc<AtomicBool>,
+    /// The order before the stream, once it was changed
+    before: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+impl Primary {
+    fn start(output: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let before = Arc::new(Mutex::new(None));
+        let (output, stop2, before2) = (output.to_string(), stop.clone(), before.clone());
+        std::thread::spawn(move || {
+            let mut sets = 0;
+            for _ in 0..20 {
+                if stop2.load(Ordering::SeqCst) || sets >= 3 {
+                    return;
+                }
+                match priorities() {
+                    Ok(order) if order.contains(&output) && order[0] != output => {
+                        let mut b = before2.lock().unwrap_or_else(|e| e.into_inner());
+                        // Not after the stream ended, and the first order is the PC's own
+                        if stop2.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        b.get_or_insert_with(|| order.clone());
+                        match set_priorities(&with_first(&order, &output)) {
+                            Ok(()) => {
+                                sets += 1;
+                                tracing::info!(output, was = order[0], "the stream's monitor is the primary one");
+                            }
+                            Err(e) => {
+                                tracing::warn!("making the stream's monitor primary: {e:#}");
+                                return;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("reading monitor priorities: {e:#}");
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        Self { stop, before }
+    }
+}
+
+impl Drop for Primary {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let Some(before) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let result = priorities().and_then(|now| {
+            let order = restored(&before, &now);
+            if order == now { Ok(()) } else { set_priorities(&order) }
+        });
+        match result {
+            Ok(()) => tracing::info!(primary = before[0], "monitor priorities restored"),
+            Err(e) => tracing::warn!("restoring monitor priorities: {e:#}"),
+        }
+    }
 }
 
 fn busctl(args: &[&str]) -> Result<String> {
@@ -122,7 +248,7 @@ impl Placement {
         busctl(&[&format!("/Scripting/Script{id}"), "org.kde.kwin.Script", "run"])?;
         LOADED.store(true, Ordering::SeqCst);
         tracing::info!(output, "new windows go to the stream's monitor");
-        Ok(Self { file })
+        Ok(Self { file, _primary: Primary::start(output) })
     }
 }
 
@@ -176,5 +302,29 @@ mod tests {
         assert!(!s.contains("fullScreen = "), "{s}");
         assert!(s.contains("const RETURNS = 2;"));
         assert!(s.contains(r#"registerShortcut("Streetlight: focus the stream""#));
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn priorities_come_in_order_without_disabled_outputs() {
+        let json = br#"{"outputs":[
+            {"name":"HDMI-A-1","priority":2,"enabled":true},
+            {"name":"Virtual-x","priority":3},
+            {"name":"DP-1","priority":0,"enabled":false},
+            {"name":"DP-3","priority":1}]}"#;
+        assert_eq!(super::parse_priorities(json).unwrap(), names(&["DP-3", "HDMI-A-1", "Virtual-x"]));
+    }
+
+    #[test]
+    fn the_stream_goes_first_and_the_pc_gets_its_order_back() {
+        let before = names(&["DP-3", "HDMI-A-1", "Virtual-x"]);
+        let during = super::with_first(&before, "Virtual-x");
+        assert_eq!(during, names(&["Virtual-x", "DP-3", "HDMI-A-1"]));
+        assert_eq!(super::restored(&before, &during), before);
+        // The stream's monitor already gone, a monitor plugged in meanwhile
+        assert_eq!(super::restored(&before, &names(&["HDMI-A-1", "DP-2", "DP-3"])), names(&["DP-3", "HDMI-A-1", "DP-2"]));
     }
 }
