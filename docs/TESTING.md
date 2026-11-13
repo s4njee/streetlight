@@ -328,6 +328,18 @@ ran on this PC and the user's `settings.json` wasn't touched.
 
 Release build, `cargo test -p streetlight-host` (**21 tests**, 3 new in
 `capture::gamescope`: command quoting, Steam detection, node lookup) pass. Clippy adds
-no warnings in touched files. **Not yet run:** a real stream from the iPad with a
-`"compositor": "gamescope"` app, which needs the installed host restarted with this
-build and an app entry added to the host's settings.
+no warnings in touched files.
+
+**iPad stream (2026-11-12).** The installed host was rebuilt at cef5df5 and given the app
+`{"id": "vkcube-gs", "command": "exec vkcube", "compositor": "gamescope"}`. mpimc on the
+iPad started it at its native **2732×2048@60**, HEVC 20 Mbit/s:
+
+| Check | Result |
+|---|---|
+| Launch | gamescope up and its node (74) found 0.2 s after spawn; BGRx, modifier 0x0 (linear) |
+| Frame rate | 60.0 fps for the whole stream, 0 lost frames, 0 send errors, 1 IDR (the first), RTT 4 ms |
+| PC's screens | KWin's outputs stayed DP-3 only: no virtual output, nothing on the monitor |
+| Input | "keyboard, mouse and touch withheld" logged once; the DualSense connected as gamepad 0 |
+| Stream end | "stopped app 'vkcube-gs' process group", then `pgrep -a gamescope` empty |
+| Host memory | 60 MB RSS during the stream, 54 MB after |
+

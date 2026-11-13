@@ -94,16 +94,16 @@ Write the numbers in TESTING.md. **Stop if** VA can't import gamescope's
 linear buffers on the RX 9070 XT, or libei input doesn't arrive. Then
 this plan changes before any host code does.
 
-**G1 — Host starts gamescope (M). Host side done 2026-11-12** (TESTING.md,
-"gamescope G1"); the iPad stream is still to run. Two choices made while building it:
+**G1 — Host starts gamescope (M). Done 2026-11-12** (TESTING.md,
+"gamescope G1"): vkcube streamed to the iPad at 2732×2048@60. Two choices made while building it:
 gamescope apps always stop with their stream (a headless game left running is out of
 sight), and keyboard, mouse and touch are dropped until G2 rather than sent to the
 desktop. The libei socket lookup moved to G2, which is the first to need it.
 The original story: Section 2A and the config, capture
 and server changes in section 3, with RGB only.
-- [ ] An app with `"compositor": "gamescope"` (vkcube, then an emulator) streams to the iPad at 1440p60. No window appears on the PC's monitors and KWin creates no virtual output.
-- [ ] On stream end, `stop_on_disconnect: true` leaves no gamescope process (`pgrep -a gamescope` is empty). `false` leaves it running, as documented.
-- [ ] Big Picture with Steam not running works. With Steam running, the host refuses with a clear message.
+- [x] An app with `"compositor": "gamescope"` streams to the iPad. vkcube ran at 2732×2048@60 (above the 1440p60 target). No window appeared on the PC's monitors and KWin created no virtual output. An emulator is still to try.
+- [x] On stream end, no gamescope process is left (`pgrep -a gamescope` is empty). Changed from the plan: gamescope apps always stop with the stream, so `false` doesn't apply to them.
+- [ ] Big Picture with Steam not running is still to try. With Steam running, the host refuses with a clear message (checked through `capture-test`).
 
 **G2 — Input through libei (M).** The `InputSink` split. Keyboard, mouse
 and wheel from the iPad and the Linux client reach the game. During the
