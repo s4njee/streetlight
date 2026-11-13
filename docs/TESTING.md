@@ -310,3 +310,24 @@ host was not touched.
 `capture-test` gained `--node ID` (`Source::Node`) for this. The source capture
 timestamp is the receive-time approximation: gamescope's buffers carry no
 `spa_meta_header`. Release build and `cargo test -p streetlight-host` (18 tests) pass.
+
+
+## gamescope G1, host side (2026-11-12)
+
+`capture-test … --gamescope CMD` launches CMD through `capture::gamescope::launch`,
+the same function a gamescope app's stream uses, and captures its node. No client
+ran on this PC and the user's `settings.json` wasn't touched.
+
+| Case | Result |
+|---|---|
+| `--gamescope vkcube`, 1920×1080 | Node found by its client's `pipewire.sec.pid`. BGRx linear, 359 frames in 6 s, 3.6 ms average import + encode. gamescope's group stopped at the end |
+| `--gamescope glxgears`, 2560×1440 (OpenGL through gamescope's Xwayland) | 359 frames in 6 s, 5.6 ms average. The extracted frame shows the gears |
+| `--gamescope "steam steam://open/bigpicture"` with Steam running on the desktop | Refused before anything starts: "quit Steam on the PC first …" |
+| `--gamescope "exit 3"` | "gamescope exited before it started streaming", group stopped |
+| After every case | `pgrep gamescope` empty |
+
+Release build, `cargo test -p streetlight-host` (**21 tests**, 3 new in
+`capture::gamescope`: command quoting, Steam detection, node lookup) pass. Clippy adds
+no warnings in touched files. **Not yet run:** a real stream from the iPad with a
+`"compositor": "gamescope"` app, which needs the installed host restarted with this
+build and an app entry added to the host's settings.

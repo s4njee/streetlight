@@ -10,7 +10,8 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 const USAGE: &str = "usage:
   streetlight-host [serve]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
-  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID]   capture a virtual display (or an existing PipeWire node) to a file";
+  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID | --gamescope CMD]
+                                        capture a virtual display (or a PipeWire node, or CMD in a headless gamescope) to a file";
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -74,9 +75,26 @@ fn capture_test(args: &[String]) -> Result<()> {
     let settings = config::Settings::load();
     let hdr=args.iter().any(|a|a=="--hdr");
     let metadata=if hdr {let m=settings.hdr_metadata.clone().ok_or_else(||anyhow::anyhow!("HDR requires configured mastering metadata"))?;m.validate()?;Some(m)}else{None};
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    // --gamescope CMD: run CMD in a headless gamescope the way an app stream does
+    let gamescope = match arg("--gamescope") {
+        Some(command) => {
+            let app = config::App {
+                id: "capture-test".into(),
+                name: "capture-test".into(),
+                command: Some(command.clone()),
+                stop_on_disconnect: true,
+                compositor: config::Compositor::Gamescope,
+                gamescope_args: vec![],
+            };
+            Some(capture::gamescope::launch(&app, w, h, 60)?)
+        }
+        None => None,
+    };
+    let node = gamescope.as_ref().map(|g| g.node_id).or_else(|| arg("--node")?.parse().ok());
     let mut file = std::fs::File::create(&out)?;
     let cfg = video::VideoConfig {
-        source: match args.iter().position(|a| a == "--node").and_then(|i| args.get(i + 1)?.parse().ok()) {
+        source: match node {
             Some(id) => capture::virtual_output::Source::Node { id },
             None => capture::virtual_output::Source::Virtual { name: "streetlight-test".into(), width: w, height: h, scale: 1.0 },
         },
@@ -111,6 +129,7 @@ fn capture_test(args: &[String]) -> Result<()> {
         }
     }
     drop(pipe);
+    drop(gamescope);
     println!("wrote {out}");
     Ok(())
 }

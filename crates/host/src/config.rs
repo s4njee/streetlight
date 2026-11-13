@@ -37,6 +37,27 @@ pub struct App {
     /// Stop the process group we launched when its stream ends. False preserves detached behavior.
     #[serde(default)]
     pub stop_on_disconnect: bool,
+    /// Where the app runs: on a KWin virtual output (the default) or inside its
+    /// own headless gamescope sized to the stream (docs/GAMESCOPE.md).
+    #[serde(default, skip_serializing_if = "Compositor::is_kwin")]
+    pub compositor: Compositor,
+    /// Extra gamescope flags (e.g. `--framerate-limit 60`, `-F fsr`), before `--`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gamescope_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Compositor {
+    #[default]
+    Kwin,
+    Gamescope,
+}
+
+impl Compositor {
+    pub fn is_kwin(&self) -> bool {
+        *self == Self::Kwin
+    }
 }
 
 impl Default for Settings {
@@ -50,8 +71,8 @@ impl Default for Settings {
             adaptive_bitrate: true,
             hdr_metadata: None,
             apps: vec![
-                App { id: "desktop".into(), name: "Desktop".into(), command: None, stop_on_disconnect: false },
-                App { id: "steam".into(), name: "Steam Big Picture".into(), command: Some("steam steam://open/bigpicture".into()), stop_on_disconnect: false },
+                App { id: "desktop".into(), name: "Desktop".into(), command: None, stop_on_disconnect: false, compositor: Compositor::Kwin, gamescope_args: vec![] },
+                App { id: "steam".into(), name: "Steam Big Picture".into(), command: Some("steam steam://open/bigpicture".into()), stop_on_disconnect: false, compositor: Compositor::Kwin, gamescope_args: vec![] },
             ],
         }
     }

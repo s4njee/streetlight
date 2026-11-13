@@ -224,11 +224,13 @@ async fn put_settings(
     // Keep ordering within duplicate IDs: launch selects the first matching app,
     // so moving/removing a commandless shadow entry can change what gets executed.
     let commands = |settings: &Settings| {
-        let mut by_id = std::collections::BTreeMap::<String, Vec<Option<String>>>::new();
+        // Where it runs counts too: gamescope wraps the command in another program
+        type Launch = (Option<String>, crate::config::Compositor, Vec<String>);
+        let mut by_id = std::collections::BTreeMap::<String, Vec<Launch>>::new();
         for app in &settings.apps {
-            by_id.entry(app.id.clone()).or_default().push(app.command.clone());
+            by_id.entry(app.id.clone()).or_default().push((app.command.clone(), app.compositor, app.gamescope_args.clone()));
         }
-        by_id.retain(|_, commands| commands.iter().any(Option::is_some));
+        by_id.retain(|_, commands| commands.iter().any(|c| c.0.is_some()));
         by_id
     };
     let changed = commands(&current) != commands(&update.settings);

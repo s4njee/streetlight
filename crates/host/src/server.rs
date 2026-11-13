@@ -13,7 +13,7 @@ use streetlight_proto::pair::{self, PairSide};
 use tokio::sync::{oneshot, watch};
 
 use crate::capture::virtual_output::{CursorMode, Source};
-use crate::config::{PairedClient, Settings, Trust};
+use crate::config::{Compositor, PairedClient, Settings, Trust};
 use crate::encode::EncoderConfig;
 use crate::media::{MediaMsg, MediaServer, SessionKeys};
 use crate::video::{VideoConfig, VideoPipeline};
@@ -41,6 +41,10 @@ pub struct Status {
     pub app_id: Option<String>,
     pub app_pid: Option<u32>,
     pub app_running: bool,
+    /// "kwin" or "gamescope": where the app runs
+    pub compositor: Option<String>,
+    /// The PipeWire node of the app's gamescope
+    pub gamescope_node: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -373,12 +377,22 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     impl Drop for StartupMedia<'_> {fn drop(&mut self){if !self.1 {self.0.end();}}}
     let mut startup_media=StartupMedia(&state.media,false);
 
+    // An app in gamescope starts before the video: the video reads its stream
+    let app_cfg = req.app.as_ref().and_then(|id| settings.apps.iter().find(|a| &a.id == id));
+    let gamescope = match app_cfg {
+        Some(a) if a.command.is_some() && a.compositor == Compositor::Gamescope => Some(crate::capture::gamescope::launch(a, w, h, fps)?),
+        _ => None,
+    };
+    let gamescope_node = gamescope.as_ref().map(|g| g.node_id);
     let scale = if d.scale > 0.5 { d.scale as f64 } else { 1.0 };
     let display_name: String = client.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     let display_name = if display_name.is_empty() { "client" } else { &display_name };
     let vname = format!("streetlight-{}-{display_name}", &fingerprint[..12]);
-    let kwin_output = if d.virtual_display { format!("Virtual-{vname}") } else { String::new() };
-    let source = if d.virtual_display {
+    let on_kwin_output = d.virtual_display && gamescope.is_none();
+    let kwin_output = if on_kwin_output { format!("Virtual-{vname}") } else { String::new() };
+    let source = if let Some(id) = gamescope_node {
+        Source::Node { id }
+    } else if d.virtual_display {
         Source::Virtual {
             name: vname.clone(),
             width: (w as f64 / scale).round() as u32,
@@ -388,7 +402,8 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     } else {
         Source::Output { name: None }
     };
-    let cursor_metadata = settings.embed_cursor && caps.cursor_metadata;
+    // gamescope's stream carries no cursor metadata (G5 draws it from input)
+    let cursor_metadata = settings.embed_cursor && caps.cursor_metadata && gamescope.is_none();
     let cfg = VideoConfig {
         source,
         cursor: if cursor_metadata { CursorMode::Metadata } else if settings.embed_cursor { CursorMode::Embedded } else { CursorMode::Hidden },
@@ -428,7 +443,7 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
         }
     };
 
-    let app = req.app.as_ref().and_then(|id| settings.apps.iter().find(|a| &a.id == id));
+    let app = app_cfg;
     // Before the app starts, so its first window is caught
     let placement = match app {
         Some(a) if a.command.is_some() && !kwin_output.is_empty() => match crate::placement::Placement::start(&kwin_output) {
@@ -440,9 +455,10 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
         },
         _ => None,
     };
-    let app = match app {
-        Some(app) => crate::app::RunningApp::launch(app, &kwin_output, w, h)?,
-        None => None,
+    let app = match (gamescope, app) {
+        (Some(g), _) => Some(g.app),
+        (None, Some(app)) => crate::app::RunningApp::launch(app, &kwin_output, w, h)?,
+        (None, None) => None,
     };
     let app_id = app.as_ref().map(|a| a.id.clone());
     let app_pid = app.as_ref().map(|a| a.pid);
@@ -450,7 +466,15 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     // Absolute input needs the new output's place in the desktop layout; it appears asynchronously.
     {
         let target = state.output_target.clone();
-        let gen_ = { let mut t = target.lock().unwrap(); t.generation += 1; t.name = kwin_output.clone(); t.map = None; t.generation };
+        let gen_ = {
+            let mut t = target.lock().unwrap();
+            t.generation += 1;
+            t.name = kwin_output.clone();
+            t.map = None;
+            // Until libei input (GAMESCOPE.md G2): uinput keys and pointer would reach the desktop
+            t.withhold_keyboard_mouse = gamescope_node.is_some();
+            t.generation
+        };
         // Where the output should sit: its logical size at the client's scale
         let logical = ((w as f64 / scale).round() as i32, (h as f64 / scale).round() as i32);
         std::thread::spawn(move || {
@@ -478,7 +502,7 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     *state.status.lock().unwrap() = Status {
         streaming: true,
         client: Some(client),
-        output_name: d.virtual_display.then_some(vname),
+        output_name: on_kwin_output.then_some(vname),
         width: w,
         height: h,
         fps,
@@ -486,6 +510,8 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
         bitrate_kbps: bitrate,
         last_feedback: None,
         app_running: app_pid.is_some(), app_id, app_pid,
+        compositor: app_pid.map(|_| if gamescope_node.is_some() { "gamescope" } else { "kwin" }.to_string()),
+        gamescope_node,
     };
     startup_media.1=true;
     state.notify();

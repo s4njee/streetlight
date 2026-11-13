@@ -18,6 +18,9 @@ pub struct OutputTarget {
     pub name: String,
     pub map: Option<AbsMap>,
     pub generation: u64,
+    /// The stream's app is in gamescope, which can't see uinput keyboards and
+    /// mice (they'd reach the desktop instead): drop them, keep gamepads
+    pub withhold_keyboard_mouse: bool,
 }
 
 pub type SharedTarget = Arc<Mutex<OutputTarget>>;
@@ -32,6 +35,8 @@ pub struct Injector {
     applied_generation: u64,
     map: Option<AbsMap>,
     last_abs: (u16, u16),
+    /// The target generation already logged as withholding keyboard and mouse
+    withheld_generation: u64,
 }
 
 fn syn() -> Ev {
@@ -141,7 +146,7 @@ impl Injector {
             kwin_set(&sys, "pointerAccelerationProfileFlat", "b", "true");
             kwin_set(&sys, "pointerAcceleration", "d", "0");
         }
-        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX) })
+        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), withheld_generation: u64::MAX })
     }
 
     /// Pick up a new stream target: rescale absolute pointer coordinates into the whole
@@ -166,6 +171,16 @@ impl Injector {
     }
 
     pub fn inject(&mut self, ev: &InputEvent) -> Result<()> {
+        if !matches!(ev, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. }) {
+            let t = self.target.lock().unwrap();
+            if t.withhold_keyboard_mouse {
+                if self.withheld_generation != t.generation {
+                    self.withheld_generation = t.generation;
+                    tracing::info!("keyboard, mouse and touch withheld: the app runs in gamescope (gamepads still go through)");
+                }
+                return Ok(());
+            }
+        }
         if matches!(ev, InputEvent::MouseAbs { .. } | InputEvent::Touch { .. }) {
             self.sync_target();
         }

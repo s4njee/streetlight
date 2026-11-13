@@ -94,7 +94,12 @@ Write the numbers in TESTING.md. **Stop if** VA can't import gamescope's
 linear buffers on the RX 9070 XT, or libei input doesn't arrive. Then
 this plan changes before any host code does.
 
-**G1 — Host starts gamescope (M).** Section 2A and the config, capture
+**G1 — Host starts gamescope (M). Host side done 2026-11-12** (TESTING.md,
+"gamescope G1"); the iPad stream is still to run. Two choices made while building it:
+gamescope apps always stop with their stream (a headless game left running is out of
+sight), and keyboard, mouse and touch are dropped until G2 rather than sent to the
+desktop. The libei socket lookup moved to G2, which is the first to need it.
+The original story: Section 2A and the config, capture
 and server changes in section 3, with RGB only.
 - [ ] An app with `"compositor": "gamescope"` (vkcube, then an emulator) streams to the iPad at 1440p60. No window appears on the PC's monitors and KWin creates no virtual output.
 - [ ] On stream end, `stop_on_disconnect: true` leaves no gamescope process (`pgrep -a gamescope` is empty). `false` leaves it running, as documented.

@@ -43,3 +43,26 @@ window rule on the stream's output (System Settings → Window Management → Wi
 Rules, property **Screen**) still works if you prefer fixed placement; the output's
 name (`/api/status.status.output_name`, connector `Virtual-` + name) is stable per
 client certificate and display name. The host never edits Plasma's window rules.
+
+## Apps in gamescope
+
+An app can run inside its own headless gamescope instead of on a KWin virtual
+output (`docs/GAMESCOPE.md`). The game then sees one display, the stream's size and
+refresh rate, and can't open on the PC's monitors:
+
+```json
+{
+  "id": "vkcube",
+  "name": "vkcube (gamescope)",
+  "command": "exec vkcube",
+  "compositor": "gamescope",
+  "gamescope_args": ["--framerate-limit", "60"]
+}
+```
+
+- `compositor` is `"kwin"` (the default; omitted when saved) or `"gamescope"`. `gamescope_args` go before gamescope's `--`. Changing either through the web API needs the same confirmation as changing a command.
+- The host runs `gamescope --backend headless -W <width> -H <height> -r <fps> … -- sh -c '<command>'` in the app's process group, waits up to 10 s for its PipeWire stream, and reads video from it. No KWin output is created and no placement script is loaded. `STREETLIGHT_OUTPUT` is `gamescope`.
+- **gamescope apps always stop when their stream ends**, whatever `stop_on_disconnect` says. A headless gamescope has no screen, so a game left running in it would be out of sight and reach.
+- **Steam:** Steam allows one client per user. If the command starts Steam (`steam …`) while Steam is running on the PC, the host refuses with "quit Steam on the PC first", because Steam would hand the request to the desktop's instance and the game would open there. Steam games with Steam open come in G3.
+- **Input:** gamepads work as usual. Keyboard, mouse and touch from the client are **dropped** for now: a headless gamescope can't see the host's uinput devices, so they would type into the desktop. They return through gamescope's libei socket in G2.
+- `/api/status` shows `compositor` (`gamescope` or `kwin`) and `gamescope_node`.

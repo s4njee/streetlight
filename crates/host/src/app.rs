@@ -17,6 +17,12 @@ impl RunningApp {
         let Some(command) = &app.command else {
             return Ok(None);
         };
+        Self::spawn(app, command, app.stop_on_disconnect, output, width, height).map(Some)
+    }
+
+    /// Runs `command` (not the app's own: gamescope wraps it) in a new process
+    /// group under `app`'s ID, with an explicit stop policy.
+    pub fn spawn(app: &App, command: &str, stop_on_disconnect: bool, output: &str, width: u32, height: u32) -> Result<Self> {
         let child = Command::new("sh")
             .arg("-c")
             .arg(command)
@@ -28,17 +34,8 @@ impl RunningApp {
             .spawn()
             .with_context(|| format!("launch {}", app.name))?;
         let pid = child.id();
-        tracing::info!(
-            "launched app '{}' process group {pid}, stop_on_disconnect={}",
-            app.id,
-            app.stop_on_disconnect
-        );
-        Ok(Some(Self {
-            child: Some(child),
-            stop_on_disconnect: app.stop_on_disconnect,
-            id: app.id.clone(),
-            pid,
-        }))
+        tracing::info!("launched app '{}' process group {pid}, stop_on_disconnect={stop_on_disconnect}", app.id);
+        Ok(Self { child: Some(child), stop_on_disconnect, id: app.id.clone(), pid })
     }
 
     pub fn running(&mut self) -> bool {
@@ -107,6 +104,8 @@ mod tests {
             name: "test".into(),
             command: Some("exec sleep 30".into()),
             stop_on_disconnect: stop,
+            compositor: Default::default(),
+            gamescope_args: vec![],
         }
     }
     #[test]
