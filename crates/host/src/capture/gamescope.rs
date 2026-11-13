@@ -4,9 +4,12 @@
 //! gamescope runs in the app's process group with `exec`, so the group
 //! leader's PID is gamescope's, and its node is the one whose PipeWire
 //! client has that PID (`pipewire.sec.pid`, from the socket's credentials).
+//! Its libei socket (keyboard and mouse, G2) is the listening Unix socket
+//! named `…-ei` among gamescope's own file descriptors.
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -21,9 +24,18 @@ pub const OUTPUT: &str = "gamescope";
 /// How long gamescope gets to start and publish its stream
 const NODE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long its libei socket gets after the stream is up (it's made first)
+const EI_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct Launched {
     pub app: RunningApp,
     pub node_id: u32,
+    /// gamescope's libei socket, for keyboard and mouse; `None` if this
+    /// gamescope has none (built without libei)
+    pub ei_socket: Option<PathBuf>,
+    /// The size the app sees (`-w`/`-h`, else the output's), which libei's
+    /// absolute pointer positions are in
+    pub app_size: (u32, u32),
 }
 
 /// Starts `app` in a headless gamescope of `width`×`height` at `fps` and waits
@@ -40,8 +52,70 @@ pub fn launch(app: &App, width: u32, height: u32, fps: u32) -> Result<Launched> 
     let line = command_line(command, width, height, fps, &app.gamescope_args);
     let mut running = RunningApp::spawn(app, &line, true, OUTPUT, width, height)?;
     let node_id = wait_for_node(&mut running)?;
-    tracing::info!("app '{}' in gamescope {} ({width}x{height}@{fps}), node {node_id}", app.id, running.pid);
-    Ok(Launched { app: running, node_id })
+    let ei_socket = wait_for_ei_socket(running.pid);
+    match &ei_socket {
+        Some(p) => tracing::info!("app '{}' in gamescope {} ({width}x{height}@{fps}), node {node_id}, input {}", app.id, running.pid, p.display()),
+        None => tracing::warn!("app '{}' in gamescope {}: no libei socket found, so keyboard and mouse won't reach it", app.id, running.pid),
+    }
+    let app_size = app_size(&app.gamescope_args, width, height);
+    Ok(Launched { app: running, node_id, ei_socket, app_size })
+}
+
+/// `-w`/`-h` (or `--nested-width`/`--nested-height`) from the extra flags, else the output's size
+pub fn app_size(extra: &[String], width: u32, height: u32) -> (u32, u32) {
+    let flag = |names: [&str; 2]| {
+        extra.iter().enumerate().rev().find_map(|(i, a)| {
+            if names.contains(&a.as_str()) {
+                return extra.get(i + 1)?.parse().ok();
+            }
+            let (k, v) = a.split_once('=')?;
+            names.contains(&k).then(|| v.parse().ok()).flatten()
+        })
+    };
+    (
+        flag(["-w", "--nested-width"]).filter(|&v: &u32| v > 0).unwrap_or(width),
+        flag(["-h", "--nested-height"]).filter(|&v: &u32| v > 0).unwrap_or(height),
+    )
+}
+
+fn wait_for_ei_socket(pid: u32) -> Option<PathBuf> {
+    let deadline = Instant::now() + EI_TIMEOUT;
+    loop {
+        if let Some(p) = ei_socket(pid) {
+            return Some(p);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The listening socket named `…-ei` that process `pid` holds open
+fn ei_socket(pid: u32) -> Option<PathBuf> {
+    let inodes: HashSet<u64> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter_map(|l| l.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+        .collect();
+    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    listening_ei_sockets(&table, &inodes).into_iter().next()
+}
+
+/// From `/proc/net/unix`: listening sockets among `inodes` whose path ends in `-ei`
+fn listening_ei_sockets(table: &str, inodes: &HashSet<u64>) -> Vec<PathBuf> {
+    const LISTENING: &str = "00010000"; // __SO_ACCEPTCON
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            // Num RefCount Protocol Flags Type St Inode Path
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (flags, inode, path) = (f.get(3)?, f.get(6)?.parse::<u64>().ok()?, f.get(7)?);
+            (*flags == LISTENING && inodes.contains(&inode) && path.starts_with('/') && path.ends_with("-ei")).then(|| PathBuf::from(path))
+        })
+        .collect()
 }
 
 /// The shell line: gamescope replaces the shell, and runs the app's own
@@ -149,6 +223,29 @@ mod tests {
         assert!(uses_steam("exec /usr/bin/steam -gamepadui"));
         assert!(!uses_steam("vkcube"));
         assert!(!uses_steam("steam-run ./game"));
+    }
+
+    #[test]
+    fn ei_socket_is_the_listening_one_we_hold() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 01 5001 /run/user/1000/gamescope-0
+0000000000000000: 00000002 00000000 00010000 0001 01 5002 /run/user/1000/gamescope-0-ei
+0000000000000000: 00000003 00000000 00000000 0001 03 5003 /run/user/1000/gamescope-0-ei
+0000000000000000: 00000002 00000000 00010000 0001 01 5004 /run/user/1000/gamescope-1-ei
+0000000000000000: 00000002 00000000 00010000 0001 01 5005 @/tmp/.X11-unix/X1
+";
+        let ours: HashSet<u64> = [5001, 5002, 5003, 5005].into();
+        assert_eq!(listening_ei_sockets(table, &ours), vec![PathBuf::from("/run/user/1000/gamescope-0-ei")]);
+        assert!(listening_ei_sockets(table, &[5001].into()).is_empty());
+    }
+
+    #[test]
+    fn app_size_follows_nested_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(app_size(&[], 2732, 2048), (2732, 2048));
+        assert_eq!(app_size(&a(&["-w", "1920", "-h", "1080", "-F", "fsr"]), 3840, 2160), (1920, 1080));
+        assert_eq!(app_size(&a(&["--nested-width=1280"]), 2560, 1440), (1280, 1440));
+        assert_eq!(app_size(&a(&["-w", "x"]), 800, 600), (800, 600));
     }
 
     #[test]

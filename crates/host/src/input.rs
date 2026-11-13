@@ -1,7 +1,11 @@
 //! Input injection through uinput virtual devices (works under any compositor and
-//! exposes real gamepads to games / Steam Input).
+//! exposes real gamepads to games / Steam Input). An app in gamescope gets its
+//! keyboard and mouse through gamescope's libei server instead ([`ei`]).
+
+pub mod ei;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -19,8 +23,16 @@ pub struct OutputTarget {
     pub map: Option<AbsMap>,
     pub generation: u64,
     /// The stream's app is in gamescope, which can't see uinput keyboards and
-    /// mice (they'd reach the desktop instead): drop them, keep gamepads
-    pub withhold_keyboard_mouse: bool,
+    /// mice (they'd reach the desktop instead). Gamepads still use uinput.
+    pub gamescope: Option<GamescopeInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GamescopeInput {
+    /// Its libei socket; without one, keyboard, mouse and touch are dropped
+    pub ei_socket: Option<PathBuf>,
+    /// The app's size in pixels, which absolute positions are in
+    pub app_size: (u32, u32),
 }
 
 pub type SharedTarget = Arc<Mutex<OutputTarget>>;
@@ -35,8 +47,16 @@ pub struct Injector {
     applied_generation: u64,
     map: Option<AbsMap>,
     last_abs: (u16, u16),
-    /// The target generation already logged as withholding keyboard and mouse
-    withheld_generation: u64,
+    /// Keyboard and mouse for an app in gamescope, for one target generation
+    ei: Option<GamescopeSink>,
+}
+
+/// Where keyboard and mouse go during a gamescope stream
+struct GamescopeSink {
+    generation: u64,
+    sender: Option<ei::EiSender>,
+    translator: ei::Translator,
+    app_size: (u32, u32),
 }
 
 fn syn() -> Ev {
@@ -146,7 +166,7 @@ impl Injector {
             kwin_set(&sys, "pointerAccelerationProfileFlat", "b", "true");
             kwin_set(&sys, "pointerAcceleration", "d", "0");
         }
-        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), withheld_generation: u64::MAX })
+        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None })
     }
 
     /// Pick up a new stream target: rescale absolute pointer coordinates into the whole
@@ -170,16 +190,52 @@ impl Injector {
         }
     }
 
-    pub fn inject(&mut self, ev: &InputEvent) -> Result<()> {
-        if !matches!(ev, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. }) {
+    /// The libei sink for the current target, if its app is in gamescope.
+    /// Connects once per target generation.
+    fn gamescope_sink(&mut self) -> Option<&mut GamescopeSink> {
+        let (generation, gamescope) = {
             let t = self.target.lock().unwrap();
-            if t.withhold_keyboard_mouse {
-                if self.withheld_generation != t.generation {
-                    self.withheld_generation = t.generation;
-                    tracing::info!("keyboard, mouse and touch withheld: the app runs in gamescope (gamepads still go through)");
+            (t.generation, t.gamescope.clone())
+        };
+        let Some(gs) = gamescope else {
+            self.ei = None;
+            return None;
+        };
+        if self.ei.as_ref().is_none_or(|s| s.generation != generation) {
+            self.ei = None;
+            let sender = match &gs.ei_socket {
+                Some(path) => match ei::EiSender::connect(path) {
+                    Ok(s) => {
+                        tracing::info!("keyboard, mouse and touch go to gamescope through {} ({}x{})", path.display(), gs.app_size.0, gs.app_size.1);
+                        Some(s)
+                    }
+                    Err(e) => {
+                        tracing::warn!("keyboard, mouse and touch withheld: {e:#}");
+                        None
+                    }
+                },
+                None => {
+                    tracing::warn!("keyboard, mouse and touch withheld: this gamescope has no libei socket (gamepads still go through)");
+                    None
                 }
-                return Ok(());
+            };
+            self.ei = Some(GamescopeSink { generation, sender, translator: ei::Translator::default(), app_size: gs.app_size });
+        }
+        self.ei.as_mut()
+    }
+
+    pub fn inject(&mut self, ev: &InputEvent) -> Result<()> {
+        if !matches!(ev, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. })
+            && let Some(sink) = self.gamescope_sink()
+        {
+            let evs = sink.translator.translate(ev, sink.app_size);
+            if let Some(sender) = &mut sink.sender
+                && !evs.into_iter().all(|e| sender.send(e))
+            {
+                tracing::warn!("libei connection to gamescope ended; keyboard, mouse and touch withheld");
+                sink.sender = None;
             }
+            return Ok(());
         }
         if matches!(ev, InputEvent::MouseAbs { .. } | InputEvent::Touch { .. }) {
             self.sync_target();

@@ -343,3 +343,26 @@ iPad started it at its native **2732×2048@60**, HEVC 20 Mbit/s:
 | Stream end | "stopped app 'vkcube-gs' process group", then `pgrep -a gamescope` empty |
 | Host memory | 60 MB RSS during the stream, 54 MB after |
 
+## gamescope G2, host side (2026-11-12)
+
+`capture-test … --gamescope CMD --input-test` launches CMD in gamescope as an app
+stream does, then sends a fixed list of client events (`InputEvent`s) through the
+same `Translator` and `EiSender` the stream's injector uses. Nothing went through
+uinput and the running host wasn't touched. `SL_INPUT_DELAY_MS` gives a slow app
+time to open its window first.
+
+| Case | Result |
+|---|---|
+| Socket lookup | `/run/user/1000/gamescope-0-ei`, found 0 s after the node. gamescope's device was ready ("5 interfaces") within about 1 s |
+| X11 logger (G0's `keylog`, a 1920×1080 window) at 1920×1080 | `h` and `i` down/up; absolute move to the middle then left click at **959,539**; relative move of 100,50 then right click at **1059,589**; wheel up as **button 4**, down as **button 5**; a first-finger tap at a quarter of the screen as a left click at **479,269**; a second finger ignored |
+| alacritty (winit, X11) running `stty raw; head -c 2` | The terminal received `hi` |
+| alacritty running `cat`, fullscreen | The stream's last frame shows `hi` echoed |
+| Leaving | Disconnects with `ei_connection.disconnect`; gamescope logs no client error. `pgrep gamescope` empty after every case |
+
+Notes:
+- Frame grabs from these raw HEVC files must pick frames by index. `-sseof` gave a stale frame and made a working echo look broken.
+- gamescope sends a frame only when the picture changes: 6 frames in 5 s for an idle terminal, about 5 a second for one printing the time 5 times a second.
+- alacritty left windowed opens at 1000×690 and gamescope scales it to fit, pillarboxed. Absolute positions would land off target in such a window (APPS.md).
+
+`cargo test -p streetlight-host`: **27 tests** pass, 6 new since G1 (translation,
+socket lookup, `-w`/`-h` parsing). Clippy adds no warnings in the new code.

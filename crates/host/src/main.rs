@@ -1,6 +1,6 @@
 //! streetlight-host: game/desktop streaming server.
 
-use streetlight_host::{capture, config, encode, media, server, video, web};
+use streetlight_host::{capture, config, encode, input, media, server, video, web};
 
 use std::io::Write;
 
@@ -10,8 +10,9 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 const USAGE: &str = "usage:
   streetlight-host [serve]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
-  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID | --gamescope CMD]
-                                        capture a virtual display (or a PipeWire node, or CMD in a headless gamescope) to a file";
+  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID | --gamescope CMD [--input-test]]
+                                        capture a virtual display (or a PipeWire node, or CMD in a headless gamescope) to a file;
+                                        --input-test sends keys, pointer, wheel and a tap to CMD through gamescope's libei";
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -62,6 +63,43 @@ fn advertise(name: &str) -> Option<mdns_sd::ServiceDaemon> {
     d.register(info).ok()?;
     tracing::info!("advertising {MDNS_SERVICE} as '{name}'");
     Some(d)
+}
+
+/// Sends a fixed sequence of client events into `g` through the same libei
+/// path a stream uses: nothing goes through uinput, so nothing reaches the desktop
+fn input_test(g: &capture::gamescope::Launched) -> Result<()> {
+    use streetlight_proto::control::{InputEvent as E, MouseButton, TouchPhase};
+    let path = g.ei_socket.as_ref().ok_or_else(|| anyhow::anyhow!("this gamescope has no libei socket"))?;
+    let mut sender = input::ei::EiSender::connect(path)?;
+    let mut tr = input::ei::Translator::default();
+    let script = [
+        E::Key { code: 35, down: true }, // KEY_H
+        E::Key { code: 35, down: false },
+        E::Key { code: 23, down: true }, // KEY_I
+        E::Key { code: 23, down: false },
+        E::MouseAbs { x: 32768, y: 32768 },
+        E::MouseButton { button: MouseButton::Left, down: true },
+        E::MouseButton { button: MouseButton::Left, down: false },
+        E::MouseMove { dx: 100, dy: 50 },
+        E::MouseButton { button: MouseButton::Right, down: true },
+        E::MouseButton { button: MouseButton::Right, down: false },
+        E::Scroll { dx: 0, dy: 120 }, // a notch up
+        E::Scroll { dx: 0, dy: -120 }, // a notch down
+        E::Touch { id: 0, phase: TouchPhase::Down, x: 16384, y: 16384 },
+        E::Touch { id: 1, phase: TouchPhase::Down, x: 60000, y: 60000 }, // a second finger: ignored
+        E::Touch { id: 0, phase: TouchPhase::Up, x: 16384, y: 16384 },
+        E::Touch { id: 1, phase: TouchPhase::Up, x: 60000, y: 60000 },
+    ];
+    for ev in &script {
+        for e in tr.translate(ev, g.app_size) {
+            if !sender.send(e) {
+                anyhow::bail!("libei connection ended");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("input test: sent {} events to {}", script.len(), path.display());
+    Ok(())
 }
 
 fn capture_test(args: &[String]) -> Result<()> {
@@ -122,6 +160,13 @@ fn capture_test(args: &[String]) -> Result<()> {
             tracing::info!("frame {n}: {} bytes key={} encode={}µs avg={}µs", f.data.len(), f.keyframe, f.encode_us, total_us / n);
         }
     })?;
+    if args.iter().any(|a| a == "--input-test") {
+        let g = gamescope.as_ref().ok_or_else(|| anyhow::anyhow!("--input-test needs --gamescope"))?;
+        // SL_INPUT_DELAY_MS: time for a slow app to open its window first
+        let delay = std::env::var("SL_INPUT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        input_test(g)?;
+    }
     for _ in 0..secs {
         std::thread::sleep(std::time::Duration::from_secs(1));
         if std::env::var_os("SL_TEST_IDR").is_some() {

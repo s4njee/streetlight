@@ -7,7 +7,7 @@ pub mod capture;
 pub mod config;
 pub mod encode;
 mod gpu;
-mod input;
+pub mod input;
 pub mod media;
 mod placement;
 pub mod server;

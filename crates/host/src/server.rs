@@ -384,6 +384,7 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
         _ => None,
     };
     let gamescope_node = gamescope.as_ref().map(|g| g.node_id);
+    let gamescope_input = gamescope.as_ref().map(|g| input::GamescopeInput { ei_socket: g.ei_socket.clone(), app_size: g.app_size });
     let scale = if d.scale > 0.5 { d.scale as f64 } else { 1.0 };
     let display_name: String = client.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     let display_name = if display_name.is_empty() { "client" } else { &display_name };
@@ -471,8 +472,8 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
             t.generation += 1;
             t.name = kwin_output.clone();
             t.map = None;
-            // Until libei input (GAMESCOPE.md G2): uinput keys and pointer would reach the desktop
-            t.withhold_keyboard_mouse = gamescope_node.is_some();
+            // Keyboard and mouse go through gamescope's libei: uinput's would reach the desktop
+            t.gamescope = gamescope_input;
             t.generation
         };
         // Where the output should sit: its logical size at the client's scale

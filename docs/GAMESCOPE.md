@@ -97,7 +97,7 @@ this plan changes before any host code does.
 **G1 — Host starts gamescope (M). Done 2026-11-12** (TESTING.md,
 "gamescope G1"): vkcube streamed to the iPad at 2732×2048@60. Two choices made while building it:
 gamescope apps always stop with their stream (a headless game left running is out of
-sight), and keyboard, mouse and touch are dropped until G2 rather than sent to the
+sight), and keyboard, mouse and touch were dropped until G2 rather than sent to the
 desktop. The libei socket lookup moved to G2, which is the first to need it.
 The original story: Section 2A and the config, capture
 and server changes in section 3, with RGB only.
@@ -105,7 +105,14 @@ and server changes in section 3, with RGB only.
 - [x] On stream end, no gamescope process is left (`pgrep -a gamescope` is empty). Changed from the plan: gamescope apps always stop with the stream, so `false` doesn't apply to them.
 - [ ] Big Picture with Steam not running is still to try. With Steam running, the host refuses with a clear message (checked through `capture-test`).
 
-**G2 — Input through libei (M).** The `InputSink` split. Keyboard, mouse
+**G2 — Input through libei (M). Host side done 2026-11-12** (TESTING.md, "gamescope G2");
+the iPad check is still to run. As built:
+- `capture/gamescope.rs` finds the libei socket as the listening `…-ei` Unix socket among gamescope's own descriptors (`/proc/PID/fd` against `/proc/net/unix`), not from a child's environment: no child needs to exist yet, and the kernel says whose it is.
+- `input/ei.rs`: a `reis` sender on a thread of its own (it answers gamescope's events while no input comes), fed by a channel. The `Injector` sends a gamescope stream's keyboard, mouse, wheel and touch there and keeps uinput for gamepads, rather than a general `InputSink` trait: there's one alternative sink, chosen per stream.
+- gamescope's device has no touch (its EIS code says so), so the first finger is the pointer and left button.
+- Absolute positions are in the focused surface's pixels, so they're mapped to the app's size (`-w`/`-h`, else the output's). Windows smaller than that, which gamescope scales, get taps off target; games fill it.
+
+The original story: the `InputSink` split. Keyboard, mouse
 and wheel from the iPad and the Linux client reach the game. During the
 stream, nothing typed on the client reaches the desktop (checked with a
 focused text field on the desktop). Gamepads behave as before.
