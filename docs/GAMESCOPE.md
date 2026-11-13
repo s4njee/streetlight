@@ -25,7 +25,7 @@ exists.
 | | gamescope (`--backend headless`) | What streetlight does with it |
 |---|---|---|
 | Display | One virtual output of `-W`×`-H` at `-r` Hz; nothing on the PC's screens | Width, height and fps from the client's request, as the KWin output is now |
-| Video | A PipeWire `Video/Source` node named `gamescope`, from the gamescope process. It offers **BGRx** and **NV12** (BT.601/709, limited or full range), as DMA-BUF with the **linear** modifier only (or memfd). It paints on its vblank while a consumer is connected | `capture/pipewire.rs` connects to it by node ID, as to KWin's node. Find the node by `application.process.id` = our gamescope's PID |
+| Video | A PipeWire `Video/Source` node named `gamescope`, from the gamescope process (its client's `pipewire.sec.pid`). It offers **BGRx** and **NV12** (BT.601/709, limited or full range), as DMA-BUF with the **linear** modifier only (or memfd). It paints on its vblank while a consumer is connected | `capture/pipewire.rs` connects to it by node ID, as to KWin's node. Find the node whose client's `pipewire.sec.pid` is our gamescope's PID (checked by the kernel; the node itself carries no PID) |
 | Keyboard and mouse | **No libinput in headless mode**, so uinput keyboards and mice are *not* seen by gamescope. They'd reach KWin and the desktop instead. gamescope runs a libei server (`GamescopeInputServer`, pointer, absolute pointer, keyboard, button and scroll) at `$XDG_RUNTIME_DIR/<wayland-display>-ei`, and exports it to its children as `LIBEI_SOCKET` | A libei sender (`reis`, pure Rust) for keyboard and mouse during gamescope streams. The uinput keyboard and mouse device stays silent then, so no keystroke reaches the desktop |
 | Gamepads | Games read evdev and hidraw directly, whatever the compositor | uinput gamepads unchanged |
 | Cursor | Not painted into the PipeWire frame (only the focus and override windows are), and no cursor metadata | The client draws it from the pointer position the host injected (absolute moves). No shape: an arrow. Fine for Big Picture and pad games; mouse-driven games see their own cursor if they draw one |
@@ -66,7 +66,7 @@ they're actually run, with Steam open.
 - **`config.rs`:** `App.compositor: Compositor { Kwin, Gamescope }`, plus optional `gamescope_args` (extra flags such as `--framerate-limit`, `-F fsr`). Config validation rejects `gamescope` when `gamescope` isn't on `PATH`.
 - **`capture/gamescope.rs` (new):**
   - `Gamescope::start(cmd, w, h, fps)` spawns it, or `attach(pid)` for B.
-  - It waits up to 10 s for the PipeWire node whose `application.process.id` matches, and for the `-ei` socket.
+  - It waits up to 10 s for the PipeWire node whose client's `pipewire.sec.pid` matches, and for the `-ei` socket.
   - It returns a `ScreencastHandle`-like value with `node_id`, the libei socket path and the PID.
   - `virtual_output::Source` grows a `Gamescope` variant, so `video.rs` keeps one path.
 - **`capture/pipewire.rs`:**
@@ -80,7 +80,10 @@ they're actually run, with Steam open.
 
 ## 4. Stories
 
-**G0 — Spike (S).** Install gamescope (`pacman -S gamescope`; the user
+**G0 — Spike (S). Done 2026-11-12, passed** (TESTING.md, "gamescope G0 spike"):
+linear BGRx imports and encodes at 1080p60 (3.5 ms) and 4K60 (11.2 ms), the node is
+matched to its gamescope by `pipewire.sec.pid`, and libei keys and clicks arrive at
+the right pixel. The original steps were: install gamescope (`pacman -S gamescope`; the user
 runs it). By hand:
 - `gamescope --backend headless -W 1920 -H 1080 -r 60 -- vkcube`;
 - `pw-dump` shows the `gamescope` node;

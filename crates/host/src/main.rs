@@ -10,7 +10,7 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 const USAGE: &str = "usage:
   streetlight-host [serve]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
-  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr]   capture a virtual display to a file";
+  streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID]   capture a virtual display (or an existing PipeWire node) to a file";
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -76,7 +76,10 @@ fn capture_test(args: &[String]) -> Result<()> {
     let metadata=if hdr {let m=settings.hdr_metadata.clone().ok_or_else(||anyhow::anyhow!("HDR requires configured mastering metadata"))?;m.validate()?;Some(m)}else{None};
     let mut file = std::fs::File::create(&out)?;
     let cfg = video::VideoConfig {
-        source: capture::virtual_output::Source::Virtual { name: "streetlight-test".into(), width: w, height: h, scale: 1.0 },
+        source: match args.iter().position(|a| a == "--node").and_then(|i| args.get(i + 1)?.parse().ok()) {
+            Some(id) => capture::virtual_output::Source::Node { id },
+            None => capture::virtual_output::Source::Virtual { name: "streetlight-test".into(), width: w, height: h, scale: 1.0 },
+        },
         cursor: capture::virtual_output::CursorMode::Embedded,
         encoder: encode::EncoderConfig {
             codec: Codec::Hevc,

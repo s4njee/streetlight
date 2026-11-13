@@ -52,6 +52,9 @@ pub enum Source {
     Virtual { name: String, width: u32, height: u32, scale: f64 },
     /// Mirror an existing output (first one if `name` is None).
     Output { name: Option<String> },
+    /// A PipeWire node another program already publishes (gamescope's), by ID.
+    /// No Wayland connection: the node lives as long as that program does.
+    Node { id: u32 },
 }
 
 /// Handle to a live screencast. Dropping it closes the stream (and removes the virtual output).
@@ -79,6 +82,9 @@ struct State {
 }
 
 pub fn start(source: Source, cursor: CursorMode) -> Result<ScreencastHandle> {
+    if let Source::Node { id } = source {
+        return Ok(ScreencastHandle { node_id: id, stop: None, thread: None });
+    }
     let (tx, rx) = mpsc::channel::<Result<u32>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let thread = thread::Builder::new().name("wl-screencast".into()).spawn(move || {
@@ -126,6 +132,7 @@ fn run(source: Source, cursor: CursorMode, tx: &mpsc::Sender<Result<u32>>, stop:
                 .ok_or_else(|| anyhow!("output {name:?} not found"))?;
             sc.stream_output(&out, cursor.raw(), &qh, ())
         }
+        Source::Node { .. } => unreachable!("start() returns before connecting for a node"),
     };
 
     while state.node.is_none() && state.failed.is_none() {

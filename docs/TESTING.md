@@ -288,3 +288,25 @@ final input-free Pi NV12/color checks are in P2.md.
 HDR acceptance remains incomplete because the available KWin source rejects the
 required 10-bit capture format. The previous 30-minute Pi soak was a P1 measurement;
 it has not been relabeled as a full P2 soak.
+
+
+## gamescope G0 spike (2026-11-12)
+
+The by-hand spike in [GAMESCOPE.md](GAMESCOPE.md), on this PC (RX 9070 XT, RADV,
+gamescope 3.17.0 from CachyOS). Each gamescope ran headless in its own process group
+and was stopped by that group. Nothing was injected through uinput, and the running
+host was not touched.
+
+| Check | Result |
+|---|---|
+| `gamescope --backend headless -W 1920 -H 1080 -r 60 -- vkcube` | Starts on the 9070 XT with Xwayland on `:2`. Wayland display `gamescope-0`, libei socket `$XDG_RUNTIME_DIR/gamescope-0-ei` |
+| PipeWire node | `Video/Source` node named `gamescope`. Its client carries `pipewire.sec.pid` = gamescope's PID (kernel-checked), so the host can match its own instance |
+| Capture (`capture-test 6 … 1920x1080 --node 86`) | Negotiated **BGRx, modifier 0x0 (linear)**, max 60/1. 358 frames in 6 s. Import + VPP + HEVC encode averaged **3.5 ms**. The extracted frame shows vkcube, pillarboxed 4:3 in 16:9 |
+| Capture at 3840×2160 | Linear BGRx again, 359 frames in 6 s, **11.2 ms** average (11.5–11.8 ms steady), within the 16.7 ms budget at 60 Hz. No KWin-path host encode figure exists to compare with; G1 measures both |
+| Keyboard and mouse through libei (`reis` 0.7.1) into an X11 logger running as gamescope's app | Seat offers pointer, absolute pointer, keyboard, button and scroll. Keys `h` and `i` arrived as down/up pairs. An absolute move to (960, 540) and a left click arrived at **960,540**: libei's coordinates are the output's pixels |
+| uinput keyboard and mouse under headless gamescope | **Not tested on purpose**: per the source, headless gamescope has no libinput, so they would go to the desktop. That's why G2 uses libei |
+| NV12 from gamescope | Not tried. `capture/pipewire.rs` offers RGB only; that's G4 |
+
+`capture-test` gained `--node ID` (`Source::Node`) for this. The source capture
+timestamp is the receive-time approximation: gamescope's buffers carry no
+`spa_meta_header`. Release build and `cargo test -p streetlight-host` (18 tests) pass.
