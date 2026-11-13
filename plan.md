@@ -435,6 +435,10 @@ which output to paste back.
 6. **Multiple apps and app lifecycle.** Track the launched process; stop it or leave it on stream
    end (per-app setting). Add a "Steam Big Picture on the virtual display" recipe: KWin window rules
    to move the window to the virtual output.
+7. **gamescope as a second capture source** (docs/GAMESCOPE.md). App streams run in their own
+   headless gamescope sized to the stream, so the game never sees the PC's monitors and the stream
+   doesn't need KDE. Video over gamescope's PipeWire node (8-bit), keyboard and mouse over its libei
+   socket, gamepads through uinput as now. Stories G0 (a by-hand spike, first) to G5.
 
 ---
 
