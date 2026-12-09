@@ -1,0 +1,82 @@
+package dev.streetlight.android
+
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import org.json.JSONObject
+
+internal enum class VideoCodec(
+    val wire: String, val mime: String, val label: String, val headerBytes: Int,
+    val parameterTypes: List<Int>, val randomAccessTypes: IntRange,
+) {
+    AVC("H264", MediaFormat.MIMETYPE_VIDEO_AVC, "H.264", 1, listOf(7, 8), 5..5),
+    HEVC("Hevc", MediaFormat.MIMETYPE_VIDEO_HEVC, "HEVC", 2, listOf(32, 33, 34), 16..21);
+
+    companion object {
+        fun fromWire(name: String) = entries.firstOrNull { it.wire == name }
+            ?: throw IllegalArgumentException("The host returned an unsupported video codec.")
+    }
+}
+
+internal enum class VideoMode(val width: Int, val height: Int, val fps: Int, val label: String) {
+    STANDARD(1280, 720, 30, "720p · 30 Hz"),
+    SMOOTH(1920, 1080, 60, "1080p · 60 Hz");
+
+    fun bitrate(base: Int) = if (this == SMOOTH) base * 3 / 2 else base
+}
+
+internal data class VideoProfile(val mode: VideoMode, val codec: VideoCodec) {
+    val label get() = "${codec.label} · ${mode.label}"
+
+    fun request(baseKbps: Int) = JSONObject()
+        .put("display", JSONObject().put("width", mode.width).put("height", mode.height)
+            .put("fps", mode.fps).put("scale", 1.0).put("virtual_display", false))
+        .put("codec", codec.wire).put("color", "Sdr709").put("bitrate_kbps", mode.bitrate(baseKbps))
+        .put("fec_percent", 20).put("max_shard_bytes", 1200)
+        .put("pace_mbps", if (mode == VideoMode.SMOOTH) 70 else 40).put("app", JSONObject.NULL)
+
+    fun accepts(info: VideoSpec): Boolean =
+        info.codec == codec && info.width <= mode.width && info.height <= mode.height && info.fps <= mode.fps
+
+    companion object {
+        fun candidates(supported: Set<VideoProfile>, mode: VideoMode, preferHevc: Boolean): List<VideoProfile> {
+            val preferred = if (preferHevc) VideoCodec.HEVC else VideoCodec.AVC
+            val requested = VideoProfile(mode, preferred)
+            val avc = VideoProfile(mode, VideoCodec.AVC)
+            val hevc = VideoProfile(mode, VideoCodec.HEVC)
+            val standardAvc = VideoProfile(VideoMode.STANDARD, VideoCodec.AVC)
+            val standardHevc = VideoProfile(VideoMode.STANDARD, VideoCodec.HEVC)
+            val order = if (requested in supported) listOf(requested, avc, standardAvc)
+                else listOf(avc, hevc, standardAvc)
+            return (if (standardAvc in supported) order else order + standardHevc)
+                .distinct().filter { it in supported }
+        }
+    }
+}
+
+internal object HardwareVideo {
+    fun profiles(): Set<VideoProfile> {
+        val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        return buildSet {
+            for (codec in VideoCodec.entries) for (mode in VideoMode.entries) {
+                if (decoders(codec, mode.width, mode.height, mode.fps, info).isNotEmpty()) add(VideoProfile(mode, codec))
+            }
+        }
+    }
+
+    fun decoders(codec: VideoCodec, width: Int, height: Int, fps: Int,
+                 codecs: Array<MediaCodecInfo> = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos): List<Pair<String, Boolean>> =
+        codecs.mapNotNull { info ->
+            if (info.isEncoder || !info.isHardwareAccelerated || info.isAlias || codec.mime !in info.supportedTypes)
+                return@mapNotNull null
+            val caps = runCatching { info.getCapabilitiesForType(codec.mime) }.getOrNull() ?: return@mapNotNull null
+            if (codec == VideoCodec.HEVC && caps.profileLevels.none { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain })
+                return@mapNotNull null
+            val fits = runCatching { caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true }
+                .getOrDefault(false)
+            if (!fits) return@mapNotNull null
+            info.name to (Build.VERSION.SDK_INT >= 30 &&
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
+        }.sortedByDescending { it.second }
+}

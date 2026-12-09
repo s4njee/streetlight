@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Streetlight</string>
+    <key>CFBundleIdentifier</key><string>dev.streetlight.macos</string>
+    <key>CFBundleDisplayName</key><string>Streetlight</string>
+    <key>CFBundleName</key><string>Streetlight</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>Streetlight finds and connects to remote desktops on your local network.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Streetlight shares the display and optional system audio you choose with a paired viewer.</string>
+    <key>NSBonjourServices</key><array><string>_streetlight._udp</string></array>
+</dict>
+</plist>

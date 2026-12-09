@@ -1,0 +1,708 @@
+import SwiftUI
+import UIKit
+
+private enum Palette {
+    static let canvas = Color(red: 11/255, green: 12/255, blue: 13/255)
+    static let chrome = Color(red: 21/255, green: 24/255, blue: 27/255)
+    static let border = Color(red: 38/255, green: 41/255, blue: 46/255)
+    static let amber = Color(red: 245/255, green: 158/255, blue: 11/255)
+    static let muted = Color(red: 154/255, green: 160/255, blue: 167/255)
+}
+
+struct ViewerRoot: View {
+    @StateObject private var model: ViewerModel
+    @StateObject private var nearby = NearbyHosts()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var addressLineHeight: CGFloat = 24
+    @State private var browse = false
+    @State private var reset = false
+    @State private var editing: SavedViewerHost?
+    @State private var diagnostics: ViewerDiagnostics?
+    @State private var privacy = false
+    @State private var clipboard = false
+    @State private var chat = false
+    @State private var files = false
+    @State private var fullscreen = false
+    @State private var details = false
+    @State private var zoom = ViewerZoomRequest(mode: .fit)
+    @FocusState private var addressFocus: Bool
+
+    private var usesSidebar: Bool { sizeClass == .regular && !typeSize.isAccessibilitySize }
+
+    @MainActor
+    init() {
+        let model = ViewerModel()
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if let flag = args.firstIndex(of: "--prefill-host"), args.indices.contains(flag + 1),
+           let route = ViewerAddress.normalize(args[flag + 1]) {
+            model.address = route
+        }
+        #endif
+        _model = StateObject(wrappedValue: model)
+    }
+
+    var body: some View {
+        Group {
+            if model.phase == .hosts {
+                if usesSidebar {
+                    NavigationSplitView {
+                        directory
+                            .navigationTitle("Streetlight")
+                            .navigationSplitViewColumnWidth(min: 300, ideal: 340)
+                    } detail: {
+                        NavigationStack { manualWorkspace.navigationTitle("Connect") }
+                    }
+                    .navigationSplitViewStyle(.balanced)
+                } else {
+                    NavigationStack {
+                        directory
+                            .navigationTitle("Streetlight")
+                            .toolbar { settings }
+                    }
+                }
+            } else {
+                workspace
+            }
+        }
+        .tint(Palette.amber)
+        .preferredColorScheme(.dark)
+        .task {
+            ViewerFileWorkspace.purgePreviousStaging()
+            model.recordDecoderCapabilities()
+            model.reload()
+        }
+        .onChange(of: model.phase) { _, phase in
+            if phase != .viewing { fullscreen = false; clipboard = false; chat = false; files = false; zoom = ViewerZoomRequest(mode: .fit) }
+            if phase == .hosts { details = false }
+            updateBrowser()
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.setForeground(phase == .active)
+            if phase == .background, model.phase != .hosts { model.disconnect() }
+            updateBrowser()
+        }
+        .confirmationDialog("Reset pairing on this device?", isPresented: $reset, titleVisibility: .visible) {
+            Button("Reset pairing", role: .destructive) { model.resetTrust() }
+        } message: {
+            Text("This removes saved desktops and creates a new viewer identity. You’ll need to pair again.")
+        }
+        .sheet(item: $editing) { entry in
+            HostProfileEditor(host: entry) { alias, address in
+                model.edit(entry, alias: alias, address: address)
+            }
+        }
+        .sheet(item: $diagnostics) { DiagnosticsPreview(report: $0) }
+        .sheet(isPresented: $privacy) { ViewerPrivacy() }
+        .sheet(isPresented: $clipboard, onDismiss: { model.closeClipboard() }) { clipboardSheet }
+        .sheet(isPresented: $chat) { ViewerChatSheet(model: model, dismiss: { chat = false }) }
+        .sheet(isPresented: $files) { ViewerFilesSheet(model: model, dismiss: { files = false }) }
+    }
+
+    private var directory: some View {
+        List {
+            if !usesSidebar {
+                Section("Manual connection") { manual }
+            }
+            Section("Saved desktops") {
+                if model.saved.isEmpty {
+                    Text("Desktops you pair with appear here.").foregroundStyle(Palette.muted)
+                }
+                ForEach(model.saved) { entry in
+                    Button { dial(entry.address, expected: entry.fingerprint) } label: {
+                        hostRow(entry.title, address: entry.address, icon: "desktopcomputer")
+                    }
+                    .swipeActions {
+                        Button("Forget", role: .destructive) { model.forget(entry) }
+                    }
+                    .contextMenu {
+                        Button("Edit saved desktop", systemImage: "pencil") { editing = entry }
+                        Button("Forget desktop", systemImage: "trash", role: .destructive) { model.forget(entry) }
+                    }
+                }
+            }
+            Section("Nearby") { discovery }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Palette.canvas)
+        .toolbar { if usesSidebar { settings } }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let issue = model.issue, !usesSidebar { failure(issue) }
+        }
+    }
+
+    private var manualWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Desktop viewer", systemImage: "rectangle.on.rectangle")
+                        .foregroundStyle(Palette.amber)
+                        .font(.headline)
+                    Text("Connect to a desktop").font(.largeTitle.weight(.semibold))
+                    Text("Choose a saved or nearby desktop, or enter a network address. Sessions open in view-only mode.")
+                        .foregroundStyle(Palette.muted)
+                }
+                manual.padding(18).background(Palette.chrome, in: RoundedRectangle(cornerRadius: 16))
+                if let issue = model.issue { failure(issue) }
+            }
+            .frame(maxWidth: 560, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .background(Palette.canvas)
+    }
+
+    private var manual: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Host address")
+                .font(.subheadline.weight(.medium))
+                .accessibilityHidden(true)
+            TextField("Host address", text: $model.address, prompt: Text("desktop.local"),
+                      axis: typeSize.isAccessibilitySize ? .vertical : .horizontal)
+                .lineLimit(1...4)
+                .accessibilityIdentifier("hostAddress")
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.go)
+                .focused($addressFocus)
+                .onSubmit { dial(model.address) }
+                .onKeyPress(.return) {
+                    dial(model.address)
+                    return .handled
+                }
+                .font(.body)
+                .frame(minHeight: max(44, addressLineHeight))
+                .contentShape(Rectangle())
+            Button { dial(model.address) } label: {
+                Group {
+                    if typeSize.isAccessibilitySize { Text("Connect") }
+                    else { Label("Connect", systemImage: "arrow.right") }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: addressLineHeight + 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .foregroundStyle(Palette.canvas)
+            .disabled(model.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityIdentifier("connectHost")
+            Text("On your first connection, allow Local Network access if iOS asks.")
+                .font(.footnote).foregroundStyle(Palette.muted)
+        }
+    }
+
+    @ViewBuilder private var discovery: some View {
+        if !browse {
+            Text("Streetlight uses Local Network access to find nearby desktops.")
+                .font(.footnote).foregroundStyle(Palette.muted)
+            Button {
+                browse = true
+                updateBrowser()
+            } label: {
+                Group {
+                    if typeSize.isAccessibilitySize { Text("Find nearby desktops") }
+                    else { Label("Find nearby desktops", systemImage: "wifi") }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            switch nearby.status {
+            case .denied:
+                Text("Local Network access is off. Enable it for Streetlight in Settings.")
+                    .foregroundStyle(Palette.muted)
+                Button("Open Settings", systemImage: "gear") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            case .unavailable:
+                Text("Nearby discovery is unavailable. You can still enter an address manually.")
+                Button("Try again") { nearby.stop(); updateBrowser() }
+            case .searching, .idle:
+                ProgressView("Finding nearby desktops")
+            case .browsing:
+                if nearby.entries.isEmpty { Text("No nearby desktops found.").foregroundStyle(Palette.muted) }
+                ForEach(nearby.entries) { entry in
+                    Button { dial(entry.address) } label: {
+                        hostRow(entry.name, address: entry.address, icon: "dot.radiowaves.left.and.right")
+                    }
+                }
+            }
+            Button("Stop discovery") { browse = false; updateBrowser() }
+        }
+    }
+
+    private func updateBrowser() {
+        if browse && phaseAllowsDiscovery && scenePhase == .active { nearby.start() }
+        else { nearby.stop() }
+    }
+
+    private var phaseAllowsDiscovery: Bool { model.phase == .hosts }
+
+    private var settings: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Menu("Settings", systemImage: "gearshape") {
+                Button("Preview diagnostics", systemImage: "doc.text.magnifyingglass") {
+                    diagnostics = ViewerDiagnostics(model)
+                }
+                Button("Privacy", systemImage: "hand.raised") { privacy = true }
+                Button("Reset pairing…", systemImage: "key.slash", role: .destructive) { reset = true }
+            }
+        }
+    }
+
+    private func hostRow(_ title: String, address: String, icon: String) -> some View {
+        let label = VStack(alignment: .leading, spacing: 4) {
+            Text(title).foregroundStyle(.primary)
+            Text(address).font(.caption.monospaced()).foregroundStyle(Palette.muted)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(.leading)
+        return Group {
+            if typeSize.isAccessibilitySize {
+                label
+            } else {
+                Label { label } icon: {
+                    Image(systemName: icon).foregroundStyle(Palette.amber)
+                }
+            }
+        }
+        .frame(minHeight: 44, alignment: .leading)
+    }
+
+    private func dial(_ address: String, expected: String? = nil) {
+        addressFocus = false
+        model.connect(address: address, expected: expected)
+    }
+
+    private var workspace: some View {
+        GeometryReader { _ in
+            VStack(spacing: 0) {
+                if !fullscreen { sessionToolbar }
+                ZStack(alignment: .topTrailing) {
+                    Color.black
+                    if let media = model.media {
+                        ViewerSurface(media: media, format: model.format, zoom: zoom, model: model)
+                            .id(ObjectIdentifier(media))
+                            .accessibilityLabel("Remote desktop video")
+                    }
+                    if model.phase != .viewing {
+                        stage
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if fullscreen {
+                        Button("Exit fullscreen", systemImage: "arrow.down.right.and.arrow.up.left") { fullscreen = false }
+                            .labelStyle(.iconOnly)
+                            .frame(width: 48, height: 48)
+                            .background(.regularMaterial, in: Circle())
+                            .padding()
+                    }
+                }
+                if !fullscreen {
+                    if model.controlArmed && model.trackpadAvailable { keyboardToolbar }
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    statusStrip
+                }
+            }
+        }
+        .background(Palette.canvas.ignoresSafeArea())
+        .statusBarHidden(fullscreen)
+    }
+
+    private var sessionToolbar: some View {
+        HStack(spacing: 8) {
+            Text(model.host.isEmpty ? "Streetlight" : model.host)
+                .font(.headline)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            if model.phase == .viewing {
+                if !model.controlArmed { pictureMenu }
+                if model.controlAvailable {
+                    Button(model.controlArmed ? "Pause control" : "Take control",
+                           systemImage: model.controlArmed ? "pause.circle" : "cursorarrow.click.2") {
+                        model.toggleControl()
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+                    .accessibilityIdentifier("controlToggle")
+                }
+                if model.audioStatus != .unavailable {
+                    Button(model.audioStatus.listening ? "Mute audio" : "Listen to desktop audio",
+                           systemImage: model.audioStatus.listening ? "speaker.wave.2" : "speaker.slash") {
+                        model.pauseControl()
+                        model.toggleAudio()
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+                    .accessibilityIdentifier("audioToggle")
+                }
+                auxiliaryActions
+                Button("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    model.pauseControl()
+                    fullscreen = true
+                }
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+            }
+            Button(model.phase == .viewing ? "Disconnect" : "Cancel", systemImage: "xmark.circle") {
+                model.disconnect()
+            }
+            .labelStyle(.iconOnly)
+            .frame(width: 44, height: 44)
+            .accessibilityIdentifier("endSession")
+        }
+        .padding(.horizontal, 16)
+        .background(Palette.chrome)
+    }
+
+    @ViewBuilder private var auxiliaryActions: some View {
+        let clipboardAvailable = model.clipboardReadable || model.clipboardWritable
+        let filesAvailable = model.canSendFiles || model.canReceiveFiles
+        let count = [clipboardAvailable, model.chatAvailable, filesAvailable].filter { $0 }.count
+        if count > 1 {
+            if !model.controlArmed {
+                Menu("Session tools", systemImage: "ellipsis.circle") {
+                    if clipboardAvailable { clipboardAction }
+                    if model.chatAvailable { chatAction }
+                    if filesAvailable { filesAction }
+                }
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+            }
+        } else if clipboardAvailable {
+            clipboardAction.labelStyle(.iconOnly).frame(width: 44, height: 44)
+        } else if model.chatAvailable {
+            chatAction.labelStyle(.iconOnly).frame(width: 44, height: 44)
+        } else if filesAvailable {
+            filesAction.labelStyle(.iconOnly).frame(width: 44, height: 44)
+        }
+    }
+
+    private var filesAction: some View {
+        Button("Files", systemImage: "folder") {
+            model.pauseControl()
+            files = true
+        }
+        .accessibilityIdentifier("openFileExchange")
+    }
+
+    private var clipboardAction: some View {
+        Button("Clipboard", systemImage: "list.clipboard") {
+            model.pauseControl()
+            clipboard = true
+        }
+        .accessibilityIdentifier("desktopClipboard")
+    }
+
+    private var chatAction: some View {
+        Button("Session chat", systemImage: "bubble.left.and.bubble.right") {
+            model.pauseControl()
+            chat = true
+        }
+        .accessibilityIdentifier("openChat")
+    }
+
+    private var clipboardSheet: some View {
+        NavigationStack {
+            List {
+                if model.clipboardReadable {
+                    Button("Copy desktop text", systemImage: "doc.on.doc") {
+                        model.exchangeClipboard(.read) { UIPasteboard.general.string = $0 }
+                    }
+                    .disabled(model.clipboardBusy)
+                }
+                if model.clipboardWritable {
+                    Section {
+                        PasteButton(payloadType: String.self) { values in
+                            if clipboard { model.pasteToDesktop(values) }
+                        }
+                            .disabled(model.clipboardBusy)
+                            .accessibilityIdentifier("pasteToDesktop")
+                    } footer: {
+                        Text("Paste sends one plain-text item to the desktop clipboard. It does not type into the desktop.")
+                    }
+                }
+                if !model.clipboardReadable && !model.clipboardWritable {
+                    Text("The desktop is no longer granting clipboard access.")
+                        .accessibilityIdentifier("clipboardDenied")
+                }
+                if model.clipboardBusy { ProgressView("Transferring text") }
+                if let message = model.clipboardMessage {
+                    Text(message).accessibilityIdentifier("clipboardResult")
+                }
+            }
+            .navigationTitle("Clipboard")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { clipboard = false } }
+        }
+    }
+
+    private var stage: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                if model.phase == .pairing {
+                    Image(systemName: "lock.shield").font(.largeTitle).foregroundStyle(Palette.amber)
+                    Text("Pair this device").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    if let route = model.activeRoute {
+                        Text(route).font(.subheadline.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("pairingRoute")
+                    }
+                    Text("Enter this PIN in Streetlight on the desktop, then choose whether to remember this device or allow it once.")
+                        .foregroundStyle(Palette.muted)
+                    Text(model.pin)
+                        .font(.system(.largeTitle, design: .monospaced, weight: .semibold))
+                        .tracking(10)
+                        .accessibilityLabel(model.pin.map(String.init).joined(separator: " "))
+                        .accessibilityIdentifier("pairingPIN")
+                        .padding(18)
+                        .background(Palette.chrome, in: RoundedRectangle(cornerRadius: 12))
+                    ProgressView("Waiting for desktop approval").font(.footnote)
+                } else if model.phase == .reconnecting {
+                    ProgressView("Reconnecting to the verified desktop")
+                } else {
+                    ProgressView(model.phase == .connecting ? "Connecting to desktop" : "Starting video")
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(24)
+            .frame(maxWidth: 420)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var statusStrip: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let notice = model.pictureNotice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.footnote)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
+            }
+            if let notice = model.codecNotice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.footnote)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("codecNotice")
+            }
+            if let notice = model.motionNotice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.footnote)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("motionNotice")
+            }
+            if details, let format = model.format {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("\(model.codec.label) SDR · \(format.width)×\(format.height) · \(format.fps) fps negotiated")
+                        .accessibilityIdentifier("negotiatedVideoFormat")
+                    if let network = model.network {
+                        Text("Latency \(Int(network.rtt_ms)) ms · \(network.frames_lost) frames lost")
+                    }
+                    if let first = model.firstFrameMS { Text("First picture \(first) ms from connect") }
+                    if let frames = model.presented {
+                        Text("\(frames) frames presented")
+                            .accessibilityIdentifier("presentedFrames")
+                    }
+                    Text("\(model.decodeErrors) decoder errors").accessibilityIdentifier("decodeErrors")
+                    Text("Requested bitrate \(model.requestedBitrate) kbps")
+                        .accessibilityIdentifier("pictureBitrate")
+                    Text(audioStatusText).accessibilityIdentifier("audioStatus")
+                    Button("Preview diagnostics", systemImage: "doc.text.magnifyingglass") {
+                        model.pauseControl()
+                        diagnostics = ViewerDiagnostics(model)
+                    }
+                    .frame(minHeight: 44)
+                }
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(Palette.muted)
+                .padding(.top, 10)
+                .padding(.horizontal, 16)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { sessionStatus; Spacer(minLength: 4); statusButton }
+                VStack(alignment: .leading, spacing: 0) { sessionStatus; statusButton }
+            }
+            .padding(.horizontal, 16)
+        }
+        .background(Palette.chrome)
+    }
+
+    private var pictureMenu: some View {
+        Menu("Picture and displays", systemImage: "display") {
+            if let list = model.displayList, !list.displays.isEmpty {
+                Picker("Display", selection: Binding(get: { model.displayTarget }, set: { target in
+                    if let target { model.selectDisplay(target) }
+                })) {
+                    ForEach(list.displays) { display in
+                        Text(display.name).tag(Optional(RemoteDisplayTarget.display(display.id)))
+                    }
+                    if list.allowsAll {
+                        Text("All displays").tag(Optional(RemoteDisplayTarget.all))
+                    }
+                }
+            }
+            Picker("Picture quality", selection: Binding(get: { model.quality }, set: model.selectQuality)) {
+                ForEach(ViewerQuality.allCases, id: \.self) { quality in
+                    switch quality {
+                    case .economy: Text("Economy").tag(quality)
+                    case .balanced: Text("Balanced").tag(quality)
+                    case .sharp: Text("Sharp").tag(quality)
+                    }
+                }
+            }
+            if model.canChooseHighMotion {
+                Button(model.pictureMode == .standard ? "Try 1080p at 60 fps (restarts video)" : "Use standard playback (restarts video)") {
+                    model.selectPictureMode(model.pictureMode == .standard ? .highMotion : .standard)
+                }
+                .accessibilityIdentifier("motionMode")
+            }
+            if model.canChooseHEVC {
+                Button(model.codec == .h264 ? "Try HEVC (restarts video)" : "Use H.264 (restarts video)") {
+                    model.selectCodec(model.codec == .h264 ? .hevc : .h264)
+                }
+                .accessibilityIdentifier("changeVideoCodec")
+            }
+            if model.grant?.control == true && model.trackpadAvailable && model.directTouchAvailable {
+                Menu("Input mode", systemImage: "hand.tap") {
+                    Button {
+                        model.selectInputMode(.trackpad)
+                    } label: {
+                        Label("Trackpad", systemImage: model.inputMode == .trackpad ? "checkmark" : "cursorarrow")
+                    }
+                    Button {
+                        model.selectInputMode(.directTouch)
+                    } label: {
+                        Label("Direct touch", systemImage: model.inputMode == .directTouch ? "checkmark" : "hand.tap")
+                    }
+                }
+            }
+            Button("Fit picture", systemImage: "arrow.down.right.and.arrow.up.left") {
+                zoom = ViewerZoomRequest(mode: .fit)
+            }
+            Button("Actual pixels", systemImage: "viewfinder") {
+                zoom = ViewerZoomRequest(mode: .pixels)
+            }
+        }
+        .labelStyle(.iconOnly)
+        .frame(width: 44, height: 44)
+        .accessibilityIdentifier("pictureMenu")
+    }
+
+    private var sessionStatus: some View {
+        HStack(spacing: 10) {
+            Label(model.phase == .viewing ? "Connected" : model.phase == .reconnecting ? "Reconnecting" : "Pending",
+                  systemImage: model.phase == .viewing ? "checkmark.circle.fill" : "clock")
+                .accessibilityIdentifier("sessionStatus")
+            Text(model.controlArmed ? "Controlling" : "View only")
+                .foregroundStyle(Palette.amber).accessibilityIdentifier("controlMode")
+            if model.inputMode == .directTouch {
+                Image(systemName: "hand.tap").accessibilityLabel("Direct touch").accessibilityIdentifier("directTouchSelected")
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .frame(minHeight: 44)
+    }
+
+    private var keyboardToolbar: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach([("Esc", UInt16(1)), ("Tab", 15), ("←", 105), ("↑", 103), ("↓", 108), ("→", 106)], id: \.1) { title, code in
+                    Button(title) { model.shortcut(code) }
+                        .accessibilityLabel(code == 1 ? "Remote Escape" : "Remote \(title)")
+                        .accessibilityIdentifier(code == 1 ? "remoteEscape" : "remoteKey\(code)")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                ForEach([("Ctrl", UInt16(29)), ("Shift", 42), ("Alt", 56), ("⌘", 125)], id: \.1) { title, code in
+                    let pressed = model.heldKeys.contains(code)
+                    Button(title) { model.key(code, down: !pressed) }
+                        .accessibilityIdentifier("remoteModifier\(code)")
+                        .accessibilityValue(pressed ? "Pressed" : "Released")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(pressed ? Palette.amber.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .buttonStyle(.bordered)
+            .padding(.horizontal, 16)
+        }
+        .background(Palette.chrome)
+    }
+
+    private var audioStatusText: LocalizedStringKey {
+        switch model.audioStatus {
+        case .unavailable: "Audio unavailable"
+        case .muted: "Audio muted"
+        case .starting: "Starting audio"
+        case .waiting: "Waiting for audio"
+        case .silent: "Audio silent"
+        case .playing: "Audio playing"
+        case .interrupted: "Audio interrupted"
+        case .routeDisconnected: "Audio paused · output disconnected"
+        case .failed: "Audio output failed"
+        }
+    }
+
+    @ViewBuilder private var statusButton: some View {
+        if model.phase == .viewing {
+            Button(details ? "Hide details" : "Stream details", systemImage: "waveform.path") { details.toggle() }
+                .font(.subheadline)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("streamDetails")
+        }
+    }
+
+    private func failure(_ issue: String) -> some View {
+        Label(issue, systemImage: "exclamationmark.circle")
+            .font(.subheadline)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.chrome)
+            .accessibilityIdentifier("connectionIssue")
+    }
+}
+
+private struct HostProfileEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let host: SavedViewerHost
+    let save: (String, String) -> Bool
+    @State private var alias: String
+    @State private var address: String
+    @State private var invalid = false
+
+    init(host: SavedViewerHost, save: @escaping (String, String) -> Bool) {
+        self.host = host
+        self.save = save
+        _alias = State(initialValue: host.display_name ?? "")
+        _address = State(initialValue: host.preferred_addr ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Alias", text: $alias, prompt: Text(host.name))
+                        .accessibilityLabel("Alias")
+                        .accessibilityIdentifier("profileAlias")
+                    TextField("Preferred address", text: $address, prompt: Text(host.last_addr))
+                        .accessibilityLabel("Preferred address")
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } footer: {
+                    Text("Leave the address blank to use the last verified address. Editing a profile does not change the desktop’s verified identity.")
+                }
+                if invalid { Text("Check the alias length and address format.").foregroundStyle(.red) }
+            }
+            .navigationTitle("Edit saved desktop")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if save(alias, address) { dismiss() } else { invalid = true }
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 typedef struct SLClient SLClient;
+typedef bool (*sl_configure_cb)(void *ctx, const char *info_json);
 
 typedef void (*sl_video_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t frame, bool keyframe, uint64_t received_us);
 typedef void (*sl_audio_cb)(void *ctx, const uint8_t *data, size_t len);
@@ -14,18 +15,54 @@ void sl_string_free(char *s);
 
 SLClient *sl_connect(const char *host, const char *client_name, const char *data_dir, const char *caps_json,
                      char **welcome_json, char **err);
+SLClient *sl_connect_pinned(const char *host, const char *client_name, const char *data_dir, const char *caps_json,
+                            const char *expected, char **welcome_json, char **err);
+// retryable is true only for transport timeouts/resets, never a pin mismatch or host rejection.
+SLClient *sl_connect_pinned_status(const char *host, const char *client_name, const char *data_dir,
+                                   const char *caps_json, const char *expected, char **welcome_json,
+                                   char **err, bool *retryable);
 void sl_free(SLClient *c);
 char *sl_random_pin(void);
 int32_t sl_pair(const SLClient *c, const char *pin, char **err);
 char *sl_apps_json(const SLClient *c, char **err);
 char *sl_start(const SLClient *c, const char *request_json, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
+// configure runs synchronously before any media callback. Return false to reject the format.
+char *sl_start_configured(const SLClient *c, const char *request_json, sl_configure_cb configure,
+                          sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
+// Close without freeing. Can be called while pairing; free only after outstanding calls finish.
+void sl_cancel(const SLClient *c);
+void sl_disable_input(const SLClient *c);
+bool sl_enable_input(const SLClient *c);
 void sl_stop(const SLClient *c);
+char *sl_displays_json(const SLClient *c, char **err);
+char *sl_start_display_configured(const SLClient *c, const char *request_json, const char *target_json,
+                                  sl_configure_cb configure, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
+void sl_set_bitrate(const SLClient *c, uint32_t kbps);
 void sl_request_idr(const SLClient *c);
 void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us);
 char *sl_stats_json(const SLClient *c);
 char *sl_stopped_reason(const SLClient *c);
 char *sl_known_hosts_json(const char *data_dir);
 void sl_forget_host(const char *data_dir, const char *fingerprint);
+bool sl_edit_host(const char *data_dir, const char *fp, const char *name, const char *address);
+char *sl_permissions_json(const SLClient *c);
+// On success, a null text value means there was no remote plain text.
+bool sl_clipboard_read(const SLClient *c, char **text, char **err);
+bool sl_clipboard_write(const SLClient *c, const uint8_t *text, size_t len, char **err);
+// Snapshot after a successful sl_start and use only for that stream.
+uint64_t sl_session_epoch(const SLClient *c);
+char *sl_chat_json(const SLClient *c, uint64_t epoch, const char *action_json, char **err);
+// File work is synchronous. Return false from progress to request cancellation.
+// Stage 0 moves bytes and stage 1 waits for approval. Path arguments stay local.
+typedef bool (*sl_file_progress_cb)(void *ctx, uint8_t stage, uint64_t done, uint64_t total);
+bool sl_file_copy(const char *source, const char *directory, const char *new_name,
+                  sl_file_progress_cb progress, void *ctx, char **err);
+char *sl_file_offered_json(const SLClient *c, uint64_t epoch, char **err);
+bool sl_file_send(const SLClient *c, uint64_t epoch, const char *source,
+                  sl_file_progress_cb progress, void *ctx, char **err);
+bool sl_file_receive(const SLClient *c, uint64_t epoch, const char *offer_json, const char *directory,
+                     sl_file_progress_cb progress, void *ctx, char **err);
+bool sl_reconnectable(const SLClient *c);
 char *sl_discover_json(uint32_t timeout_ms);
 
 void sl_input_key(const SLClient *c, uint16_t evdev_code, bool down);

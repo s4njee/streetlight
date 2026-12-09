@@ -1,0 +1,4 @@
+module StreetlightHost {
+    header "StreetlightHost.h"
+    export *
+}

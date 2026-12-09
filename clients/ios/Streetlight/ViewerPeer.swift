@@ -1,0 +1,438 @@
+import Foundation
+import StreetlightCore
+import VideoToolbox
+
+struct ViewerWelcome: Decodable {
+    let host_name, host_fingerprint: String
+    let paired: Bool
+    let capabilities: ViewerCapabilities?
+
+    init(host_name: String, host_fingerprint: String, paired: Bool, capabilities: ViewerCapabilities? = nil) {
+        self.host_name = host_name
+        self.host_fingerprint = host_fingerprint
+        self.paired = paired
+        self.capabilities = capabilities
+    }
+}
+
+struct ViewerCapabilities: Decodable {
+    let extensions: [UInt16]
+    let codecs: [String]?
+    let keyboard_mouse: Bool?
+    let touch: Bool?
+    let gamepad: Bool?
+    var displaySelection: Bool { extensions.contains(1) }
+    var textClipboard: Bool { extensions.contains(2) }
+    var sessionChat: Bool { extensions.contains(3) }
+    var fileExchange: Bool { extensions.contains(4) }
+
+    init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
+         codecs: [String]? = nil) {
+        self.extensions = extensions
+        self.codecs = codecs
+        self.keyboard_mouse = keyboard_mouse
+        self.touch = touch
+        self.gamepad = gamepad
+    }
+}
+
+enum ViewerCodec: String, Sendable {
+    case h264 = "H264"
+    case hevc = "Hevc"
+
+    var label: String { self == .h264 ? "H.264" : "HEVC" }
+    var rendererCodec: VideoRenderer.Codec { self == .h264 ? .h264 : .hevc }
+
+    static var canDecodeHEVC: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        // This exercises negotiation in development simulators even if their
+        // VideoToolbox implementation does not report a hardware decoder.
+        if ProcessInfo.processInfo.arguments.contains("--test-hevc") { return true }
+        #endif
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    }
+}
+
+enum ViewerInputEvent: Equatable {
+    case key(UInt16, Bool)
+    case position(UInt16, UInt16)
+    case button(UInt8, Bool)
+    case scroll(Int32, Int32)
+    case touch(UInt8, ViewerTouchPhase, UInt16, UInt16)
+    case gamepad(UInt8, ViewerGamepadState)
+    case gamepadDisconnected(UInt8)
+}
+
+enum ViewerTouchPhase: UInt8 { case down, move, up }
+
+enum ViewerInputMode: Hashable { case trackpad, directTouch }
+
+enum ViewerPictureMode: Equatable, Sendable {
+    case standard, highMotion
+
+    var width: Int { self == .highMotion ? 1920 : 1280 }
+    var height: Int { self == .highMotion ? 1080 : 720 }
+    var fps: Int { self == .highMotion ? 60 : 30 }
+    var paceMbps: Int { self == .highMotion ? 60 : 40 }
+
+    static var canTryHighMotion: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--test-high-motion") { return true }
+        #endif
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
+    }
+}
+
+enum ViewerQuality: String, CaseIterable {
+    case economy, balanced, sharp
+    var bitrate: UInt32 {
+        switch self {
+        case .economy: 2500
+        case .balanced: 6000
+        case .sharp: 10000
+        }
+    }
+    func bitrate(for mode: ViewerPictureMode) -> UInt32 { mode == .highMotion ? bitrate * 2 : bitrate }
+}
+
+struct ViewerGrant: Decodable, Equatable {
+    let view, control, audio: Bool
+    let clipboard_read: Bool?
+    let clipboard_write: Bool?
+    let chat: Bool?
+    let file_send: Bool?
+    let file_receive: Bool?
+
+    init(view: Bool, control: Bool, audio: Bool, clipboard_read: Bool? = nil, clipboard_write: Bool? = nil, chat: Bool? = nil,
+         file_send: Bool? = nil, file_receive: Bool? = nil) {
+        self.view = view
+        self.control = control
+        self.audio = audio
+        self.clipboard_read = clipboard_read
+        self.clipboard_write = clipboard_write
+        self.chat = chat
+        self.file_send = file_send
+        self.file_receive = file_receive
+    }
+
+    func allowsFile(_ direction: ViewerFileDirection) -> Bool {
+        view && (direction == .send ? file_receive == true : file_send == true)
+    }
+}
+
+enum ViewerClipboardAction: Equatable, Sendable {
+    case read, write(String)
+
+    func allowed(_ grant: ViewerGrant?) -> Bool {
+        guard grant?.view == true else { return false }
+        return switch self {
+        case .read: grant?.clipboard_read == true
+        case .write: grant?.clipboard_write == true
+        }
+    }
+}
+
+struct ViewerFormat: Decodable, Equatable {
+    let width, height, fps: Int
+    let codec, color: String
+    let audio_channels, audio_sample_rate: Int
+
+    func isSupported(as expected: ViewerCodec) -> Bool {
+        guard codec == expected.rawValue, color == "Sdr709", width > 0, height > 0, fps > 0 else { return false }
+        switch expected {
+        case .h264: return max(width, height) <= 1920 && min(width, height) <= 1080 && fps <= 60
+        case .hevc: return max(width, height) <= 1280 && min(width, height) <= 720 && fps <= 30
+        }
+    }
+}
+
+struct SavedViewerHost: Decodable, Identifiable {
+    let fingerprint, name, last_addr: String
+    let display_name, preferred_addr: String?
+    let last_used: UInt64?
+    var id: String { fingerprint }
+    var title: String { display_name ?? name }
+    var address: String { preferred_addr ?? last_addr }
+}
+
+struct ViewerNetworkStats: Decodable {
+    let rtt_ms: Double
+    let frames_lost: UInt64
+    let video_frames_delivered: UInt64?
+    let max_video_gap_ms: Double?
+}
+
+struct ViewerConnectFailure: LocalizedError {
+    let message: String
+    let retryable: Bool
+    var errorDescription: String? { message }
+}
+
+protocol ViewerPeer: AnyObject, Sendable {
+    func pair(_ pin: String) throws -> Bool
+    func displays() throws -> RemoteDisplayList
+    func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat
+    func setBitrate(_ kbps: UInt32)
+    func armInput() -> Bool
+    func pauseInput()
+    func sendInput(_ event: ViewerInputEvent)
+    func clipboard(_ action: ViewerClipboardAction) throws -> String?
+    func chat(_ action: ViewerChatAction, epoch: UInt64) throws -> ViewerChatReply
+    func offeredFile(epoch: UInt64) throws -> ViewerFileOffer?
+    func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws
+    func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws
+    func stop()
+    /// The sole operation allowed to interrupt a blocking call on the worker.
+    func cancel()
+    func requestKeyframe()
+    var grant: ViewerGrant? { get }
+    var stopReason: String? { get }
+    var reconnectable: Bool { get }
+    var networkStats: ViewerNetworkStats? { get }
+}
+
+extension ViewerPeer {
+    func offeredFile(epoch: UInt64) throws -> ViewerFileOffer? { throw ViewerFileError.unavailable }
+    func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws { throw ViewerFileError.unavailable }
+    func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws {
+        throw ViewerFileError.unavailable
+    }
+}
+
+struct ViewerBackend: Sendable {
+    var connect: @Sendable (String, String?, String) throws -> (any ViewerPeer, ViewerWelcome)
+    var makePIN: @Sendable () -> String
+    var saved: @Sendable () throws -> [SavedViewerHost]
+    var edit: @Sendable (String, String, String) throws -> Void
+    var forget: @Sendable (String) throws -> Void
+    var reset: @Sendable () throws -> Void
+
+    static let live = Self(
+        connect: { try NativeViewerPeer.connect(address: $0, expected: $1, name: $2) },
+        makePIN: { CoreClient.take(sl_random_pin()) ?? "" },
+        saved: {
+            let json = CoreClient.take(sl_known_hosts_json(try ViewerIdentity.directory().path))
+            return try decodeViewer([SavedViewerHost].self, json).sorted { ($0.last_used ?? 0) > ($1.last_used ?? 0) }
+        },
+        edit: { fingerprint, alias, address in
+            guard sl_edit_host(try ViewerIdentity.directory().path, fingerprint, alias, address) else {
+                throw CoreError("Could not update the saved desktop.")
+            }
+        },
+        forget: { sl_forget_host(try ViewerIdentity.directory().path, $0) },
+        reset: { try ViewerIdentity.reset() }
+    )
+}
+
+enum ViewerIdentity {
+    private static var location: URL {
+        get throws {
+            try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                        appropriateFor: nil, create: true)
+                .appendingPathComponent("streetlight", isDirectory: true)
+        }
+    }
+
+    static func directory() throws -> URL {
+        var dir = try location
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        try fm.setAttributes(protection, ofItemAtPath: dir.path)
+        // Keep the existing bundle identity and path, but protect any legacy files on upgrade.
+        for name in ["client.key.der", "client.crt.der", "hosts.json"] {
+            let file = dir.appendingPathComponent(name)
+            if fm.fileExists(atPath: file.path) { try fm.setAttributes(protection, ofItemAtPath: file.path) }
+        }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try dir.setResourceValues(values)
+        return dir
+    }
+
+    static func reset() throws {
+        let dir = try location
+        if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
+    }
+}
+
+private func decodeViewer<T: Decodable>(_ type: T.Type, _ json: String?) throws -> T {
+    guard let json else { throw CoreError("The Streetlight core did not return session information.") }
+    return try JSONDecoder().decode(type, from: Data(json.utf8))
+}
+
+// The handle is immutable. Pair/start/stop/free run on the session worker.
+// Rust permits concurrent close, media feedback, and snapshots for a live handle.
+private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
+    private let handle: OpaquePointer
+    // Retained across sl_start until Rust has joined its media callbacks in sl_stop.
+    private var media: ViewerMedia?
+
+    private init(_ handle: OpaquePointer) { self.handle = handle }
+    deinit {
+        let context = media
+        withExtendedLifetime(context) {
+            sl_free(handle)
+            context?.finish()
+        }
+    }
+
+    static func connect(address: String, expected: String?, name: String) throws -> (NativeViewerPeer, ViewerWelcome) {
+        let codecs = ViewerCodec.canDecodeHEVC ? #""H264","Hevc""# : #""H264""#
+        let mode: ViewerPictureMode = ViewerPictureMode.canTryHighMotion ? .highMotion : .standard
+        let caps = """
+        {"codecs":[\(codecs)],"hdr":false,"max_width":\(mode.width),"max_height":\(mode.height),"max_fps":\(mode.fps),"cursor_metadata":false,"audio_channels":2}
+        """
+        let directory = try ViewerIdentity.directory().path
+        var welcome: UnsafeMutablePointer<CChar>?
+        var error: UnsafeMutablePointer<CChar>?
+        var retryable = false
+        guard let ptr = sl_connect_pinned_status(address, name, directory, caps, expected ?? "", &welcome, &error, &retryable) else {
+            throw ViewerConnectFailure(message: CoreClient.take(error) ?? "Could not connect to the desktop.",
+                                       retryable: retryable)
+        }
+        let peer = NativeViewerPeer(ptr)
+        sl_disable_input(ptr)
+        return (peer, try decodeViewer(ViewerWelcome.self, CoreClient.take(welcome)))
+    }
+
+    func pair(_ pin: String) throws -> Bool {
+        var error: UnsafeMutablePointer<CChar>?
+        let result = sl_pair(handle, pin, &error)
+        if result < 0 { throw CoreError(CoreClient.take(error) ?? "Pairing failed.") }
+        return result == 1
+    }
+
+    func displays() throws -> RemoteDisplayList {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let reply = CoreClient.take(sl_displays_json(handle, &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "Could not read the desktop’s display list.")
+        }
+        return try decodeViewer(RemoteDisplayList.self, reply)
+    }
+
+    func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat {
+        precondition(self.media == nil)
+        self.media = media
+        var error: UnsafeMutablePointer<CChar>?
+        let mode = media.pictureMode
+        let request = """
+        {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":false},
+        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":null}
+        """
+        let ctx = Unmanaged.passUnretained(media).toOpaque()
+        let raw: UnsafeMutablePointer<CChar>?
+        if let target {
+            let selection = String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+            raw = sl_start_display_configured(handle, request, selection, viewerConfigure, viewerVideo, viewerAudio, ctx, &error)
+        } else {
+            raw = sl_start_configured(handle, request, viewerConfigure, viewerVideo, viewerAudio, ctx, &error)
+        }
+        guard let json = CoreClient.take(raw) else {
+            throw CoreError(CoreClient.take(error) ?? "Could not start the desktop stream.")
+        }
+        let format = try decodeViewer(ViewerFormat.self, json)
+        media.installEpoch(sl_session_epoch(handle))
+        return format
+    }
+
+    func stop() {
+        if let media {
+            sl_stop(handle)
+            media.finish()
+        }
+        media = nil
+    }
+    func cancel() { sl_cancel(handle) }
+    func requestKeyframe() { sl_request_idr(handle) }
+    func setBitrate(_ kbps: UInt32) { sl_set_bitrate(handle, kbps) }
+    func armInput() -> Bool { sl_enable_input(handle) }
+    func pauseInput() { sl_disable_input(handle) }
+
+    func sendInput(_ event: ViewerInputEvent) {
+        switch event {
+        case let .key(code, down): sl_input_key(handle, code, down)
+        case let .position(x, y): sl_input_mouse_abs(handle, x, y)
+        case let .button(number, down): sl_input_mouse_button(handle, number, down)
+        case let .scroll(x, y): sl_input_scroll(handle, x, y)
+        case let .touch(id, phase, x, y): sl_input_touch(handle, id, phase.rawValue, x, y)
+        case let .gamepad(id, state):
+            sl_input_gamepad(handle, id, state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt)
+        case let .gamepadDisconnected(id): sl_input_gamepad_disconnected(handle, id)
+        }
+    }
+
+    func clipboard(_ action: ViewerClipboardAction) throws -> String? {
+        var error: UnsafeMutablePointer<CChar>?
+        switch action {
+        case .read:
+            var text: UnsafeMutablePointer<CChar>?
+            guard sl_clipboard_read(handle, &text, &error) else {
+                throw CoreError(CoreClient.take(error) ?? "Could not copy desktop text.")
+            }
+            return CoreClient.take(text)
+        case .write(let text):
+            let ok = Array(text.utf8).withUnsafeBufferPointer {
+                sl_clipboard_write(handle, $0.baseAddress, $0.count, &error)
+            }
+            guard ok else { throw CoreError(CoreClient.take(error) ?? "Could not send text to the desktop.") }
+            return nil
+        }
+    }
+
+    func chat(_ action: ViewerChatAction, epoch: UInt64) throws -> ViewerChatReply {
+        let encoded = String(decoding: try JSONEncoder().encode(action), as: UTF8.self)
+        var error: UnsafeMutablePointer<CChar>?
+        guard let reply = CoreClient.take(sl_chat_json(handle, epoch, encoded, &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "Chat exchange failed.")
+        }
+        return try decodeViewer(ViewerChatReply.self, reply)
+    }
+
+    func offeredFile(epoch: UInt64) throws -> ViewerFileOffer? {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = CoreClient.take(sl_file_offered_json(handle, epoch, &error)) else {
+            throw ViewerFileError(core: CoreClient.take(error))
+        }
+        return try ViewerFileOffer.read(json)
+    }
+
+    func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        let context = Unmanaged.passUnretained(run).toOpaque()
+        let sent = withExtendedLifetime(run) { sl_file_send(handle, epoch, url.path, viewerFileProgress, context, &error) }
+        if !sent { throw ViewerFileError(core: CoreClient.take(error)) }
+    }
+
+    func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        let context = Unmanaged.passUnretained(run).toOpaque()
+        let received = withExtendedLifetime(run) {
+            sl_file_receive(handle, epoch, offer.json, workspace.directory.path, viewerFileProgress, context, &error)
+        }
+        if !received { throw ViewerFileError(core: CoreClient.take(error)) }
+    }
+    var grant: ViewerGrant? { try? decodeViewer(ViewerGrant.self, CoreClient.take(sl_permissions_json(handle))) }
+    var stopReason: String? { CoreClient.take(sl_stopped_reason(handle)) }
+    var reconnectable: Bool { sl_reconnectable(handle) }
+    var networkStats: ViewerNetworkStats? { try? decodeViewer(ViewerNetworkStats.self, CoreClient.take(sl_stats_json(handle))) }
+}
+
+private let viewerConfigure: sl_configure_cb = { context, json in
+    guard let context, let json,
+          let format = try? decodeViewer(ViewerFormat.self, String(cString: json)) else { return false }
+    let media = Unmanaged<ViewerMedia>.fromOpaque(context).takeUnretainedValue()
+    return media.configure(format)
+}
+
+private let viewerVideo: sl_video_cb = { context, bytes, count, frame, key, _ in
+    guard let context, let bytes else { return }
+    Unmanaged<ViewerMedia>.fromOpaque(context).takeUnretainedValue()
+        .submit(UnsafeBufferPointer(start: bytes, count: count), frame: frame, key: key)
+}
+
+private let viewerAudio: sl_audio_cb = { context, bytes, count in
+    guard let context, let bytes else { return }
+    Unmanaged<ViewerMedia>.fromOpaque(context).takeUnretainedValue().audio
+        .push(UnsafeBufferPointer(start: bytes, count: count))
+}

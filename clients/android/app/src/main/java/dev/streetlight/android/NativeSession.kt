@@ -1,0 +1,212 @@
+package dev.streetlight.android
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** JNI has no references back into the Android Activity or its views. */
+internal object RustBindings {
+    init { System.loadLibrary("streetlight_android") }
+
+    external fun abiVersion(): Int
+    external fun create(): Long
+    external fun connect(handle: Long, host: String, name: String, directory: String, caps: String, expected: String?): String
+    external fun randomPin(): String
+    external fun pair(handle: Long, pin: String): Boolean
+    external fun start(handle: Long, request: String, target: String?): String
+    external fun displays(handle: Long): String
+    external fun stats(handle: Long): String
+    external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
+    external fun pollPcm(handle: Long, generation: Long, out: ByteBuffer): Int
+    external fun inputEnabled(handle: Long, generation: Long, enabled: Boolean): Boolean
+    external fun input(handle: Long, generation: Long, event: String): Boolean
+    external fun clipboard(handle: Long, generation: Long, text: String?): String?
+    external fun chat(handle: Long, generation: Long, after: Long, text: String?): String
+    external fun refresh(handle: Long, generation: Long): Boolean
+    external fun stop(handle: Long, generation: Long)
+    external fun close(handle: Long)
+    external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
+    external fun profiles(directory: String): String
+    external fun editProfile(directory: String, fingerprint: String, alias: String, endpoint: String): Boolean
+    external fun forgetProfile(directory: String, fingerprint: String): Boolean
+}
+
+internal class NativeSession {
+    private val handle = AtomicLong(RustBindings.create().also { check(it != 0L) })
+    // Hold / invalidate the generation together with Kotlin start/stop publication.
+    private val generation = AtomicLong(0)
+    private val clipboardForeground = AtomicBoolean(false)
+    private val stateLock = Any()
+    private val closed = CompletableDeferred<Unit>()
+
+    suspend fun connect(host: String, name: String, dataDir: File, capabilities: JSONObject, expected: String? = null): JSONObject =
+        operation { JSONObject(RustBindings.connect(it, host, name, dataDir.absolutePath, capabilities.toString(), expected)) }
+
+    suspend fun pair(pin: String): Boolean = operation { RustBindings.pair(it, pin) }
+
+    suspend fun start(request: JSONObject, target: String? = null): JSONObject = operation { currentHandle ->
+        val info = JSONObject(RustBindings.start(currentHandle, request.toString(), target))
+        synchronized(stateLock) {
+            check(handle.get() == currentHandle) { "Session closed" }
+            generation.set(info.getLong("generation"))
+        }
+        info
+    }
+
+    suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
+    suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }
+
+    suspend fun stop(thisGeneration: Long) {
+        val owned = synchronized(stateLock) {
+            if (thisGeneration == 0L || !generation.compareAndSet(thisGeneration, 0)) return
+            handle.get()
+        }
+        if (owned != 0L) operation(owned) { RustBindings.stop(it, thisGeneration) }
+    }
+
+    /** Input requires both the current stream token and an explicit native grant. */
+    suspend fun setInputEnabled(thisGeneration: Long, enabled: Boolean): Boolean =
+        operation { isCurrent(thisGeneration) && RustBindings.inputEnabled(it, thisGeneration, enabled) }
+
+    suspend fun sendInput(thisGeneration: Long, event: JSONObject): Boolean =
+        operation { isCurrent(thisGeneration) && RustBindings.input(it, thisGeneration, event.toString()) }
+
+    fun setClipboardForeground(focused: Boolean) { clipboardForeground.set(focused) }
+
+    suspend fun clipboard(token: Long, text: String?): String? = operation { owner ->
+        check(clipboardForeground.get() && isCurrent(token)) { "Clipboard is only available in the foreground." }
+        RustBindings.clipboard(owner, token, text)
+    }
+
+    suspend fun chat(token: Long, after: Long, text: String?): ChatUpdate =
+        operation(cancelSessionOnCancellation = false) { owner ->
+            check(isCurrent(token)) { "Desktop session changed." }
+            ChatUpdate.parse(RustBindings.chat(owner, token, after, text))
+        }
+
+    // The input gate only takes a native state lock and queues local events.
+    // Keep ordering at the Android event source instead of racing executor jobs.
+    fun controlGate(token: Long, on: Boolean): Boolean {
+        val owner = handle.get()
+        return owner != 0L && isCurrent(token) &&
+            runCatching { RustBindings.inputEnabled(owner, token, on) }.getOrDefault(false)
+    }
+
+    fun orderedInput(token: Long, event: JSONObject): Boolean {
+        val owner = handle.get()
+        return owner != 0L && isCurrent(token) &&
+            runCatching { RustBindings.input(owner, token, event.toString()) }.getOrDefault(false)
+    }
+
+    suspend fun refresh(thisGeneration: Long): Boolean =
+        operation { isCurrent(thisGeneration) && RustBindings.refresh(it, thisGeneration) }
+
+    suspend fun setBitrate(token: Long, kbps: Int): Boolean =
+        operation { isCurrent(token) && RustBindings.setBitrate(it, token, kbps) }
+
+    fun requestFrameFromDecodeWorker(token: Long): Boolean {
+        val owned = handle.get()
+        if (owned == 0L || !isCurrent(token)) return false
+        return runCatching { RustBindings.refresh(owned, token) }.getOrDefault(false)
+    }
+
+    fun cancel() {
+        val owned = synchronized(stateLock) {
+            generation.set(0)
+            handle.getAndSet(0)
+        }
+        if (owned != 0L) workers.execute {
+            try {
+                RustBindings.close(owned)
+                closed.complete(Unit)
+            } catch (failure: Throwable) {
+                closed.completeExceptionally(failure)
+            }
+        }
+    }
+
+    suspend fun close() {
+        cancel()
+        withContext(NonCancellable) { closed.await() }
+    }
+
+    private fun isCurrent(token: Long): Boolean = token != 0L && token == generation.get() && handle.get() != 0L
+
+    private suspend fun <T> operation(
+        owned: Long = handle.get(), cancelSessionOnCancellation: Boolean = true, run: (Long) -> T,
+    ): T = suspendCancellableCoroutine { continuation ->
+        if (owned == 0L) {
+            continuation.resumeWith(Result.failure(IllegalStateException("Session closed")))
+            return@suspendCancellableCoroutine
+        }
+        // A close runs on a separate worker, so it can interrupt a blocked pair/start.
+        if (cancelSessionOnCancellation) continuation.invokeOnCancellation { cancel() }
+        workers.execute {
+            if (continuation.isActive) {
+                continuation.resumeWith(runCatching { run(owned) })
+            }
+        }
+    }
+
+    fun reader(streamGeneration: Long, audio: Boolean = false): Reader = Reader(streamGeneration, audio)
+
+    internal data class Packet(val bytes: ByteBuffer, val keyframeOrLost: Boolean, val frameNumber: Long, val receiveUs: Long)
+
+    /** Single consumer. Packet bytes are valid only until the next poll on this reader. */
+    internal inner class Reader(private val token: Long, private val audio: Boolean) {
+        private var buffer = ByteBuffer.allocateDirect(if (audio) 8 * 1024 else 256 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+
+        fun poll(): Packet? {
+            if (!isCurrent(token)) return null
+            val owned = handle.get()
+            var written = RustBindings.poll(owned, token, buffer, audio)
+            if (written == RESIZE) {
+                val bytes = buffer.getLong(0)
+                check(bytes in 1..MAX_PACKET_BYTES.toLong()) { "Invalid native packet size" }
+                buffer = ByteBuffer.allocateDirect(HEADER + bytes.toInt()).order(ByteOrder.LITTLE_ENDIAN)
+                written = RustBindings.poll(owned, token, buffer, audio)
+            }
+            if (written <= 0 || !isCurrent(token)) return null
+            check(written == HEADER + buffer.getLong(0).toInt() && written <= buffer.capacity())
+            val payload = buffer.asReadOnlyBuffer()
+            payload.position(HEADER)
+            payload.limit(written)
+            return Packet(payload.slice(), buffer.getLong(8) != 0L, buffer.getLong(16), buffer.getLong(24))
+        }
+    }
+
+    data class Pcm(val bytes: ByteBuffer, val peak: Int, val concealed: Boolean)
+
+    fun pcmReader(token: Long) = PcmReader(token)
+
+    /** Single-consumer PCM buffer, valid until the next read. */
+    internal inner class PcmReader(private val token: Long) {
+        private val buffer = ByteBuffer.allocateDirect(2048).order(ByteOrder.LITTLE_ENDIAN)
+
+        fun read(): Pcm? {
+            if (!isCurrent(token)) return null
+            val count = RustBindings.pollPcm(handle.get(), token, buffer)
+            if (count <= 0 || !isCurrent(token)) return null
+            check(count == HEADER + buffer.getLong(0).toInt() && count <= buffer.capacity())
+            val bytes = buffer.asReadOnlyBuffer()
+            bytes.position(HEADER)
+            bytes.limit(count)
+            return Pcm(bytes.slice(), buffer.getLong(16).toInt(), buffer.getLong(8) != 0L)
+        }
+    }
+
+    private companion object {
+        val workers = Executors.newCachedThreadPool()
+        const val HEADER = 32
+        const val MAX_PACKET_BYTES = 8 * 1024 * 1024
+        const val RESIZE = -2
+    }
+}

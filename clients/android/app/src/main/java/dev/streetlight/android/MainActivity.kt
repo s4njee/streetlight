@@ -1,0 +1,522 @@
+package dev.streetlight.android
+
+import android.content.Intent
+import android.media.MediaCodecList
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.activity.compose.BackHandler
+import android.view.WindowManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+// Adapt Blackbird's design tokens to native Compose without a runtime web dependency.
+private val Canvas = Color(0xFF101214)
+private val Chrome = Color(0xFF15181B)
+private val Panel = Color(0xFF1A1E22)
+private val Rule = Color(0xFF33383E)
+private val TextPrimary = Color(0xFFE8EAED)
+private val Muted = Color(0xFFB6BBC1)
+private val Amber = Color(0xFFF59E0B)
+private val Colors = darkColorScheme(primary = Amber, background = Canvas, surface = Panel,
+    onPrimary = Canvas, onBackground = TextPrimary, onSurface = TextPrimary, onSurfaceVariant = Muted)
+
+class MainActivity : ComponentActivity() {
+    internal val viewer by viewModels<ViewerModel>()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Streetlight uses its dark palette even if Android's system theme is light.
+        val darkBars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = darkBars, navigationBarStyle = darkBars)
+        setContent {
+            val viewing = viewer.phase == ViewerModel.Phase.Viewing
+            var immersive by remember { mutableStateOf(false) }
+            DisposableEffect(viewing) {
+                if (viewing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                onDispose { if (viewing) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
+            LaunchedEffect(immersive) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                if (immersive) {
+                    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            MaterialTheme(colorScheme = Colors) { Viewer(viewer, immersive) { immersive = it } }
+        }
+    }
+
+    override fun onStop() {
+        viewer.windowFocusChanged(false)
+        super.onStop()
+        if (!isChangingConfigurations) {
+            viewer.stopDiscovery()
+            if (viewer.phase != ViewerModel.Phase.Idle) viewer.disconnect()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        viewer.windowFocusChanged(hasFocus)
+    }
+}
+
+@Composable
+private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    var diagnostics by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<String?>(null) }
+    val showReport: () -> Unit = {
+        model.pauseControl()
+        report = model.diagnosticReport()
+    }
+    var controlsRevealed by remember { mutableStateOf(false) }
+    var viewport by remember { mutableStateOf<RemoteViewport?>(null) }
+    val phase = model.phase
+    LaunchedEffect(phase) {
+        if (phase !in listOf(ViewerModel.Phase.Viewing, ViewerModel.Phase.Starting, ViewerModel.Phase.Reconnecting)) {
+            controlsRevealed = false
+            setFullscreen(false)
+        }
+    }
+    BackHandler(enabled = diagnostics || phase != ViewerModel.Phase.Idle) {
+        when {
+            diagnostics -> diagnostics = false
+            fullscreen -> { model.pauseControl(); controlsRevealed = false; setFullscreen(false) }
+            else -> model.disconnect()
+        }
+    }
+    Scaffold(containerColor = Canvas) { insets ->
+        Column(Modifier.fillMaxSize().padding(insets)) {
+            if (!fullscreen) Surface(color = Chrome) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Streetlight", style = MaterialTheme.typography.titleMedium)
+                    if (phase != ViewerModel.Phase.Idle) {
+                        TextButton(onClick = model::disconnect, enabled = phase != ViewerModel.Phase.Stopping) {
+                            Text(if (phase == ViewerModel.Phase.Viewing) "Disconnect" else "Cancel")
+                        }
+                    } else {
+                        TextButton(onClick = { diagnostics = !diagnostics }) {
+                            Text(if (diagnostics) "Back to connect" else "Device info")
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = Rule)
+            val spec = model.viewportSpec
+            if (spec != null && phase in listOf(ViewerModel.Phase.Viewing, ViewerModel.Phase.Starting, ViewerModel.Phase.Reconnecting)) {
+                Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black), contentAlignment = Alignment.Center) {
+                    AndroidView(factory = { context ->
+                        RemoteViewport(context, spec, model).also { viewport = it }
+                    }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = {
+                        if (viewport === it) viewport = null
+                    }, update = { it.sync(spec) })
+                    if (phase != ViewerModel.Phase.Viewing || model.metrics.presented == 0) {
+                        Box(Modifier.matchParentSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                            Text(when (phase) {
+                                ViewerModel.Phase.Reconnecting -> "Reconnecting in ${model.retrySeconds} s…"
+                                ViewerModel.Phase.Starting -> "Starting the picture…"
+                                else -> "Waiting for a picture…"
+                            }, color = Muted)
+                        }
+                    }
+                    if (fullscreen) {
+                        Surface(Modifier.align(Alignment.TopEnd), color = Chrome) {
+                            Row {
+                                if (model.controlling) TextButton(onClick = model::pauseControl,
+                                    modifier = Modifier.semantics { contentDescription = "Pause control" }) {
+                                    Text("Pause", Modifier.clearAndSetSemantics {})
+                                }
+                                TextButton(onClick = {
+                                    if (!controlsRevealed) model.pauseControl()
+                                    controlsRevealed = !controlsRevealed
+                                }, modifier = Modifier.semantics {
+                                    contentDescription = if (controlsRevealed) "Hide controls" else "Controls"
+                                }) { Text(if (controlsRevealed) "Hide" else "Controls", Modifier.clearAndSetSemantics {}) }
+                                TextButton(onClick = {
+                                    model.pauseControl()
+                                    controlsRevealed = false
+                                    setFullscreen(false)
+                                }, modifier = Modifier.semantics { contentDescription = "Exit full screen" }) {
+                                    Text("Exit", Modifier.clearAndSetSemantics {})
+                                }
+                            }
+                        }
+                    }
+                }
+                if (phase == ViewerModel.Phase.Viewing && (!fullscreen || controlsRevealed)) {
+                    SessionStrip(model, viewport, showReport, fullscreen) {
+                        model.pauseControl()
+                        controlsRevealed = false
+                        setFullscreen(!fullscreen)
+                    }
+                }
+            } else {
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (diagnostics) {
+                        BringUp()
+                        Button(onClick = showReport) { Text("Preview diagnostic report") }
+                    } else when (phase) {
+                        ViewerModel.Phase.Idle -> {
+                            Text("Connect to a computer", style = MaterialTheme.typography.headlineSmall)
+                            Text("Enter a Streetlight host address. New connections start view-only.", color = Muted)
+                            OutlinedTextField(value = model.address, onValueChange = { model.address = it },
+                                label = { Text("Host address") }, placeholder = { Text("hostname or IP:port") },
+                                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = { model.connect() }))
+                            Button(onClick = model::connect, enabled = model.address.isNotBlank()) { Text("Connect") }
+                            model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            Computers(model)
+                        }
+                        ViewerModel.Phase.Pairing -> {
+                            Text("Approve pairing", style = MaterialTheme.typography.headlineSmall)
+                            Text("Enter this PIN on ${model.hostName ?: "the host"} and approve the tablet.", color = Muted)
+                            Text(model.pin.orEmpty(), color = Amber, style = MaterialTheme.typography.displaySmall,
+                                fontFamily = FontFamily.Monospace)
+                        }
+                        ViewerModel.Phase.ChooseDisplay -> {
+                            Text("Choose a display", style = MaterialTheme.typography.headlineSmall)
+                            model.error?.let { Text(it, color = Muted) }
+                            model.displays.forEach { display ->
+                                Button(onClick = { model.selectDisplay(display) }) {
+                                    Text(listOf(display.label, display.detail).filter(String::isNotBlank).joinToString(" · "))
+                                }
+                            }
+                            TextButton(onClick = model::refreshDisplayChoices) { Text("Refresh displays") }
+                        }
+                        ViewerModel.Phase.Connecting, ViewerModel.Phase.Starting, ViewerModel.Phase.Reconnecting,
+                        ViewerModel.Phase.Stopping, ViewerModel.Phase.Viewing -> {
+                            Text(when (phase) {
+                                ViewerModel.Phase.Connecting -> "Connecting"
+                                ViewerModel.Phase.Stopping -> "Disconnecting"
+                                ViewerModel.Phase.Reconnecting -> "Reconnecting to the saved host"
+                                else -> "Starting the desktop"
+                            }, style = MaterialTheme.typography.headlineSmall)
+                            Text(model.hostName ?: model.address, color = Muted)
+                            if (phase == ViewerModel.Phase.Reconnecting) {
+                                Text("Next attempt in ${model.retrySeconds} s. Input stays off after reconnect.", color = Muted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report?.let { text ->
+        AlertDialog(
+            onDismissRequest = { report = null },
+            title = { Text("Diagnostic report") },
+            text = {
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("This report omits host addresses, pairing data, screen contents, and input.")
+                    Text(text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    report = null
+                    val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_SUBJECT, "Streetlight Android diagnostic report")
+                        .putExtra(Intent.EXTRA_TEXT, text)
+                    context.startActivity(Intent.createChooser(intent, "Share diagnostic report"))
+                }) { Text("Share report") }
+            },
+            dismissButton = { TextButton(onClick = { report = null }) { Text("Close") } },
+        )
+    }
+}
+
+@Composable private fun Computers(model: ViewerModel) {
+    var editing by remember { mutableStateOf<SavedHost?>(null) }
+    var forgetting by remember { mutableStateOf<SavedHost?>(null) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("Computers", style = MaterialTheme.typography.titleMedium)
+        TextButton(onClick = model::scan, enabled = !model.scanning) { Text(if (model.scanning) "Scanning…" else "Scan LAN") }
+    }
+    if (model.savedHosts.isNotEmpty()) {
+        Text("Saved", color = Muted, style = MaterialTheme.typography.labelLarge)
+        model.savedHosts.forEach { host ->
+            Surface(color = Panel, shape = MaterialTheme.shapes.medium) {
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(host.label, style = MaterialTheme.typography.titleSmall)
+                    Text(host.route, color = Muted, style = MaterialTheme.typography.bodySmall)
+                    Row {
+                        TextButton(onClick = { model.connect(host) }) { Text("Connect") }
+                        TextButton(onClick = { editing = host }) { Text("Edit") }
+                        TextButton(onClick = { forgetting = host }) { Text("Forget") }
+                    }
+                }
+            }
+        }
+    }
+    if (model.nearbyHosts.isNotEmpty()) {
+        Text("On this network", color = Muted, style = MaterialTheme.typography.labelLarge)
+        model.nearbyHosts.forEach { host ->
+            Surface(color = Panel, shape = MaterialTheme.shapes.medium) {
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(host.label, style = MaterialTheme.typography.titleSmall)
+                    Text(host.address, color = Muted, style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { model.connect(host) }) { Text("Connect") }
+                }
+            }
+        }
+    }
+    model.discoveryStatus?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
+
+    editing?.let { host ->
+        var name by remember(host) { mutableStateOf(host.alias.orEmpty()) }
+        var route by remember(host) { mutableStateOf(host.preferred.orEmpty()) }
+        AlertDialog(onDismissRequest = { editing = null }, title = { Text("Edit saved computer") }, text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("Nickname") }, singleLine = true)
+                OutlinedTextField(route, { route = it }, label = { Text("Preferred address") },
+                    placeholder = { Text(host.endpoint) }, singleLine = true)
+            }
+        }, confirmButton = {
+            TextButton(onClick = { model.editHost(host, name, route); editing = null }) { Text("Save") }
+        }, dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } })
+    }
+    forgetting?.let { host ->
+        AlertDialog(onDismissRequest = { forgetting = null }, title = { Text("Forget ${host.label}?") },
+            text = { Text("Pair again to reconnect. This does not change permissions on the host computer.") },
+            confirmButton = {
+                TextButton(onClick = { model.forgetHost(host); forgetting = null }) { Text("Forget") }
+            }, dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } })
+    }
+}
+
+@Composable private fun SessionStrip(model: ViewerModel, viewport: RemoteViewport?, report: () -> Unit,
+                                     fullscreen: Boolean, toggleFullscreen: () -> Unit) {
+    val info = model.stream
+    var clipboard by remember(info?.generation) { mutableStateOf(false) }
+    var chat by remember(info?.generation) { mutableStateOf(false) }
+    var options by remember { mutableStateOf(false) }
+    var help by remember { mutableStateOf(false) }
+    HorizontalDivider(color = Rule)
+    Surface(color = Chrome) {
+        Column {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f)) {
+                Text(if (model.controlling) "Controlling" else "View only",
+                    color = Amber, style = MaterialTheme.typography.labelLarge)
+                Text(model.hostName.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = Muted, style = MaterialTheme.typography.labelMedium)
+            }
+            if (info?.audio == true) {
+                TextButton(onClick = model::toggleMute) { Text(if (model.muted) "Sound on" else "Mute") }
+            }
+            Box {
+                TextButton(onClick = { model.pauseControl(); options = true }) { Text("Picture") }
+                DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                    DropdownMenuItem(text = { Text("Fit to screen") },
+                        onClick = { options = false; model.chooseActualPixels(false) })
+                    DropdownMenuItem(text = { Text("Actual pixels") },
+                        onClick = { options = false; model.chooseActualPixels(true) })
+                    DropdownMenuItem(text = { Text(if (fullscreen) "Exit full screen" else "Full screen") },
+                        onClick = { options = false; toggleFullscreen() })
+                    if (model.displays.size > 1) {
+                        model.displays.forEach { display ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(display.label + if (model.selectedDisplay == display) " (selected)" else "")
+                                        if (display.detail.isNotEmpty()) Text(display.detail, color = Muted,
+                                            style = MaterialTheme.typography.labelSmall)
+                                    }
+                                },
+                                onClick = { options = false; model.selectDisplay(display) },
+                            )
+                        }
+                        HorizontalDivider(color = Rule)
+                    }
+                    DropdownMenuItem(text = { Text("Refresh picture") }, onClick = { options = false; model.refreshPicture() })
+                    DropdownMenuItem(text = { Text("Preview diagnostic report") }, onClick = { options = false; report() })
+                    ViewerModel.Quality.entries.forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text(preset.label + if (model.quality == preset) " (selected)" else "") },
+                            onClick = { options = false; model.chooseQuality(preset) },
+                        )
+                    }
+                    if (model.canChooseSmooth) {
+                        HorizontalDivider(color = Rule)
+                        VideoMode.entries.forEach { mode ->
+                            DropdownMenuItem(text = { Text(mode.label +
+                                if (model.videoMode != mode || model.videoNotice != null) " (restart)" else " (selected)") },
+                                onClick = { options = false; model.chooseVideoMode(mode) })
+                        }
+                    }
+                    if (model.canChooseHevc && model.canChooseAvc) {
+                        HorizontalDivider(color = Rule)
+                        listOf(false to "H.264 compatibility", true to "Prefer HEVC").forEach { (hevc, label) ->
+                            DropdownMenuItem(text = { Text(label +
+                                if (model.preferHevc != hevc || model.videoNotice != null) " (restart)" else " (selected)") },
+                                onClick = { options = false; model.chooseVideo(model.videoMode, hevc) })
+                        }
+                    }
+                }
+            }
+        }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Text(info?.label.orEmpty(), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = Muted, style = MaterialTheme.typography.labelMedium)
+            model.videoNotice?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = Muted, style = MaterialTheme.typography.labelSmall) }
+            Text(when {
+                info?.audio != true -> "Audio unavailable"
+                model.muted -> "Muted"
+                model.audioIssue != null -> model.audioIssue.orEmpty()
+                model.audioMetrics?.samples == 0L || model.audioMetrics == null -> "Waiting for audio"
+                model.audioMetrics?.silent == true -> "Host audio is silent"
+                else -> "Host audio playing"
+            }, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, style = MaterialTheme.typography.labelSmall)
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (model.canChat) {
+                TextButton(onClick = { model.pauseControl(); chat = true }) { Text("Chat") }
+            }
+            if (model.canReadClipboard || model.canWriteClipboard) {
+                TextButton(onClick = { model.pauseControl(); clipboard = !clipboard }) {
+                    Text(if (clipboard) "Hide clipboard" else "Clipboard")
+                }
+            }
+            if (model.canControl) {
+                TextButton(onClick = {
+                    if (model.controlling) model.pauseControl()
+                    else if (viewport?.hasWindowFocus() == true) model.takeControl()
+                }, enabled = model.controlling || model.metrics.presented > 0) {
+                    Text(if (model.controlling) "Pause control" else "Take control")
+                }
+                if (model.canTouch) TextButton(onClick = { model.chooseDirectTouch(!model.directTouch) }) {
+                    Text(if (model.directTouch) "Direct touch" else "Trackpad")
+                }
+                if (model.controlling) {
+                    TextButton(onClick = { viewport?.showKeyboard() }) { Text("Keyboard") }
+                    for ((label, spoken, code) in listOf(Triple("Esc", "Escape", RemoteKeys.ESC),
+                        Triple("Tab", "Tab", RemoteKeys.TAB), Triple("↑", "Up arrow", 103), Triple("↓", "Down arrow", 108),
+                        Triple("←", "Left arrow", 105), Triple("→", "Right arrow", 106))) {
+                        TextButton(modifier = Modifier.semantics { contentDescription = spoken },
+                            onClick = { viewport?.shortcut(code) }) { Text(label, Modifier.clearAndSetSemantics {}) }
+                    }
+                    for ((label, code) in listOf("Ctrl" to RemoteKeys.CTRL, "Alt" to RemoteKeys.ALT,
+                        "Shift" to RemoteKeys.SHIFT, "Meta" to RemoteKeys.META)) {
+                        FilterChip(modifier = Modifier.padding(horizontal = 3.dp),
+                            selected = viewport?.nextModifiers?.contains(code) == true,
+                            onClick = { viewport?.toggleModifier(code) }, label = { Text(label) })
+                    }
+                }
+            } else Text("Host has not granted control", color = Muted, style = MaterialTheme.typography.labelMedium)
+            TextButton(onClick = { model.pauseControl(); help = true }) { Text("Gestures") }
+        }
+        if (clipboard) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            if (model.canWriteClipboard) TextButton(onClick = { model.exchangeClipboard(true) },
+                enabled = !model.clipboardBusy) { Text("Send tablet clipboard") }
+            if (model.canReadClipboard) TextButton(onClick = { model.exchangeClipboard(false) },
+                enabled = !model.clipboardBusy) { Text("Copy host clipboard") }
+            model.clipboardStatus?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelSmall) }
+        }
+        }
+    }
+    if (chat && model.canChat && info != null) {
+        SessionChatDialog(model, info.generation) { chat = false }
+    }
+    if (help) AlertDialog(onDismissRequest = { help = false }, title = { Text("Viewer gestures") },
+        text = { Text("Slide to move the pointer. Tap to click, tap with two fingers to right-click, hold to drag, and slide with two fingers to scroll. Pinch to zoom. In view-only, drag to pan a zoomed picture. Direct touch is available only when the host supports it.") },
+        confirmButton = { TextButton(onClick = { help = false }) { Text("Done") } })
+}
+
+@Composable
+private fun BringUp() {
+    var facts by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
+    LaunchedEffect(Unit) { facts = withContext(Dispatchers.IO) { DeviceFacts.read() } }
+    Text("Device readiness", style = MaterialTheme.typography.headlineSmall)
+    Surface(color = Panel, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            facts?.forEach { (label, value) ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(label, color = Muted, style = MaterialTheme.typography.labelMedium)
+                    Text(value, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                }
+            } ?: Text("Checking native library and hardware decoders…")
+        }
+    }
+}
+
+internal object DeviceFacts {
+    fun read(): List<Pair<String, String>> = listOf(
+        "Device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+        "Android" to "${Build.VERSION.RELEASE}  ·  API ${Build.VERSION.SDK_INT}",
+        "ABI" to Build.SUPPORTED_ABIS.joinToString(),
+        "Rust bridge" to runCatching { "JNI ABI ${RustBindings.abiVersion()}" }.getOrElse { "Could not load native library" },
+        "Hardware H.264" to hardwareDecoder("video/avc"),
+        "Hardware HEVC" to hardwareDecoder("video/hevc"),
+    )
+
+    private fun hardwareDecoder(mime: String): String = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence()
+            .filter { !it.isEncoder && it.isHardwareAccelerated && !it.isAlias && it.supportedTypes.contains(mime) }
+            .map { it.name }.distinct().joinToString().ifEmpty { "Not advertised" }
+    }.getOrElse { "Could not query" }
+}

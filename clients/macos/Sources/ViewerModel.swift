@@ -1,0 +1,334 @@
+import Foundation
+import SwiftUI
+import VideoToolbox
+
+@MainActor
+final class ViewerModel: ObservableObject {
+    enum Phase: Equatable { case idle, connecting, reconnecting, pairing, starting, viewing }
+    enum VirtualResolution: String, CaseIterable, Identifiable {
+        case hd = "1280 × 720", fullHD = "1920 × 1080", quadHD = "2560 × 1440"
+        var id: Self { self }
+        var dimensions: (Int, Int) { switch self {
+        case .hd: (1280, 720)
+        case .fullHD: (1920, 1080)
+        case .quadHD: (2560, 1440)
+        } }
+    }
+
+    @Published var address = ""
+    @Published var codec: Codec = .h264
+    @Published var virtualDisplay = false
+    @Published var virtualResolution: VirtualResolution = .fullHD
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var hosts: [HostEntry] = []
+    @Published private(set) var scanning = false
+    @Published private(set) var pin: String?
+    @Published private(set) var info: StreamInfo?
+    @Published private(set) var hostName: String?
+    @Published private(set) var error: String?
+    @Published private(set) var stats = LinkStats()
+    @Published private(set) var media: DesktopMedia?
+    @Published private(set) var access: AccessFlags?
+    @Published private(set) var backoffSeconds = 0
+    @Published var control = false { didSet { if !control { input.release(); focused = false } } }
+    @Published var focused = false
+    @Published var actualPixels = false
+    @Published private(set) var displayList: RemoteDisplayList?
+    @Published private(set) var target: RemoteDisplayTarget?
+    @Published private(set) var quality: UInt32 = 20_000
+    @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
+
+    let input = RemoteInput()
+    let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    private let work = DispatchQueue(label: "dev.streetlight.connection", qos: .userInitiated)
+    private var generation = UUID()
+    private var peer: CorePeer?
+    private var discovered: [HostEntry] = []
+    private var aliases: [String: String] = [:]
+    private var draining = 0
+    private var currentFingerprint: String?
+    private var retry: Retry?
+    private var retryJob: DispatchWorkItem?
+
+    private struct Retry {
+        let target, fingerprint: String
+        var number = 0
+    }
+
+    init() {
+        if let data = try? Data(contentsOf: aliasesURL),
+           let saved = try? JSONDecoder().decode([String: String].self, from: data) { aliases = saved }
+        updateHosts()
+    }
+
+    var canConnect: Bool { phase == .idle && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var isWorking: Bool { phase != .idle && phase != .viewing }
+
+    func scan() {
+        guard !scanning else { return }
+        scanning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = CorePeer.discover()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scanning = false
+                self.discovered = result
+                self.updateHosts()
+            }
+        }
+    }
+
+    func select(_ host: HostEntry) {
+        guard phase == .idle else { return }
+        address = host.address
+        error = nil
+    }
+
+    func forget(_ host: HostEntry) {
+        guard phase == .idle, let fp = host.fingerprint else { return }
+        CorePeer.forget(fp)
+        aliases = aliases.filter { $0.value != fp }
+        saveAliases()
+        updateHosts()
+        error = nil
+    }
+
+    func edit(_ host: HostEntry, name: String, endpoint: String) {
+        guard phase == .idle, let fingerprint = host.fingerprint else { return }
+        if CorePeer.edit(fingerprint, name: name, address: endpoint) {
+            updateHosts()
+            if let updated = hosts.first(where: { $0.fingerprint == fingerprint }) { select(updated) }
+        } else { error = "Could not save that name or address." }
+    }
+
+    func connect() {
+        guard canConnect else { return }
+        let target = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = hosts.first(where: { $0.address == target && $0.fingerprint != nil })?.fingerprint
+            ?? aliases[target.lowercased()]
+        dial(target, expected: expected)
+    }
+
+    private func dial(_ target: String, expected: String?) {
+        let id = UUID()
+        generation = id
+        error = nil
+        hostName = nil
+        stats = LinkStats()
+        phase = .connecting
+        let codecs: [Codec] = canHEVC ? [.h264, .hevc] : [.h264]
+        work.async { [weak self] in
+            let result = Result { try CorePeer.connect(target, codecs: codecs, expected: expected) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else {
+                    if case let .success((peer, _)) = result { peer.close() }
+                    return
+                }
+                switch result {
+                case let .success((peer, welcome)): self.connected(peer, welcome: welcome, target: target, id: id)
+                case let .failure(error):
+                    if self.retry != nil && !error.localizedDescription.contains("identity changed") { self.scheduleRetry() }
+                    else { self.end(error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private func connected(_ peer: CorePeer, welcome: HostWelcome, target: String, id: UUID) {
+        self.peer = peer
+        let knownAtAddress = hosts.first { $0.fingerprint != nil && $0.address == welcome.host_addr }?.fingerprint
+        if [aliases[target.lowercased()], knownAtAddress].compactMap({ $0 }).contains(where: { $0 != welcome.host_fingerprint }) {
+            end("This address presented a different host identity. Verify the host before forgetting the saved device and pairing again.")
+            return
+        }
+        hostName = welcome.host_name
+        currentFingerprint = welcome.host_fingerprint
+        if retry != nil && !welcome.paired { end("The host no longer trusts this Mac. Reconnect manually to request approval."); return }
+        if welcome.paired {
+            remember(target, welcome.host_fingerprint)
+            start(peer, id: id, capabilities: welcome.capabilities)
+            return
+        }
+        guard let pin = CorePeer.pin() else { end("Could not generate a secure pairing PIN."); return }
+        self.pin = pin
+        phase = .pairing
+        work.async { [weak self] in
+            let result = Result { try peer.pair(pin: pin) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.pin = nil
+                switch result {
+                case .success:
+                    self.remember(target, welcome.host_fingerprint)
+                    self.start(peer, id: id, capabilities: welcome.capabilities)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func start(_ peer: CorePeer, id: UUID, capabilities: DesktopCapabilities?) {
+        var chosen = codec
+        var useVirtual = virtualDisplay
+        if let capabilities {
+            if !capabilities.codecs.contains(chosen.rawValue) {
+                guard let shared = [Codec.h264, .hevc].first(where: { ($0 == .h264 || canHEVC) && capabilities.codecs.contains($0.rawValue) }) else {
+                    end("This host and Mac have no video codec in common."); return
+                }
+                chosen = shared
+            }
+            if useVirtual && !capabilities.virtual_display { useVirtual = false }
+            if !useVirtual && !capabilities.mirror { useVirtual = capabilities.virtual_display }
+            if !useVirtual && !capabilities.mirror { end("This host has no shareable displays."); return }
+        }
+        let (width, height) = useVirtual ? virtualResolution.dimensions : (1920, 1080)
+        let request = StreamRequest(display: .init(width: width, height: height, virtual_display: useVirtual), codec: chosen)
+        runStream(peer, id: id, request: request, selection: nil,
+                  listDisplays: !useVirtual && capabilities?.displaySelection == true)
+    }
+
+    private func runStream(_ peer: CorePeer, id: UUID, request: StreamRequest, selection: RemoteDisplayTarget?,
+                           listDisplays: Bool, previous: DesktopMedia? = nil) {
+        phase = .starting
+        let media = DesktopMedia(muted: muted) { [weak peer] in peer?.refreshPicture() }
+        self.media = media
+        let kbps = quality
+        work.async { [weak self] in
+            if let previous { withExtendedLifetime(previous) { peer.stop() } }
+            let result = Result {
+                let list = listDisplays ? try peer.displays() : nil
+                let chosen = selection ?? list?.default_id.map(RemoteDisplayTarget.display)
+                let info = try peer.start(request, media: media, target: chosen)
+                if kbps != 20_000 { peer.setBitrate(kbps) }
+                return (info, list, chosen)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                switch result {
+                case let .success((info, list, chosen)):
+                    self.info = info
+                    self.displayList = list
+                    self.target = chosen
+                    self.access = peer.access
+                    self.retry = nil
+                    self.input.peer = peer
+                    self.phase = .viewing
+                    media.setMuted(self.muted)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func selectDisplay(_ selection: RemoteDisplayTarget) {
+        guard phase == .viewing, selection != target, let peer, let previous = media, let info else { return }
+        control = false
+        input.peer = nil
+        focused = false
+        runStream(peer, id: generation, request: StreamRequest(display: .init(virtual_display: false), codec: info.codec),
+                  selection: selection, listDisplays: true, previous: previous)
+    }
+
+    func selectQuality(_ kbps: UInt32) { quality = kbps; peer?.setBitrate(kbps) }
+
+    func sendShortcut(_ codes: [UInt16]) {
+        guard phase == .viewing, control, access?.control != false, let peer else { return }
+        input.release()
+        for code in codes { peer.key(code, true) }
+        for code in codes.reversed() { peer.key(code, false) }
+    }
+
+    func tick() {
+        guard phase == .viewing, let peer else { return }
+        if let reason = peer.stopReason {
+            let plan = currentFingerprint.map { Retry(target: address.trimmingCharacters(in: .whitespacesAndNewlines), fingerprint: $0) }
+            if peer.reconnectable, let plan {
+                end()
+                retry = plan
+                scheduleRetry()
+            } else { end(reason) }
+            return
+        }
+        stats = peer.stats
+    }
+
+    private func scheduleRetry() {
+        guard var attempt = retry, attempt.number < 4 else { end("The connection stayed offline. Try connecting again."); return }
+        backoffSeconds = 1 << attempt.number
+        attempt.number += 1
+        retry = attempt
+        phase = .reconnecting
+        let job = DispatchWorkItem { [weak self] in
+            guard let self, self.phase == .reconnecting, let retry = self.retry else { return }
+            self.dial(retry.target, expected: retry.fingerprint)
+        }
+        retryJob = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(backoffSeconds), execute: job)
+    }
+
+    func refreshPicture() { if phase == .viewing { peer?.refreshPicture() } }
+
+    func end(_ message: String? = nil, onFinished: (() -> Void)? = nil) {
+        let wasViewing = phase == .viewing
+        retryJob?.cancel()
+        retryJob = nil
+        retry = nil
+        currentFingerprint = nil
+        generation = UUID()
+        control = false
+        input.peer = nil
+        let old = peer, oldMedia = media
+        peer = nil
+        info = nil
+        displayList = nil
+        target = nil
+        access = nil
+        media = nil
+        pin = nil
+        phase = .idle
+        error = message
+        if let old {
+            draining += 1
+            if !wasViewing { old.close() } // Interrupt blocked pairing or startup.
+            work.async { [weak self] in
+                // Keep the callback context alive until Rust has joined its receiver.
+                withExtendedLifetime(oldMedia) { if oldMedia != nil { old.stop() } }
+                old.close()
+                DispatchQueue.main.async { [weak self] in
+                    self?.draining -= 1
+                    onFinished?()
+                }
+            }
+        } else if draining > 0, let onFinished {
+            // Closing the app immediately after pressing Disconnect must still
+            // wait for the in-flight local teardown.
+            work.async { DispatchQueue.main.async { onFinished() } }
+        } else {
+            onFinished?()
+        }
+    }
+
+    func prepareToQuit(onFinished: @escaping () -> Void) -> Bool {
+        guard peer != nil || draining > 0 else { return false }
+        end(onFinished: onFinished)
+        return true
+    }
+
+    private var aliasesURL: URL { URL(fileURLWithPath: CorePeer.dataDirectory).appendingPathComponent("addresses.json") }
+    private func saveAliases() {
+        if let data = try? JSONEncoder().encode(aliases) { try? data.write(to: aliasesURL, options: .atomic) }
+    }
+    private func remember(_ target: String, _ fp: String) {
+        aliases[target.lowercased()] = fp
+        saveAliases()
+        updateHosts()
+    }
+    private func updateHosts() {
+        let known = CorePeer.knownHosts().map { entry in
+            var item = entry
+            item.online = discovered.contains { $0.address == entry.address }
+            return item
+        }
+        hosts = known + discovered.filter { candidate in !known.contains { $0.address == candidate.address } }
+    }
+}

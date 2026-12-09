@@ -1,0 +1,195 @@
+import Foundation
+import StreetlightCore
+
+struct HostWelcome: Decodable {
+    let host_name, host_fingerprint, host_addr: String
+    let paired: Bool
+    let capabilities: DesktopCapabilities?
+}
+
+struct DesktopCapabilities: Decodable {
+    let codecs: [String]
+    let mirror, virtual_display, keyboard_mouse, audio: Bool
+    let extensions: [UInt16]
+    var displaySelection: Bool { extensions.contains(1) }
+}
+
+struct AccessFlags: Codable, Equatable {
+    var view, control, audio: Bool
+    var clipboardRead = false
+    var clipboardWrite = false
+    var chat = false
+    var fileSend = false
+    var fileReceive = false
+
+    enum CodingKeys: String, CodingKey {
+        case view, control, audio, chat
+        case clipboardRead = "clipboard_read"
+        case clipboardWrite = "clipboard_write"
+        case fileSend = "file_send"
+        case fileReceive = "file_receive"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        view = try values.decode(Bool.self, forKey: .view)
+        control = try values.decode(Bool.self, forKey: .control)
+        audio = try values.decode(Bool.self, forKey: .audio)
+        clipboardRead = try values.decodeIfPresent(Bool.self, forKey: .clipboardRead) ?? false
+        clipboardWrite = try values.decodeIfPresent(Bool.self, forKey: .clipboardWrite) ?? false
+        chat = try values.decodeIfPresent(Bool.self, forKey: .chat) ?? false
+        fileSend = try values.decodeIfPresent(Bool.self, forKey: .fileSend) ?? false
+        fileReceive = try values.decodeIfPresent(Bool.self, forKey: .fileReceive) ?? false
+    }
+}
+
+struct HostEntry: Identifiable, Equatable {
+    var id: String { fingerprint ?? address }
+    let name, address: String
+    let fingerprint: String?
+    var online: Bool
+    var lastUsed: UInt64 = 0
+}
+
+private struct SavedHost: Decodable {
+    let name, last_addr, fingerprint: String
+    let display_name, preferred_addr: String?
+    let last_used: UInt64?
+}
+private struct DiscoveredHost: Decodable { let name, addr: String }
+
+struct LinkStats: Decodable {
+    var fps: Double = 0
+    var rtt_ms: Double = 0
+    var frames_lost: UInt64 = 0
+    var frames_recovered: UInt64 = 0
+    var idr_requests: UInt64 = 0
+    var keyframes: UInt64 = 0
+}
+
+protocol InputPeer: AnyObject {
+    func key(_ code: UInt16, _ down: Bool)
+    func point(_ x: UInt16, _ y: UInt16)
+    func button(_ number: UInt8, _ down: Bool)
+    func scroll(_ x: Int32, _ y: Int32)
+}
+
+final class CorePeer: InputPeer, @unchecked Sendable {
+    private let handle: OpaquePointer
+    private init(_ handle: OpaquePointer) { self.handle = handle }
+    deinit { sl_free(handle) }
+
+    static var dataDirectory: String {
+        let directory = ProcessInfo.processInfo.environment["STREETLIGHT_DATA_DIR"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Streetlight", isDirectory: true)
+        return directory.path
+    }
+
+    static func connect(_ address: String, codecs: [Codec] = [.h264, .hevc], expected: String? = nil) throws -> (CorePeer, HostWelcome) {
+        let caps: [String: Any] = ["codecs": codecs.map(\.rawValue), "hdr": false, "max_width": 3840,
+                                  "max_height": 2160, "max_fps": 60, "audio_channels": 2, "cursor_metadata": false]
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: caps), as: UTF8.self)
+        let name = Host.current().localizedName ?? "Streetlight for Mac"
+        var welcome: UnsafeMutablePointer<CChar>?, err: UnsafeMutablePointer<CChar>?
+        guard let handle = sl_connect_pinned(address, name, dataDirectory, json, expected ?? "", &welcome, &err) else {
+            throw ViewerError(take(err) ?? "Could not connect to the host.")
+        }
+        let peer = CorePeer(handle)
+        let value = try decode(HostWelcome.self, take(welcome))
+        return (peer, value)
+    }
+
+    func pair(pin: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        let result = sl_pair(handle, pin, &err)
+        guard result == 1 else {
+            throw ViewerError(result < 0 ? Self.take(err) ?? "Pairing failed." : "The PIN did not match, or the host declined pairing.")
+        }
+    }
+
+    func displays() throws -> RemoteDisplayList {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let json = Self.take(sl_displays_json(handle, &err)) else {
+            throw ViewerError(Self.take(err) ?? "The host did not return a display list.")
+        }
+        return try Self.decode(RemoteDisplayList.self, json)
+    }
+
+    func start(_ request: StreamRequest, media: DesktopMedia, target: RemoteDisplayTarget? = nil) throws -> StreamInfo {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        var err: UnsafeMutablePointer<CChar>?
+        let opaque = Unmanaged.passUnretained(media).toOpaque()
+        let reply: UnsafeMutablePointer<CChar>?
+        if let target {
+            let selection = String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+            reply = sl_start_display_configured(handle, json, selection, configureMedia, receiveVideo, receiveAudio, opaque, &err)
+        } else {
+            reply = sl_start_configured(handle, json, configureMedia, receiveVideo, receiveAudio, opaque, &err)
+        }
+        guard let info = Self.take(reply) else {
+            throw ViewerError(Self.take(err) ?? "The stream could not start.")
+        }
+        return try Self.decode(StreamInfo.self, info)
+    }
+
+    func close() { sl_cancel(handle) }
+    func stop() { sl_stop(handle) }
+    func setBitrate(_ kbps: UInt32) { sl_set_bitrate(handle, kbps) }
+    func refreshPicture() { sl_request_idr(handle) }
+    func key(_ code: UInt16, _ down: Bool) { sl_input_key(handle, code, down) }
+    func point(_ x: UInt16, _ y: UInt16) { sl_input_mouse_abs(handle, x, y) }
+    func button(_ number: UInt8, _ down: Bool) { sl_input_mouse_button(handle, number, down) }
+    func scroll(_ x: Int32, _ y: Int32) { sl_input_scroll(handle, x, y) }
+
+    var stopReason: String? { Self.take(sl_stopped_reason(handle)) }
+    var reconnectable: Bool { sl_reconnectable(handle) }
+    var access: AccessFlags? { try? Self.decode(AccessFlags.self, Self.take(sl_permissions_json(handle))) }
+    var stats: LinkStats { (try? Self.decode(LinkStats.self, Self.take(sl_stats_json(handle)))) ?? LinkStats() }
+
+    static func knownHosts() -> [HostEntry] {
+        let saved = (try? decode([SavedHost].self, take(sl_known_hosts_json(dataDirectory)))) ?? []
+        return saved.map { HostEntry(name: $0.display_name ?? $0.name, address: $0.preferred_addr ?? $0.last_addr,
+                                    fingerprint: $0.fingerprint, online: false, lastUsed: $0.last_used ?? 0) }
+            .sorted { $0.lastUsed == $1.lastUsed ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.lastUsed > $1.lastUsed }
+    }
+
+    static func discover() -> [HostEntry] {
+        let found = (try? decode([DiscoveredHost].self, take(sl_discover_json(1_800)))) ?? []
+        return found.map { HostEntry(name: $0.name, address: $0.addr, fingerprint: nil, online: true) }
+    }
+
+    static func forget(_ fingerprint: String) { sl_forget_host(dataDirectory, fingerprint) }
+    static func edit(_ fingerprint: String, name: String, address: String) -> Bool { sl_edit_host(dataDirectory, fingerprint, name, address) }
+    static func pin() -> String? { take(sl_random_pin()) }
+
+    static func decode<T: Decodable>(_ type: T.Type, _ json: String?) throws -> T {
+        guard let json else { throw ViewerError("Streetlight returned no data.") }
+        return try JSONDecoder().decode(type, from: Data(json.utf8))
+    }
+
+    private static func take(_ p: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let p else { return nil }
+        defer { sl_string_free(p) }
+        return String(cString: p)
+    }
+}
+
+private let configureMedia: sl_configure_cb = { context, json in
+    guard let context, let json,
+          let info = try? CorePeer.decode(StreamInfo.self, String(cString: json)) else { return false }
+    return Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue().configure(info)
+}
+
+private let receiveVideo: sl_video_cb = { context, bytes, count, _, keyframe, _ in
+    guard let context, let bytes, count > 0 else { return }
+    let media = Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue()
+    media.video(UnsafeBufferPointer(start: bytes, count: count), keyframe: keyframe)
+}
+
+private let receiveAudio: sl_audio_cb = { context, bytes, count in
+    guard let context, let bytes, count > 0 else { return }
+    let media = Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue()
+    media.audio(UnsafeBufferPointer(start: bytes, count: count))
+}

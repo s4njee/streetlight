@@ -1,0 +1,731 @@
+import Foundation
+import OSLog
+import SwiftUI
+import VideoToolbox
+
+/// Cross-thread cancellation slot. A connect that returns after cancellation
+/// cannot install its handle or update the current generation.
+final class ViewerAttempt: @unchecked Sendable {
+    let route: String
+    let expected: String?
+    private let lock = NSLock()
+    private var cancelled = false
+    private var connection: (any ViewerPeer)?
+
+    init(route: String, expected: String?) { self.route = route; self.expected = expected }
+    var peer: (any ViewerPeer)? { lock.withLock { connection } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func install(_ peer: any ViewerPeer) -> Bool {
+        let installed = lock.withLock {
+            guard !cancelled else { return false }
+            connection = peer
+            return true
+        }
+        if !installed { peer.cancel() }
+        return installed
+    }
+
+    func invalidate(interrupt: Bool) {
+        let peer = lock.withLock {
+            cancelled = true
+            return connection
+        }
+        if interrupt { peer?.cancel() }
+    }
+
+    /// Runs on the serial worker after in-flight connect, pair or start returns.
+    func drain() {
+        let peer = lock.withLock {
+            let peer = connection
+            connection = nil
+            return peer
+        }
+        peer?.stop()
+        peer?.cancel()
+    }
+}
+
+private final class ClipboardFlight: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    var isActive: Bool { lock.withLock { active } }
+    func cancel() { lock.withLock { active = false } }
+}
+
+@MainActor
+final class ViewerModel: ObservableObject {
+    enum Phase: Equatable { case hosts, connecting, pairing, starting, viewing, reconnecting }
+
+    private struct Recovery {
+        let id = UUID()
+        let fingerprint: String
+        let routes: [String]
+        var attempts = 0
+    }
+
+    @Published var address = ""
+    @Published private(set) var phase: Phase = .hosts
+    @Published private(set) var saved: [SavedViewerHost] = []
+    @Published private(set) var issue: String?
+    @Published private(set) var host = ""
+    @Published private(set) var pin = ""
+    @Published private(set) var media: ViewerMedia?
+    @Published private(set) var format: ViewerFormat?
+    @Published private(set) var grant: ViewerGrant?
+    @Published private(set) var network: ViewerNetworkStats?
+    @Published private(set) var firstFrameMS: Int?
+    @Published private(set) var presented: Int?
+    @Published private(set) var decodeErrors = 0
+    @Published private(set) var audioStatus = ViewerAudio.Status.unavailable
+    @Published private(set) var displayList: RemoteDisplayList?
+    @Published private(set) var displayTarget: RemoteDisplayTarget?
+    @Published private(set) var pictureNotice: String?
+    @Published private(set) var codecNotice: String?
+    @Published private(set) var codec = ViewerCodec.h264
+    @Published private(set) var pictureMode = ViewerPictureMode.standard
+    @Published private(set) var motionNotice: String?
+    @Published private(set) var quality = ViewerQuality.balanced
+    @Published private(set) var controlArmed = false
+    @Published private(set) var heldKeys = Set<UInt16>()
+    @Published private(set) var inputMode = ViewerInputMode.trackpad
+    @Published private(set) var clipboardMessage: String?
+    @Published private(set) var clipboardBusy = false
+    var clipboardReadable: Bool { phase == .viewing && hasClipboard && ViewerClipboardAction.read.allowed(grant) }
+    var clipboardWritable: Bool { phase == .viewing && hasClipboard && ViewerClipboardAction.write("").allowed(grant) }
+    var chatAvailable: Bool { phase == .viewing && hasChat && grant?.view == true && grant?.chat == true }
+    var canSendFiles: Bool { phase == .viewing && hasFiles && grant?.allowsFile(.send) == true }
+    var canReceiveFiles: Bool { phase == .viewing && hasFiles && grant?.allowsFile(.receive) == true }
+    var trackpadAvailable: Bool { hasKeyboardMouse }
+    var directTouchAvailable: Bool { hasTouch }
+    var canChooseHEVC: Bool { localHEVC && hostAllowsHEVC }
+    var canChooseHighMotion: Bool { localHighMotion && hostAllowsHighMotion && codec == .h264 }
+    var requestedBitrate: UInt32 { quality.bitrate(for: pictureMode) }
+    var controlAvailable: Bool {
+        phase == .viewing && foreground && (hasKeyboardMouse || hasTouch || hasGamepad)
+            && grant?.control == true && grant?.view == true && ((codec == .h264 && pictureMode == .standard) || hasPicture)
+    }
+    var activeRoute: String? { current?.route }
+
+    private let backend: ViewerBackend
+    private let work = DispatchQueue(label: "dev.streetlight.ios.session", qos: .userInitiated)
+    private let chatWork = DispatchQueue(label: "dev.streetlight.ios.chat", qos: .utility)
+    private let log = Logger(subsystem: "dev.streetlight.client", category: "video")
+    private var current: ViewerAttempt?
+    private var watch: Task<Void, Never>?
+    private var connectTime: UInt64 = 0
+    private var lastReport: UInt64 = 0
+    private var firstNegotiation: UInt64 = 0
+    private var streamTime: UInt64 = 0
+    private var fingerprint: String?
+    private var hasDisplaySelection = false
+    private var hostAllowsHEVC = false
+    private var hostAllowsHighMotion = false
+    private let localHEVC: Bool
+    private let localHighMotion: Bool
+    private let hevcStartupNS: UInt64
+    @Published private var hasPicture = false
+    private var hasKeyboardMouse = false
+    private var hasTouch = false
+    private var hasGamepad = false
+    private lazy var gamepads = ViewerGamepadInput { [weak self] event in
+        guard let self, self.hasGamepad, self.controlAvailable, self.controlArmed else { return }
+        self.current?.peer?.sendInput(event)
+    }
+    private var hasClipboard = false
+    private var hasChat = false
+    private var hasFiles = false
+    private var clipboardRequest: ClipboardFlight?
+    @Published private var foreground = false
+    private var recovery: Recovery?
+    private var retryTask: Task<Void, Never>?
+    private let retryDelays: [Duration]
+
+    init(backend: ViewerBackend = .live, retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+         localHEVC: Bool = ViewerCodec.canDecodeHEVC, hevcStartupNS: UInt64 = 5_000_000_000,
+         localHighMotion: Bool = ViewerPictureMode.canTryHighMotion) {
+        self.backend = backend
+        self.retryDelays = retryDelays
+        self.localHEVC = localHEVC
+        self.hevcStartupNS = hevcStartupNS
+        self.localHighMotion = localHighMotion
+    }
+
+    func recordDecoderCapabilities() {
+        log.info("Hardware decode availability: H.264=\(VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)), HEVC=\(VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))")
+    }
+    deinit {
+        watch?.cancel()
+        retryTask?.cancel()
+        clipboardRequest?.cancel()
+        if let current {
+            current.invalidate(interrupt: true)
+            work.async { current.drain() }
+        }
+    }
+
+    func reload() {
+        work.async { [backend, weak self] in
+            let result = Result { try backend.saved() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case let .success(hosts): self.saved = hosts
+                case let .failure(error): if self.phase == .hosts { self.issue = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    func forget(_ entry: SavedViewerHost) { changeTrust { try $0.forget(entry.fingerprint) } }
+    func resetTrust() { changeTrust { try $0.reset() } }
+
+    @discardableResult
+    func edit(_ entry: SavedViewerHost, alias: String, address: String) -> Bool {
+        guard phase == .hosts else { return false }
+        let alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard alias.utf8.count <= 80, alias.rangeOfCharacter(from: .controlCharacters) == nil else {
+            issue = "Enter a shorter desktop name without control characters."
+            return false
+        }
+        let normalized = address.isEmpty ? "" : ViewerAddress.normalize(address)
+        guard let normalized else {
+            issue = "Enter a valid preferred address or leave it blank."
+            return false
+        }
+        changeTrust { try $0.edit(entry.fingerprint, alias, normalized) }
+        return true
+    }
+
+    private func changeTrust(_ change: @escaping @Sendable (ViewerBackend) throws -> Void) {
+        guard phase == .hosts else { return }
+        issue = nil
+        work.async { [backend, weak self] in
+            let result = Result { try change(backend); return try backend.saved() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case let .success(hosts): self.saved = hosts
+                case let .failure(error): self.issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func connect(address text: String, expected: String? = nil) {
+        guard phase == .hosts else { return }
+        guard let route = ViewerAddress.normalize(text) else {
+            issue = "Enter a host name, IPv4 address, or bracketed IPv6 address, optionally with a port."
+            return
+        }
+        address = text
+        phase = .connecting
+        issue = nil
+        dial(route, expected: expected)
+    }
+
+    private func dial(_ route: String, expected: String?) {
+        let attempt = ViewerAttempt(route: route, expected: expected)
+        connectTime = DispatchTime.now().uptimeNanoseconds
+        current = attempt
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "Streetlight iPad" : "Streetlight iPhone"
+        let name = Self.clientName(device)
+        work.async { [backend, weak self] in
+            guard !attempt.isCancelled else { return }
+            let result = Result {
+                let (peer, welcome) = try backend.connect(route, expected, name)
+                return attempt.install(peer) ? welcome : nil
+            }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt else { return }
+                switch result {
+                case let .success(welcome?): self.didConnect(welcome, attempt: attempt)
+                case .success(nil): break
+                case let .failure(error):
+                    if self.recovery != nil, (error as? ViewerConnectFailure)?.retryable == true {
+                        self.scheduleRecovery()
+                    } else { self.end(error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private static func clientName(_ device: String) -> String {
+        #if DEBUG && targetEnvironment(simulator)
+        let arguments = ProcessInfo.processInfo.arguments
+        for audience in ["guest-chat", "guest-no-chat"] where arguments.contains("--test-\(audience)") {
+            return "\(device) \(audience)"
+        }
+        #endif
+        return device
+    }
+
+    private func didConnect(_ welcome: ViewerWelcome, attempt: ViewerAttempt) {
+        host = welcome.host_name
+        fingerprint = welcome.host_fingerprint
+        hasDisplaySelection = welcome.capabilities?.displaySelection == true
+        let codecs = Set(welcome.capabilities?.codecs ?? [])
+        hostAllowsHEVC = codecs.contains(ViewerCodec.h264.rawValue) && codecs.contains(ViewerCodec.hevc.rawValue)
+        hostAllowsHighMotion = codecs.contains(ViewerCodec.h264.rawValue)
+        if pictureMode == .highMotion && !canChooseHighMotion {
+            pictureMode = .standard
+            motionNotice = "This route does not offer higher-motion playback. Using standard playback."
+        }
+        if codec == .hevc && !canChooseHEVC {
+            codec = .h264
+            codecNotice = "This route no longer offers HEVC with H.264 fallback. Using H.264."
+        }
+        hasKeyboardMouse = welcome.capabilities?.keyboard_mouse == true
+        hasTouch = welcome.capabilities?.touch == true
+        hasGamepad = welcome.capabilities?.gamepad == true
+        hasClipboard = welcome.capabilities?.textClipboard == true
+        hasChat = welcome.capabilities?.sessionChat == true
+        hasFiles = welcome.capabilities?.fileExchange == true
+        if !hasTouch { inputMode = .trackpad }
+        else if !hasKeyboardMouse { inputMode = .directTouch }
+        if recovery != nil && !welcome.paired {
+            end("The desktop no longer remembers this device. Connect manually to request approval again.")
+            return
+        }
+        if welcome.paired {
+            start(attempt)
+            return
+        }
+        let code = backend.makePIN()
+        guard code.utf8.count == 4, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            end("Could not generate a pairing PIN.")
+            return
+        }
+        pin = code
+        phase = .pairing
+        work.async { [backend, weak self] in
+            guard !attempt.isCancelled, let peer = attempt.peer else { return }
+            let result = Result {
+                guard try peer.pair(code) else { throw CoreError("The desktop rejected the PIN or denied pairing.") }
+                // Remember the authenticated route as well as Rust's verified resolved address.
+                // A host that chose Allow Once will still require approval on the next connection.
+                if attempt.expected == nil && !attempt.isCancelled {
+                    let profile = try backend.saved().first { $0.fingerprint == welcome.host_fingerprint }
+                    if profile?.preferred_addr == nil {
+                        try backend.edit(welcome.host_fingerprint, profile?.display_name ?? "", attempt.route)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt else { return }
+                self.pin = ""
+                switch result {
+                case .success: self.start(attempt)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func start(_ attempt: ViewerAttempt, replacing: Bool = false, requested: RemoteDisplayTarget? = nil) {
+        pauseControl()
+        watch?.cancel()
+        watch = nil
+        media?.deactivate()
+        clearPicture()
+        let media = ViewerMedia(codec: codec, pictureMode: pictureMode) { [weak attempt] in attempt?.peer?.requestKeyframe() }
+        self.media = media
+        phase = .starting
+        firstNegotiation = DispatchTime.now().uptimeNanoseconds
+        let hasDisplaySelection = hasDisplaySelection
+        let wanted = requested ?? displayTarget
+        let quality = quality
+        work.async { [weak self] in
+            guard !attempt.isCancelled, let peer = attempt.peer else { return }
+            let result = Result {
+                // The previous receiver must leave all native callbacks before
+                // a replacement attaches to this same authenticated transport.
+                if replacing { peer.stop() }
+                let displays = hasDisplaySelection ? try peer.displays() : nil
+                let target = wanted.flatMap { displays?.allows($0) == true ? $0 : nil } ?? displays?.defaultTarget
+                let changed = wanted != nil && wanted != target
+                let format = try peer.start(media, target: target, quality: quality)
+                return (format, displays, target, changed)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt, self.media === media else { return }
+                switch result {
+                case let .success((format, displays, target, changed)):
+                    self.format = format
+                    self.displayList = displays
+                    self.displayTarget = target
+                    self.pictureNotice = changed ? "The selected display is no longer shared. Showing the host’s default in view-only mode." : nil
+                    self.grant = attempt.peer?.grant
+                    media.audio.setGrant(self.grant?.audio != false)
+                    self.audioStatus = media.audio.status
+                    self.phase = .viewing
+                    self.log.info("\(media.codec.label) SDR \(format.width)x\(format.height)@\(format.fps)")
+                    self.observe(attempt, media)
+                case let .failure(error):
+                    if self.recovery != nil, attempt.peer?.reconnectable == true {
+                        self.scheduleRecovery()
+                    } else if !self.fallbackFromHEVC(attempt, media, reason: "HEVC rejected the negotiated format.")
+                                && !self.fallbackFromHighMotion(attempt, media, reason: "The higher-motion format was not supported.") {
+                        self.end(error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
+    private func observe(_ attempt: ViewerAttempt, _ media: ViewerMedia) {
+        lastReport = DispatchTime.now().uptimeNanoseconds
+        let streamStarted = lastReport
+        streamTime = streamStarted
+        watch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                guard let self, self.current === attempt, self.media === media, self.phase == .viewing else { return }
+                if let reason = attempt.peer?.stopReason {
+                    if self.foreground, attempt.peer?.reconnectable == true, let fingerprint = self.fingerprint {
+                        if self.recovery == nil {
+                            let entry = self.saved.first { $0.fingerprint == fingerprint }
+                            let routes = [attempt.route, entry?.preferred_addr, entry?.last_addr]
+                                .compactMap { $0 }.compactMap(ViewerAddress.normalize)
+                                .reduce(into: [String]()) { routes, route in
+                                    if !routes.contains(route) { routes.append(route) }
+                                }
+                            self.recovery = Recovery(fingerprint: fingerprint, routes: routes)
+                        }
+                        self.scheduleRecovery()
+                    } else { self.end(reason) }
+                    return
+                }
+                let grant = attempt.peer?.grant
+                if grant != self.grant {
+                    if grant?.view != true || grant?.control != true { self.pauseControl() }
+                    if self.grant?.clipboard_read == true && grant?.clipboard_read != true
+                        || self.grant?.clipboard_write == true && grant?.clipboard_write != true {
+                        self.closeClipboard()
+                    }
+                    self.grant = grant
+                    media.audio.setGrant(grant?.audio != false)
+                }
+                let audioStatus = media.audio.status
+                if audioStatus != self.audioStatus { self.audioStatus = audioStatus }
+                if self.grant?.view == false {
+                    self.end("The desktop revoked viewing access.")
+                    return
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if !self.hasPicture {
+                    let ready: Bool
+                    if #available(iOS 17.4, *) { ready = media.firstFrameReady }
+                    else { ready = media.rendererIsProcessing }
+                    if ready {
+                        self.hasPicture = true
+                        self.recovery = nil
+                        if #available(iOS 17.4, *) {
+                            let elapsed = Int((now - self.connectTime) / 1_000_000)
+                            self.firstFrameMS = elapsed
+                            self.log.info("First frame ready: \((now - self.firstNegotiation) / 1_000_000) ms from stream request, \(elapsed) ms from connect")
+                        }
+                    } else if media.codec == .h264 && media.pictureMode == .standard && now - streamStarted > 12_000_000_000 {
+                        self.end("The stream connected, but no decodable picture arrived.")
+                        return
+                    }
+                }
+                if media.codec == .hevc && (media.formatRejected || (!self.hasPicture && now - streamStarted >= self.hevcStartupNS)) {
+                    let reason = media.formatRejected ? "The HEVC picture format is unsupported." : "No usable HEVC picture arrived."
+                    if !self.fallbackFromHEVC(attempt, media, reason: reason, confirmedStartupFailure: true) {
+                        self.end(reason)
+                    }
+                    return
+                }
+                if media.pictureMode == .highMotion && (media.formatRejected || (!self.hasPicture && now - streamStarted >= 5_000_000_000)) {
+                    if !self.fallbackFromHighMotion(attempt, media, reason: "Higher-motion video did not start.", confirmedStartupFailure: true) {
+                        self.end("Higher-motion video did not start.")
+                    }
+                    return
+                }
+                if now - self.lastReport >= 1_000_000_000 {
+                    self.lastReport = now
+                    let metrics = await media.performance()
+                    guard self.current === attempt, self.media === media else { return }
+                    self.network = attempt.peer?.networkStats
+                    if let metrics { self.presented = max(self.presented ?? 0, metrics.presented) }
+                    self.decodeErrors = max(self.decodeErrors, media.errorCount, metrics?.corrupted ?? 0)
+                }
+            }
+        }
+    }
+
+    func selectCodec(_ requested: ViewerCodec) {
+        guard phase == .viewing, requested != codec, requested == .h264 || canChooseHEVC, let current else { return }
+        codecNotice = nil
+        codec = requested
+        if requested == .hevc {
+            pictureMode = .standard
+            motionNotice = nil
+        }
+        start(current, replacing: true)
+    }
+
+    func selectPictureMode(_ requested: ViewerPictureMode) {
+        guard phase == .viewing, requested != pictureMode, requested == .standard || canChooseHighMotion, let current else { return }
+        motionNotice = nil
+        pictureMode = requested
+        start(current, replacing: true)
+    }
+
+    private func fallbackFromHighMotion(_ attempt: ViewerAttempt, _ media: ViewerMedia, reason: String,
+                                        confirmedStartupFailure: Bool = false) -> Bool {
+        guard pictureMode == .highMotion, media.pictureMode == .highMotion, self.media === media, current === attempt,
+              foreground, let peer = attempt.peer, peer.stopReason == nil, peer.grant?.view != false,
+              confirmedStartupFailure || media.formatRejected else { return false }
+        log.info("Higher-motion playback failed. Requesting 720p at 30 fps.")
+        motionNotice = "\(reason) Switched to standard playback."
+        pictureMode = .standard
+        start(attempt, replacing: true)
+        return true
+    }
+
+    /// One replacement on the same authenticated peer. Never retry a host stop,
+    /// a revoked grant, or an unrelated negotiation failure as a video fallback.
+    private func fallbackFromHEVC(_ attempt: ViewerAttempt, _ media: ViewerMedia, reason: String,
+                                  confirmedStartupFailure: Bool = false) -> Bool {
+        guard codec == .hevc, media.codec == .hevc, self.media === media, current === attempt,
+              foreground, let peer = attempt.peer, peer.stopReason == nil, peer.grant?.view != false,
+              confirmedStartupFailure || media.formatRejected else { return false }
+        log.info("HEVC playback failed. Restarting video with H.264.")
+        codecNotice = "\(reason) Switched to H.264."
+        codec = .h264
+        start(attempt, replacing: true)
+        return true
+    }
+
+    func disconnect() { end() }
+
+    func toggleControl() {
+        if controlArmed { pauseControl(); return }
+        guard controlAvailable, current?.peer?.armInput() == true else { return }
+        controlArmed = true
+        if hasGamepad { gamepads.start() }
+    }
+
+    func pauseControl() {
+        guard controlArmed else { return }
+        controlArmed = false
+        heldKeys.removeAll()
+        if hasGamepad { gamepads.stop() }
+        // The worker discards unsent events and releases what was sent.
+        current?.peer?.pauseInput()
+    }
+
+    func selectInputMode(_ mode: ViewerInputMode) {
+        guard phase == .viewing, grant?.view == true, grant?.control == true, !controlArmed else { return }
+        guard mode == .trackpad ? hasKeyboardMouse : hasTouch else { return }
+        inputMode = mode
+    }
+
+    func key(_ code: UInt16, down: Bool) {
+        guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
+        let changed = down ? heldKeys.insert(code).inserted : heldKeys.remove(code) != nil
+        if changed { current?.peer?.sendInput(.key(code, down)) }
+    }
+
+    func shortcut(_ code: UInt16) {
+        guard !heldKeys.contains(code) else { return }
+        key(code, down: true)
+        key(code, down: false)
+    }
+
+    @discardableResult
+    func point(x: Double, y: Double) -> Bool {
+        guard hasKeyboardMouse, let (x, y) = inputPoint(x, y) else { return false }
+        current?.peer?.sendInput(.position(x, y))
+        return true
+    }
+
+    @discardableResult
+    func touch(_ id: UInt8, _ phase: ViewerTouchPhase, at point: CGPoint) -> Bool {
+        guard inputMode == .directTouch, hasTouch, let (x, y) = inputPoint(point.x, point.y) else { return false }
+        current?.peer?.sendInput(.touch(id, phase, x, y))
+        return true
+    }
+
+    private func inputPoint(_ x: Double, _ y: Double) -> (UInt16, UInt16)? {
+        guard controlArmed, controlAvailable, x.isFinite, y.isFinite,
+              (0...1).contains(x), (0...1).contains(y) else { return nil }
+        if displayTarget == .all, displayList?.containsCompositePoint(x: x, y: y) != true { return nil }
+        return (UInt16((x * 65535).rounded()), UInt16((y * 65535).rounded()))
+    }
+
+    func pointerEvent(_ event: ViewerInputEvent) {
+        guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
+        switch event {
+        case .button, .scroll: current?.peer?.sendInput(event)
+        case .key, .position, .touch, .gamepad, .gamepadDisconnected: break
+        }
+    }
+
+    func closeClipboard() {
+        clipboardRequest?.cancel()
+        clipboardRequest = nil
+        clipboardBusy = false
+        clipboardMessage = nil
+    }
+
+    func fileSession() -> ViewerFileSession? {
+        guard foreground, canSendFiles || canReceiveFiles, let media, let epoch = media.epoch,
+              let peer = current?.peer else { return nil }
+        return .init(peer: peer, media: media, epoch: epoch)
+    }
+
+    func exchangeChat(_ action: ViewerChatAction) async -> ViewerChatReply? {
+        guard !Task.isCancelled, foreground, chatAvailable, let attempt = current, let media,
+              let epoch = media.epoch, let peer = attempt.peer else { return nil }
+        if case .post(let text) = action, !ViewerChatAction.accepts(text) { return .invalidText }
+        let reply: ViewerChatReply? = await withCheckedContinuation { result in
+            chatWork.async {
+                guard !attempt.isCancelled, media.epoch == epoch else { result.resume(returning: nil); return }
+                result.resume(returning: try? peer.chat(action, epoch: epoch))
+            }
+        }
+        guard !Task.isCancelled, foreground, chatAvailable, current === attempt, self.media === media,
+              peer.grant?.chat == true else { return nil }
+        return reply
+    }
+
+    func pasteToDesktop(_ items: [String]) {
+        guard clipboardWritable, !clipboardBusy else { return }
+        guard items.count == 1, let text = items.first, text.utf8.count <= 64 * 1024, !text.utf8.contains(0) else {
+            clipboardMessage = "Choose one plain-text item up to 64 KiB."
+            return
+        }
+        exchangeClipboard(.write(text))
+    }
+
+    func exchangeClipboard(_ action: ViewerClipboardAction, copy: @escaping @MainActor (String) -> Void = { _ in }) {
+        guard phase == .viewing, foreground, hasClipboard, !clipboardBusy, action.allowed(grant),
+              let current, let media else { return }
+        pauseControl()
+        let request = ClipboardFlight()
+        clipboardRequest = request
+        clipboardBusy = true
+        clipboardMessage = nil
+        work.async { [weak self] in
+            guard request.isActive, !current.isCancelled, media.isActive, let peer = current.peer else { return }
+            let result = Result { try peer.clipboard(action) }
+            DispatchQueue.main.async {
+                guard let self, self.clipboardRequest === request, self.current === current, self.media === media else { return }
+                self.clipboardRequest = nil
+                self.clipboardBusy = false
+                guard self.foreground, action.allowed(self.grant), action.allowed(peer.grant) else { return }
+                switch (action, result) {
+                case (.read, .success(let value?)):
+                    copy(value)
+                    self.clipboardMessage = "Copied desktop text."
+                case (.read, .success(nil)): self.clipboardMessage = "The desktop has no plain text to copy."
+                case (.write, .success): self.clipboardMessage = "Sent text to the desktop clipboard."
+                case (_, .failure): self.clipboardMessage = "Clipboard transfer did not complete."
+                }
+            }
+        }
+    }
+
+    func selectDisplay(_ target: RemoteDisplayTarget) {
+        guard phase == .viewing, target != displayTarget, displayList?.allows(target) == true,
+              let current else { return }
+        start(current, replacing: true, requested: target)
+    }
+
+    func selectQuality(_ preset: ViewerQuality) {
+        guard phase == .viewing, quality != preset, let current else { return }
+        quality = preset
+        let bitrate = requestedBitrate
+        work.async {
+            if !current.isCancelled { current.peer?.setBitrate(bitrate) }
+        }
+    }
+
+    func toggleAudio() {
+        guard phase == .viewing, let media, grant?.audio != false else { return }
+        media.audio.toggle()
+        audioStatus = media.audio.status
+    }
+
+    func setForeground(_ active: Bool) {
+        foreground = active
+        if !active { pauseControl(); closeClipboard() }
+        if !active && recovery != nil { end() }
+    }
+
+    private func scheduleRecovery() {
+        guard foreground, var plan = recovery, !plan.routes.isEmpty, plan.attempts < retryDelays.count else {
+            end("The connection stayed offline. Try connecting again.")
+            return
+        }
+        let attempt = plan.attempts
+        let route = plan.routes[attempt % plan.routes.count]
+        plan.attempts += 1
+        recovery = plan
+        tearDown(graceful: false)
+        phase = .reconnecting
+        retryTask?.cancel()
+        retryTask = Task { [weak self, delay = retryDelays[attempt]] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.foreground, self.recovery?.id == plan.id,
+                  self.recovery?.attempts == plan.attempts else { return }
+            self.dial(route, expected: plan.fingerprint)
+        }
+    }
+
+    private func tearDown(graceful: Bool) {
+        pauseControl()
+        if phase == .viewing {
+            let seconds = (DispatchTime.now().uptimeNanoseconds - streamTime) / 1_000_000_000
+            log.info("Viewer session ended: \(seconds) s, presented=\(self.presented ?? -1), decoderErrors=\(self.decodeErrors)")
+        }
+        let old = current
+        current = nil
+        watch?.cancel()
+        watch = nil
+        media?.deactivate()
+        if let old {
+            old.invalidate(interrupt: !graceful)
+            work.async { old.drain() }
+        }
+        media = nil
+        displayList = nil
+        pictureNotice = nil
+        clearPicture()
+        pin = ""
+    }
+
+    private func clearPicture() {
+        closeClipboard()
+        hasPicture = false
+        format = nil
+        network = nil
+        grant = nil
+        firstFrameMS = nil
+        presented = nil
+        decodeErrors = 0
+        audioStatus = .unavailable
+    }
+
+    private func end(_ message: String? = nil) {
+        retryTask?.cancel()
+        retryTask = nil
+        recovery = nil
+        fingerprint = nil
+        tearDown(graceful: phase == .viewing && message == nil)
+        displayTarget = nil
+        codec = .h264
+        codecNotice = nil
+        pictureMode = .standard
+        motionNotice = nil
+        inputMode = .trackpad
+        host = ""
+        phase = .hosts
+        issue = message
+        reload()
+    }
+}

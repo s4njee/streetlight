@@ -3,14 +3,19 @@
 # Run on macOS with Xcode + rustup:  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT=../..
+ROOT=$(cd ../.. && pwd)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
-for t in aarch64-apple-ios aarch64-apple-ios-sim; do
-  cargo build --manifest-path "$ROOT/Cargo.toml" -p streetlight-client-core --release --target "$t"
+case "${*}" in
+  "") targets=(aarch64-apple-ios aarch64-apple-ios-sim) ;;
+  --simulator-only) targets=(aarch64-apple-ios-sim) ;;
+  *) printf 'Usage: %s [--simulator-only]\n' "$0" >&2; exit 2 ;;
+esac
+libraries=()
+for t in "${targets[@]}"; do
+  cargo build --locked --manifest-path "$ROOT/Cargo.toml" -p streetlight-client-core --release --target "$t"
+  libraries+=(-library "$CARGO_TARGET_DIR/$t/release/libstreetlight_client_core.a" -headers include)
 done
 rm -rf StreetlightCore.xcframework
-xcodebuild -create-xcframework \
-  -library "$ROOT/target/aarch64-apple-ios/release/libstreetlight_client_core.a" -headers include \
-  -library "$ROOT/target/aarch64-apple-ios-sim/release/libstreetlight_client_core.a" -headers include \
-  -output StreetlightCore.xcframework
+xcodebuild -create-xcframework "${libraries[@]}" -output StreetlightCore.xcframework
 echo "built clients/ios/StreetlightCore.xcframework"

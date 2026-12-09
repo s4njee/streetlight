@@ -22,24 +22,70 @@ final class VideoView: UIView {
 final class VideoRenderer {
     enum Codec { case hevc, h264 }
 
-    private let layer: AVSampleBufferDisplayLayer
+    private let renderer: AVSampleBufferVideoRenderer
     private let codec: Codec
     private var format: CMVideoFormatDescription?
+    private var parameterSets: [UInt8: [UInt8]] = [:]
+    private var parameterSetsChanged = false
     private let onNeedIdr: () -> Void
+    private let onFailure: () -> Void
+    private let onUnsupportedPicture: () -> Void
+    private var expectedHEVCSize: CMVideoDimensions?
+    private var lastFrame: UInt32?
+    private var waitingForKeyframe = true
+    private var requestedKeyframe = false
+    private var sequence: Int64 = 0
 
-    init(layer: AVSampleBufferDisplayLayer, codec: Codec, onNeedIdr: @escaping () -> Void) {
-        self.layer = layer
+    init(layer: AVSampleBufferDisplayLayer, codec: Codec,
+         onFailure: @escaping () -> Void = {}, onUnsupportedPicture: @escaping () -> Void = {},
+         onNeedIdr: @escaping () -> Void) {
+        renderer = layer.sampleBufferRenderer
         self.codec = codec
+        self.onFailure = onFailure
+        self.onUnsupportedPicture = onUnsupportedPicture
         self.onNeedIdr = onNeedIdr
     }
 
+    // The native viewer supplies dimensions before the first media callback.
+    // The legacy renderer path does not request the native HEVC policy.
+    func expectHEVCPicture(width: Int, height: Int) {
+        expectedHEVCSize = CMVideoDimensions(width: Int32(width), height: Int32(height))
+    }
+
     /// Called on the media thread with one Annex-B access unit.
-    func submit(_ au: UnsafeBufferPointer<UInt8>, keyframe: Bool) {
-        let nals = Self.splitAnnexB(au)
-        if keyframe || format == nil {
-            if let f = makeFormat(nals) { format = f }
+    func submit(_ au: UnsafeBufferPointer<UInt8>, frame: UInt32? = nil, keyframe: Bool) {
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            onFailure()
+            renderer.flush()
+            format = nil
+            waitingForKeyframe = true
         }
-        guard let format else { return }
+        if !keyframe, let lastFrame, let frame, frame != lastFrame &+ 1 { waitingForKeyframe = true }
+        lastFrame = frame
+        if keyframe { requestedKeyframe = false }
+        let nals = Self.splitAnnexB(au)
+        let needed: [UInt8] = codec == .hevc ? [32, 33, 34] : [7, 8]
+        for nal in nals {
+            let type = nalType(nal)
+            guard needed.contains(type) else { continue }
+            let bytes = Array(nal)
+            if parameterSets[type] != bytes { parameterSets[type] = bytes; parameterSetsChanged = true }
+        }
+        // Some encoders produce separate parameter-set or metadata access units.
+        guard nals.contains(where: { nal in
+            let type = nalType(nal)
+            return codec == .hevc ? type <= 31 : (1...5).contains(type)
+        }) else { return }
+        guard (keyframe || (!waitingForKeyframe && !parameterSetsChanged)), renderer.isReadyForMoreMediaData else {
+            recover()
+            return
+        }
+        if keyframe && (parameterSetsChanged || format == nil) {
+            format = makeFormat(needed)
+            if format == nil { onFailure() }
+            parameterSetsChanged = format == nil
+        }
+        guard let format else { recover(); return }
 
         // Annex B → 4-byte big-endian length prefixes; drop parameter sets / AUD.
         var avcc = Data(capacity: au.count + nals.count * 4)
@@ -48,41 +94,51 @@ final class VideoRenderer {
             withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
             avcc.append(contentsOf: nal)
         }
-        guard !avcc.isEmpty else { return }
+        guard !avcc.isEmpty else { recover(); return }
 
         var block: CMBlockBuffer?
         let count = avcc.count
-        let mem = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 16)
-        avcc.copyBytes(to: mem.assumingMemoryBound(to: UInt8.self), count: count)
-        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: mem, blockLength: count,
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: count,
                                                  blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
                                                  offsetToData: 0, dataLength: count, flags: 0,
-                                                 blockBufferOut: &block) == noErr, let block else {
-            mem.deallocate()
+                                                 blockBufferOut: &block) == noErr, let block,
+              avcc.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
+                                                                  offsetIntoDestination: 0, dataLength: count) }) == noErr else {
+            onFailure()
+            recover()
             return
         }
         var sample: CMSampleBuffer?
         var size = count
+        sequence += 1
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: sequence, timescale: 60),
+                                        decodeTimeStamp: .invalid)
         guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
-                                        sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+                                        sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
                                         sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
-              let sample else { return }
+              let sample else { onFailure(); recover(); return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary],
            let a = attachments.first {
             a[kCMSampleAttachmentKey_DisplayImmediately] = true
             if !keyframe { a[kCMSampleAttachmentKey_NotSync] = true }
         }
-        if layer.status == .failed {
-            layer.flush()
-            onNeedIdr()
-            return
-        }
-        layer.enqueue(sample)
+        renderer.enqueue(sample)
+        waitingForKeyframe = false
     }
 
+    private func recover() {
+        waitingForKeyframe = true
+        if !requestedKeyframe {
+            requestedKeyframe = true
+            onNeedIdr()
+        }
+    }
+
+    /// Call only after the media thread is drained.
     func reset() {
         format = nil
-        layer.flushAndRemoveImage()
+        parameterSets.removeAll()
+        renderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 
     // MARK: - bitstream helpers
@@ -97,13 +153,9 @@ final class VideoRenderer {
         return codec == .hevc ? (t == 32 || t == 33 || t == 34 || t == 35) : (t == 7 || t == 8 || t == 9)
     }
 
-    private func makeFormat(_ nals: [ArraySlice<UInt8>]) -> CMVideoFormatDescription? {
-        let wanted: [UInt8] = codec == .hevc ? [32, 33, 34] : [7, 8]
-        var sets: [[UInt8]] = []
-        for t in wanted {
-            guard let n = nals.first(where: { nalType($0) == t }) else { return nil }
-            sets.append(Array(n))
-        }
+    private func makeFormat(_ wanted: [UInt8]) -> CMVideoFormatDescription? {
+        let sets = wanted.compactMap { parameterSets[$0] }
+        guard sets.count == wanted.count else { return nil }
         var fmt: CMVideoFormatDescription?
         let status: OSStatus = withPointers(sets) { ptrs, sizes in
             if codec == .hevc {
@@ -116,7 +168,25 @@ final class VideoRenderer {
                     parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &fmt)
             }
         }
-        return status == noErr ? fmt : nil
+        guard status == noErr, let fmt else { return nil }
+        if let expectedHEVCSize {
+            let size = CMVideoFormatDescriptionGetDimensions(fmt)
+            let atoms = CMFormatDescriptionGetExtension(fmt, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+                as? [String: Data]
+            guard size.width == expectedHEVCSize.width, size.height == expectedHEVCSize.height,
+                  let config = atoms?["hvcC"], Self.acceptsHEVCConfiguration(config) else {
+                onUnsupportedPicture()
+                return nil
+            }
+        }
+        return fmt
+    }
+
+    /// Version 1 hvcC, profile space 0/Main, 4:2:0 chroma, 8-bit luma and chroma.
+    static func acceptsHEVCConfiguration(_ config: Data) -> Bool {
+        let bytes = Array(config.prefix(23))
+        return bytes.count == 23 && bytes[0] == 1 && bytes[1] & 0xdf == 1
+            && bytes[16] & 3 == 1 && bytes[17] & 7 == 0 && bytes[18] & 7 == 0
     }
 
     private func withPointers<R>(_ sets: [[UInt8]], _ body: (UnsafePointer<UnsafePointer<UInt8>>, UnsafePointer<Int>) -> R) -> R {

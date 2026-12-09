@@ -1,0 +1,880 @@
+package dev.streetlight.android
+
+import android.app.Application
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+internal object Endpoint {
+    /** Rust resolves the address on its worker. This only validates its syntax. */
+    fun parse(raw: String): String {
+        val value = raw.trim()
+        require(value.isNotEmpty() && value.none { it.isWhitespace() || it in "/@?#\\" }) {
+            "Enter a hostname or IP address."
+        }
+        fun port(s: String) = require(s.isNotEmpty() && s.all { it in '0'..'9' } && s.toIntOrNull() in 1..65535) {
+            "Enter a port from 1 to 65535."
+        }
+        if (value.startsWith("[")) {
+            val close = value.indexOf(']')
+            require(close > 1 && value.substring(1, close).contains(':')) { "Use [IPv6]:port for IPv6 with a port." }
+            if (close + 1 < value.length) {
+                require(value[close + 1] == ':') { "Use [IPv6]:port for IPv6 with a port." }
+                port(value.substring(close + 2))
+            }
+        } else {
+            require('[' !in value && ']' !in value) { "Use [IPv6]:port for IPv6 with a port." }
+            if (value.count { it == ':' } == 1) {
+                require(value.substringBefore(':').isNotBlank()) { "Enter a hostname or IP address." }
+                port(value.substringAfter(':'))
+            }
+        }
+        return value
+    }
+}
+
+internal data class HostDisplay(val id: String?, val label: String, val detail: String, val rect: DesktopRect? = null) {
+    // A null ID in an advertised list represents the explicit all-displays target.
+    fun wireTarget(): String = if (id == null) JSONObject.quote("All") else JSONObject().put("Display", id).toString()
+}
+
+internal class ViewerModel(app: Application) : AndroidViewModel(app) {
+    enum class Phase { Idle, Connecting, Pairing, Starting, ChooseDisplay, Viewing, Reconnecting, Stopping }
+
+    enum class Quality(val label: String, val kbps: Int) {
+        Economy("Economy", 2_500), Balanced("Balanced", 5_000), Sharp("Sharp", 8_000),
+    }
+
+    private val prefs = app.getSharedPreferences("streetlight-viewer", 0)
+    private val profileRoot = File(app.noBackupFilesDir, "streetlight-client")
+    internal var dataDir = profileRoot
+    private val main = Handler(Looper.getMainLooper())
+    private var session: NativeSession? = null
+    private var work: Job? = null
+    private var surface: Surface? = null
+    private var surfaceVersion = 0
+    private var attachedGeneration = 0L
+    private var surfaceMissingSince = 0L
+    private val playback = VideoPlayback()
+    private val sound = AudioPlayback(app.applicationContext)
+    private var soundVersion = 0
+    private var requestedAt = 0L
+    private var attachedAt = 0L
+    private var connectedEndpoint: String? = null
+    private var observedPeer: NativeSession? = null
+    private var keyboardMouse = false
+    private var touchSupported = false
+    private var clipboardSupported = false
+    private var chatSupported = false
+    private var windowFocused = false
+    private var focusRevision = 0L
+    var clipboardBusy by mutableStateOf(false)
+        private set
+    var clipboardStatus by mutableStateOf<String?>(null)
+        private set
+    val canReadClipboard get() = clipboardSupported && stream?.clipboardRead == true
+    val canWriteClipboard get() = clipboardSupported && stream?.clipboardWrite == true
+    val canChat get() = chatSupported && stream?.chat == true
+    private var localVideo = emptySet<VideoProfile>()
+    private var sharedVideo by mutableStateOf(emptySet<VideoProfile>())
+    private var activeVideo: VideoProfile? = null
+    private var recoveryVideo = emptyList<VideoProfile>()
+    private var hadPicture = false
+    private var lastDiagnostic = DiagnosticSnapshot(DiagnosticOutcome.IDLE)
+    private var liveDelivery: DeliveryStats? = null
+    internal fun videoDelivery(): DeliveryStats? = liveDelivery
+    var videoMode by mutableStateOf(VideoMode.STANDARD)
+        private set
+    var preferHevc by mutableStateOf(false)
+        private set
+    var videoNotice by mutableStateOf<String?>(null)
+        private set
+    val canChooseSmooth get() = sharedVideo.any { it.mode == VideoMode.SMOOTH }
+    val canChooseHevc get() = VideoProfile(videoMode, VideoCodec.HEVC) in sharedVideo
+    val canChooseAvc get() = VideoProfile(videoMode, VideoCodec.AVC) in sharedVideo
+    var controlling by mutableStateOf(false)
+        private set
+    var directTouch by mutableStateOf(false)
+        private set
+    var actualPixels by mutableStateOf(false)
+        private set
+    var pictureReset by mutableStateOf(0)
+        private set
+    val canControl get() = stream?.control == true && keyboardMouse
+    val canTouch get() = touchSupported && (selectedDisplay == null || selectedDisplay?.id != null)
+    fun displayMask() = DisplayMask(if (selectedDisplay?.id == null && selectedDisplay != null)
+        displays.mapNotNull { it.rect } else emptyList())
+    private val discovery = HostDiscovery(app.applicationContext)
+
+    var savedHosts by mutableStateOf(emptyList<SavedHost>())
+        private set
+    var nearbyHosts by mutableStateOf(emptyList<LanHost>())
+        private set
+    var discoveryStatus by mutableStateOf<String?>(null)
+        private set
+    var scanning by mutableStateOf(false)
+        private set
+    var quality by mutableStateOf(Quality.Sharp)
+        private set
+    var displays by mutableStateOf(emptyList<HostDisplay>())
+        private set
+    var selectedDisplay by mutableStateOf<HostDisplay?>(null)
+        private set
+    var retrySeconds by mutableStateOf(0)
+        private set
+    var muted by mutableStateOf(true)
+        private set
+    var audioMetrics by mutableStateOf<AudioMetrics?>(null)
+        private set
+    var audioIssue by mutableStateOf<String?>(null)
+        private set
+
+    var address by mutableStateOf(prefs.getString("last_address", "").orEmpty())
+    var phase by mutableStateOf(Phase.Idle)
+        private set
+    var hostName by mutableStateOf<String?>(null)
+        private set
+    var hostFingerprint by mutableStateOf<String?>(null)
+        private set
+    var pin by mutableStateOf<String?>(null)
+        private set
+    var stream by mutableStateOf<VideoSpec?>(null)
+        private set
+    // Keep the Android view attached as codecs change on a pinned connection.
+    // The renderer still starts a fresh worker for every stream generation.
+    var viewportSpec by mutableStateOf<VideoSpec?>(null)
+        private set
+    var metrics by mutableStateOf(VideoMetrics())
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    init { loadProfiles() }
+
+    fun scan() {
+        if (phase != Phase.Idle || scanning) return
+        discovery.scan { found, problem, busy ->
+            nearbyHosts = found
+            scanning = busy
+            discoveryStatus = problem ?: if (!busy && found.isEmpty()) "No Streetlight hosts found on this network." else null
+        }
+    }
+
+    fun stopDiscovery() {
+        discovery.stop()
+        scanning = false
+    }
+
+    private fun loadProfiles() {
+        viewModelScope.launch {
+            savedHosts = try {
+                HostProfiles.load(dataDir)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: IllegalStateException) {
+                emptyList()
+            } catch (_: LinkageError) {
+                emptyList()
+            }
+        }
+    }
+
+    fun editHost(host: SavedHost, alias: String, endpoint: String) = editDirectory {
+        check(HostProfiles.edit(dataDir, host, alias, endpoint)) { "Could not save those profile changes." }
+    }
+
+    fun forgetHost(host: SavedHost) = editDirectory {
+        check(HostProfiles.forget(dataDir, host)) { "That profile no longer exists." }
+    }
+
+    private fun editDirectory(edit: suspend () -> Unit) {
+        if (phase != Phase.Idle) return
+        viewModelScope.launch {
+            try {
+                edit()
+                loadProfiles()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                error = reason(failure)
+            }
+        }
+    }
+
+    fun connect() = dial(address, null)
+    fun connect(host: SavedHost) = dial(host.route, host.fingerprint)
+    fun connect(host: LanHost) = dial(host.address, null)
+
+    private fun dial(raw: String, expected: String?) {
+        if (phase != Phase.Idle) return
+        stopDiscovery()
+        error = null
+        metrics = VideoMetrics()
+        videoNotice = null
+        videoMode = VideoMode.STANDARD
+        preferHevc = false
+        liveDelivery = null
+        val endpoint = try { Endpoint.parse(raw) } catch (invalid: IllegalArgumentException) {
+            error = invalid.message
+            lastDiagnostic = snapshot(DiagnosticOutcome.ADDRESS)
+            return
+        }
+        phase = Phase.Connecting
+        address = endpoint
+        connectedEndpoint = endpoint
+        val peer = try { NativeSession() } catch (_: LinkageError) {
+            phase = Phase.Idle
+            error = "Could not load the Streetlight native library."
+            lastDiagnostic = snapshot(DiagnosticOutcome.NATIVE)
+            return
+        }
+        session = peer
+        peer.setClipboardForeground(windowFocused)
+        work = viewModelScope.launch {
+            try {
+                localVideo = withContext(Dispatchers.IO) { HardwareVideo.profiles() }
+                check(localVideo.isNotEmpty()) { "No hardware H.264 or HEVC decoder supports Streetlight video." }
+                val welcome = peer.connect(endpoint, Build.MODEL.take(60), dataDir, viewerCaps(), expected)
+                if (session !== peer) return@launch
+                hostName = welcome.getString("host_name")
+                hostFingerprint = welcome.getString("host_fingerprint")
+                if (!welcome.getBoolean("paired")) {
+                    val approval = RustBindings.randomPin()
+                    pin = approval
+                    phase = Phase.Pairing
+                    check(peer.pair(approval)) { "Pairing declined or the PIN did not match." }
+                    if (session !== peer) return@launch
+                }
+                pin = null
+                if (dataDir == profileRoot) prefs.edit().putString("last_address", endpoint).apply()
+                loadProfiles()
+                beginView(peer, welcome.optJSONObject("capabilities"))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) finish(reason(failure), graceful = false)
+            }
+        }
+    }
+
+    private suspend fun beginView(peer: NativeSession, capabilities: JSONObject?, chooseDisplay: Boolean = false) {
+        phase = Phase.Starting
+        keyboardMouse = capabilities?.optBoolean("keyboard_mouse") == true
+        touchSupported = capabilities?.optBoolean("touch") == true
+        val offered = capabilities?.getJSONArray("codecs") ?: JSONArray().put(VideoCodec.AVC.wire)
+        val extensions = capabilities?.optJSONArray("extensions")
+        clipboardSupported = extensions != null && (0 until extensions.length()).any {
+            extensions.optInt(it) == ClipboardText.CAPABILITY
+        }
+        chatSupported = extensions != null && (0 until extensions.length()).any {
+            extensions.optInt(it) == ChatUpdate.CAPABILITY
+        }
+        val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
+        sharedVideo = localVideo.filter { it.codec.wire in wireNames }.toSet()
+        check(sharedVideo.isNotEmpty()) { "This computer and Android device do not share a hardware video codec." }
+        var default: HostDisplay? = null
+        displays = emptyList()
+        selectedDisplay = null
+        if (capabilities != null) {
+            check(capabilities.getBoolean("mirror")) { "This host does not offer display mirroring." }
+            if (extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == 1 }) {
+                default = refreshDisplays(peer)
+                if (chooseDisplay || default == null) {
+                    waitForDisplay(peer, if (chooseDisplay) "The display layout changed. Choose a display again."
+                        else "The host has no shareable displays.")
+                    return
+                }
+            }
+        }
+        startStream(peer, default)
+    }
+
+    private suspend fun refreshDisplays(peer: NativeSession): HostDisplay? {
+        val inventory = peer.displays()
+        val screens = inventory.getJSONArray("displays")
+        val available = List(screens.length()) { index ->
+            val screen = screens.getJSONObject(index)
+            HostDisplay(screen.getString("id"), screen.getString("name"),
+                "${screen.getInt("pixel_width")} × ${screen.getInt("pixel_height")}",
+                DesktopRect(screen.getDouble("x"), screen.getDouble("y"),
+                    screen.getDouble("width"), screen.getDouble("height")))
+        }
+        if (session === peer) {
+            displays = if (inventory.optBoolean("all") && available.isNotEmpty())
+                available + HostDisplay(null, "All displays", "") else available
+        }
+        return available.firstOrNull { it.id == inventory.optString("default_id") }
+    }
+
+    private fun waitForDisplay(peer: NativeSession, message: String) {
+        if (session !== peer) return
+        pauseControl()
+        selectedDisplay = null
+        viewportSpec = null
+        surface = null
+        phase = Phase.ChooseDisplay
+        error = message
+        watch(peer)
+    }
+
+    fun refreshDisplayChoices() {
+        val peer = session ?: return
+        if (phase != Phase.ChooseDisplay) return
+        error = null
+        phase = Phase.Starting
+        work = viewModelScope.launch {
+            try {
+                refreshDisplays(peer)
+                waitForDisplay(peer, if (displays.isEmpty()) "The host has no shareable displays." else "Choose a display.")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) finish(reason(failure), graceful = false)
+            }
+        }
+    }
+
+    private suspend fun startStream(
+        peer: NativeSession,
+        target: HostDisplay?,
+        plans: List<VideoProfile> = VideoProfile.candidates(sharedVideo, videoMode, preferHevc),
+        fellBack: Boolean = false,
+    ) {
+        check(plans.isNotEmpty()) { "No supported video settings for this computer." }
+        requestedAt = SystemClock.elapsedRealtime()
+        var lastFailure: Exception? = null
+        for ((index, plan) in plans.withIndex()) {
+            if (session !== peer) return
+            val result = try {
+                peer.start(plan.request(quality.kbps), target?.wireTarget())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                val message = failure.message.orEmpty()
+                // Avoid retrying approval, permission, connection, or capture errors as codec failures.
+                if (index == plans.lastIndex || listOf("no shared codec", "encoder", "unsupported video format")
+                        .none { message.contains(it, ignoreCase = true) }) throw failure
+                lastFailure = failure
+                continue
+            }
+            if (session !== peer) return
+            val info = try {
+                VideoSpec(result).also {
+                    require(plan.accepts(it)) { "The host returned video outside the requested settings." }
+                }
+            } catch (failure: IllegalArgumentException) {
+                peer.stop(result.getLong("generation"))
+                lastFailure = failure
+                continue
+            }
+            activeVideo = plan
+            recoveryVideo = plans.drop(index + 1)
+            val desiredCodec = if (preferHevc) VideoCodec.HEVC else VideoCodec.AVC
+            videoNotice = if (fellBack || index > 0 || plan.mode != videoMode || plan.codec != desiredCodec && preferHevc)
+                "Using ${info.label} instead." else null
+            hadPicture = false
+            liveDelivery = null
+            stream = info
+            clipboardStatus = null
+            viewportSpec = info
+            surfaceMissingSince = SystemClock.elapsedRealtime()
+            selectedDisplay = target
+            directTouch = false
+            error = null
+            metrics = VideoMetrics()
+            phase = Phase.Viewing
+            updateSound()
+            watch(peer)
+            return
+        }
+        throw lastFailure ?: IllegalStateException("No supported video settings for this computer.")
+    }
+
+    fun chooseVideoMode(mode: VideoMode) {
+        val next = VideoProfile.candidates(sharedVideo, mode, preferHevc).firstOrNull { it.mode == mode } ?: return
+        chooseVideo(mode, next.codec == VideoCodec.HEVC)
+    }
+
+    fun chooseVideo(mode: VideoMode, hevc: Boolean) {
+        val peer = session ?: return
+        val old = stream ?: return
+        if (phase != Phase.Viewing || VideoProfile(mode, if (hevc) VideoCodec.HEVC else VideoCodec.AVC) !in sharedVideo)
+            return
+        if (videoMode == mode && preferHevc == hevc && videoNotice == null) return
+        videoMode = mode
+        preferHevc = hevc
+        videoNotice = null
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, mode, hevc), fallback = false)
+    }
+
+    private fun recoverVideo(peer: NativeSession, info: VideoSpec): Boolean {
+        if (session !== peer || phase != Phase.Viewing || stream != info || hadPicture || recoveryVideo.isEmpty()) return false
+        restartVideo(peer, info, recoveryVideo, fallback = true)
+        return true
+    }
+
+    private fun restartVideo(peer: NativeSession, old: VideoSpec, plans: List<VideoProfile>, fallback: Boolean) {
+        val target = selectedDisplay
+        resetPicture()
+        work = viewModelScope.launch {
+            try {
+                peer.stop(old.generation)
+                if (session === peer) startStream(peer, target, plans, fallback)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) finish(reason(failure), graceful = false)
+            }
+        }
+    }
+
+    fun selectDisplay(target: HostDisplay) {
+        val peer = session ?: return
+        val old = stream
+        if (phase !in listOf(Phase.Viewing, Phase.ChooseDisplay) || target == selectedDisplay || target !in displays) return
+        resetPicture()
+        work = viewModelScope.launch {
+            try {
+                if (old != null) peer.stop(old.generation)
+                if (session !== peer) return@launch
+                refreshDisplays(peer)
+                if (session !== peer) return@launch
+                val actual = displays.firstOrNull { it.id == target.id }
+                if (actual == null) {
+                    waitForDisplay(peer, "That display is no longer shared. Choose another display.")
+                } else {
+                    try {
+                        startStream(peer, actual)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        // The host may hotplug again between ListDisplays and StartDisplay.
+                        refreshDisplays(peer)
+                        if (displays.none { it.id == actual.id })
+                            waitForDisplay(peer, "That display is no longer shared. Choose another display.")
+                        else throw failure
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) finish(reason(failure), graceful = false)
+            }
+        }
+    }
+
+    private fun resetPicture() {
+        pauseControl()
+        playback.detach()
+        stopSound()
+        surfaceVersion++
+        attachedGeneration = 0
+        stream = null
+        metrics = VideoMetrics()
+        liveDelivery = null
+        error = null
+        phase = Phase.Starting
+    }
+
+    private fun watch(peer: NativeSession) {
+        if (observedPeer === peer) return
+        observedPeer = peer
+        viewModelScope.launch {
+            while (session === peer) {
+                delay(700)
+                if (session !== peer) break
+                try {
+                    val stats = peer.stats()
+                    if (session !== peer) break
+                    if (phase == Phase.Viewing) {
+                        liveDelivery = stats.optJSONObject("stats")?.let(DeliveryStats::parse)
+                    }
+                    if (!stats.isNull("stop_reason")) {
+                        if (session === peer) {
+                            val detail = stats.getString("stop_reason")
+                            if (detail.contains("display layout changed", ignoreCase = true))
+                                reconnect(peer, detail, chooseDisplay = true)
+                            else if (stats.optBoolean("reconnectable")) reconnect(peer, detail)
+                            else finish("Stream ended — $detail", graceful = false, outcome = DiagnosticOutcome.HOST_ENDED)
+                        }
+                        break
+                    }
+                    val current = stream
+                    if (phase == Phase.Viewing && current != null && attachedGeneration != current.generation &&
+                        SystemClock.elapsedRealtime() - surfaceMissingSince > 14_000) {
+                        finish("Android could not attach the picture. Reopen the connection.",
+                            graceful = true, outcome = DiagnosticOutcome.NO_VIDEO)
+                        break
+                    }
+                    if (phase == Phase.Viewing && current != null && attachedGeneration == current.generation && metrics.presented == 0) {
+                        val waited = SystemClock.elapsedRealtime() - attachedAt
+                        if (waited > 7_000 && metrics.received > 0 && recoverVideo(peer, current)) continue
+                        if (waited > 14_000) {
+                            if (session === peer) finish("No picture received. Check sharing and the network, then reconnect.",
+                                graceful = true, outcome = DiagnosticOutcome.NO_VIDEO)
+                            break
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (other: Exception) {
+                    if (session === peer) finish(reason(other), graceful = false, outcome = DiagnosticOutcome.CONNECTION)
+                    break
+                }
+            }
+        }
+    }
+
+    private fun reconnect(old: NativeSession, detail: String, chooseDisplay: Boolean = false) {
+        val fingerprint = hostFingerprint
+        val endpoint = connectedEndpoint
+        if (fingerprint == null || endpoint == null || session !== old) {
+            finish("Stream ended — $detail", graceful = false)
+            return
+        }
+        pauseControl()
+        old.cancel()
+        session = null
+        observedPeer = null
+        surfaceVersion++
+        attachedGeneration = 0
+        playback.detach()
+        stopSound()
+        muted = true
+        stream = null
+        surface = null
+        metrics = VideoMetrics()
+        phase = Phase.Reconnecting
+        liveDelivery = null
+        work = viewModelScope.launch {
+            for (wait in listOf(1, 2, 4, 8)) {
+                retrySeconds = wait
+                delay(wait * 1000L)
+                val peer = NativeSession()
+                session = peer
+                peer.setClipboardForeground(windowFocused)
+                try {
+                    val welcome = peer.connect(endpoint, Build.MODEL.take(60), dataDir, viewerCaps(), fingerprint)
+                    if (session !== peer) return@launch
+                    check(welcome.getBoolean("paired")) { "The host no longer trusts this tablet. Connect manually to pair again." }
+                    hostName = welcome.getString("host_name")
+                    beginView(peer, welcome.optJSONObject("capabilities"), chooseDisplay)
+                    return@launch
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    if (session !== peer) return@launch
+                    val expectedFailure = failure.message.orEmpty()
+                    if (phase != Phase.Reconnecting || expectedFailure.contains("identity changed") ||
+                        expectedFailure.contains("no longer trusts")) {
+                        cancelReconnect(reason(failure), cancelWorker = false)
+                        return@launch
+                    }
+                    peer.close()
+                    session = null
+                }
+            }
+            cancelReconnect("The host stayed offline. Connect manually to try again.", cancelWorker = false)
+        }
+    }
+
+    private fun cancelReconnect(message: String? = null, cancelWorker: Boolean = true) {
+        session?.cancel()
+        session = null
+        if (cancelWorker) work?.cancel()
+        error = message
+        if (message != null) lastDiagnostic = snapshot(DiagnosticOutcome.from(Phase.Reconnecting, message))
+        hostName = null
+        hostFingerprint = null
+        viewportSpec = null
+        phase = Phase.Idle
+        retrySeconds = 0
+    }
+
+    fun toggleMute() {
+        if (phase != Phase.Viewing || stream?.audio != true) return
+        muted = !muted
+        updateSound()
+    }
+
+    private fun stopSound() {
+        soundVersion++
+        sound.detach()
+        audioMetrics = null
+        audioIssue = null
+    }
+
+    private fun updateSound() {
+        stopSound()
+        val peer = session ?: return
+        val info = stream ?: return
+        if (muted || !info.audio || phase != Phase.Viewing) return
+        val version = soundVersion
+        sound.attach(peer, info, { status ->
+            main.post { if (version == soundVersion && session === peer) audioMetrics = status }
+        }, { problem ->
+            main.post { if (version == soundVersion && session === peer) audioIssue = problem }
+        })
+    }
+
+    fun chooseQuality(next: Quality) {
+        quality = next
+        val current = stream ?: return
+        val peer = session ?: return
+        viewModelScope.launch {
+            val mode = activeVideo?.mode ?: VideoMode.STANDARD
+            try { peer.setBitrate(current.generation, mode.bitrate(next.kbps)) } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: IllegalStateException) {
+                // Session teardown can make an in-flight control obsolete.
+            }
+        }
+    }
+
+    fun refreshPicture() {
+        val current = stream ?: return
+        val peer = session ?: return
+        viewModelScope.launch {
+            try { peer.refresh(current.generation) } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: IllegalStateException) { }
+        }
+    }
+
+    fun surfaceDetached(generation: Long, from: Surface) {
+        if (stream?.generation == generation && surface === from) surfaceAttached(generation, null)
+    }
+
+    fun surfaceAttached(generation: Long, newSurface: Surface?) {
+        if (stream?.generation != generation) return
+        if (surface !== newSurface) {
+            if (surface != null) {
+                pauseControl()
+                surfaceVersion++
+                playback.detach()
+                attachedGeneration = 0
+                surfaceMissingSince = SystemClock.elapsedRealtime()
+            }
+            surface = newSurface
+        }
+        // surfaceCreated can precede the first valid buffer. A later
+        // surfaceChanged may make the same Surface object usable.
+        attachIfReady()
+    }
+
+    private fun attachIfReady() {
+        val peer = session ?: return
+        val info = stream ?: return
+        val output = surface ?: return
+        if (phase != Phase.Viewing || !output.isValid || attachedGeneration == info.generation) return
+        attachedGeneration = info.generation
+        val version = ++surfaceVersion
+        metrics = VideoMetrics(firstFrameMs = metrics.firstFrameMs)
+        attachedAt = SystemClock.elapsedRealtime()
+        playback.attach(peer, info, output, requestedAt, { next ->
+            main.post {
+                if (session === peer && version == surfaceVersion) {
+                    if (next.presented > 0) hadPicture = true
+                    val first = listOf(metrics.firstFrameMs, next.firstFrameMs).filter { it >= 0 }.minOrNull() ?: -1
+                    metrics = next.copy(firstFrameMs = first)
+                }
+            }
+        }, { detail ->
+            main.post {
+                if (session === peer && version == surfaceVersion && !recoverVideo(peer, info)) finish(detail, graceful = true)
+            }
+        })
+    }
+
+    fun disconnect() {
+        if (phase == Phase.Reconnecting) cancelReconnect()
+        else finish(message = null, graceful = phase == Phase.Viewing)
+    }
+
+    private fun finish(message: String?, graceful: Boolean, outcome: DiagnosticOutcome? = null) {
+        val peer = session ?: return
+        lastDiagnostic = snapshot(outcome ?: message?.let { DiagnosticOutcome.from(phase, it) } ?: DiagnosticOutcome.ENDED)
+        pauseControl()
+        session = null
+        observedPeer = null
+        surfaceVersion++
+        attachedGeneration = 0
+        playback.detach()
+        stopSound()
+        muted = true
+        val oldStream = stream
+        stream = null
+        surface = null
+        viewportSpec = null
+        liveDelivery = null
+        pin = null
+        error = message
+        phase = Phase.Stopping
+        if (!graceful) {
+            peer.cancel()
+            work?.cancel()
+        }
+        viewModelScope.launch {
+            try {
+                if (graceful && oldStream != null) peer.stop(oldStream.generation)
+            } finally {
+                try { peer.close() } finally {
+                    hostName = null
+                    hostFingerprint = null
+                    selectedDisplay = null
+                    displays = emptyList()
+                    phase = Phase.Idle
+                }
+            }
+        }
+    }
+
+    private fun snapshot(outcome: DiagnosticOutcome): DiagnosticSnapshot = DiagnosticSnapshot(
+        outcome = outcome,
+        video = stream,
+        playback = if (stream == null) null else metrics,
+        delivery = liveDelivery,
+        audio = audioMetrics,
+        thermal = DiagnosticEnvironment.thermal(getApplication()),
+    )
+
+    fun diagnosticReport(): String {
+        val report = when (phase) {
+            Phase.Idle, Phase.Stopping -> lastDiagnostic
+            Phase.Viewing -> snapshot(DiagnosticOutcome.PLAYING)
+            else -> snapshot(DiagnosticOutcome.IN_PROGRESS)
+        }
+        val env = DiagnosticEnvironment.read(getApplication())
+        return report.render(env)
+    }
+
+    override fun onCleared() {
+        pauseControl()
+        discovery.stop()
+        session?.cancel()
+        session = null
+        playback.close()
+        sound.close()
+    }
+
+    fun takeControl(): Boolean {
+        val info = stream ?: return false
+        if (!canControl || phase != Phase.Viewing || metrics.presented == 0 || surface?.isValid != true) return false
+        controlling = session?.controlGate(info.generation, true) == true
+        return controlling
+    }
+
+    fun windowFocusChanged(focused: Boolean) {
+        if (windowFocused == focused) return
+        windowFocused = focused
+        focusRevision++
+        session?.setClipboardForeground(focused)
+        if (!focused) pauseControl()
+    }
+
+    fun exchangeClipboard(sendToHost: Boolean) {
+        val peer = session ?: return
+        val info = stream ?: return
+        if (!windowFocused || phase != Phase.Viewing || clipboardBusy ||
+            !(if (sendToHost) canWriteClipboard else canReadClipboard)) return
+        pauseControl()
+        val manager = getApplication<Application>().getSystemService(ClipboardManager::class.java) ?: return
+        val text: String? = if (sendToHost) {
+            val value = runCatching { ClipboardText.extract(manager.primaryClip) }.getOrNull()
+            if (value == null || !ClipboardText.valid(value)) {
+                clipboardStatus = "Copy one plain-text item of at most 64 KiB, then try again."
+                return
+            }
+            value
+        } else null
+        val focus = focusRevision
+        clipboardBusy = true
+        clipboardStatus = null
+        viewModelScope.launch {
+            try {
+                val received = peer.clipboard(info.generation, text)
+                if (session !== peer || stream?.generation != info.generation || focusRevision != focus || !windowFocused)
+                    return@launch
+                if (sendToHost) clipboardStatus = "Text sent to the host clipboard."
+                else if (received == null) clipboardStatus = "There is no plain text on the host clipboard."
+                else if (ClipboardText.valid(received)) {
+                    manager.setPrimaryClip(ClipboardText.inbound(received))
+                    clipboardStatus = "Host text copied to the tablet clipboard."
+                } else clipboardStatus = "The host returned unsupported clipboard text."
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (session === peer && stream?.generation == info.generation && focusRevision == focus && windowFocused)
+                    clipboardStatus = "Could not exchange clipboard text. Check the host grant and try again."
+            } finally {
+                clipboardBusy = false
+            }
+        }
+    }
+
+    suspend fun queryChat(generation: Long, after: Long, text: String? = null): ChatUpdate {
+        val peer = session
+        check(peer != null && canChat && stream?.generation == generation) { "Chat is unavailable." }
+        val reply = peer.chat(generation, after, text)
+        check(session === peer && stream?.generation == generation) { "Desktop session changed." }
+        return reply
+    }
+
+    fun pauseControl() {
+        if (!controlling) return
+        controlling = false
+        stream?.let { session?.controlGate(it.generation, false) }
+    }
+
+    fun input(generation: Long, type: String, fields: JSONObject): Boolean =
+        controlling && stream?.generation == generation &&
+            session?.orderedInput(generation, JSONObject().put(type, fields)) == true
+
+    fun chooseDirectTouch(enabled: Boolean) {
+        pauseControl()
+        directTouch = enabled && canTouch
+    }
+
+    fun chooseActualPixels(enabled: Boolean) {
+        pauseControl()
+        actualPixels = enabled
+        pictureReset++
+    }
+
+    private fun reason(failure: Exception): String {
+        val message = failure.message ?: "The session could not start."
+        return when {
+            message.contains("identity changed", ignoreCase = true) -> "Host identity changed. Verify the computer before reconnecting."
+            message.contains("timed out", ignoreCase = true) -> "Could not reach the host. Check the address, Wi-Fi, and whether sharing is on."
+            message.contains("resolve", ignoreCase = true) || failure is java.net.UnknownHostException ->
+                "Could not find that hostname. Check the address or enter its IP."
+            else -> message
+        }
+    }
+
+    private fun viewerCaps(): JSONObject {
+        val mode = if (localVideo.any { it.mode == VideoMode.SMOOTH }) VideoMode.SMOOTH else VideoMode.STANDARD
+        val codecs = JSONArray()
+        localVideo.map { it.codec.wire }.distinct().forEach { codecs.put(it) }
+        return JSONObject().put("codecs", codecs).put("hdr", false)
+            .put("max_width", mode.width).put("max_height", mode.height).put("max_fps", mode.fps)
+            .put("cursor_metadata", false).put("audio_channels", 2)
+    }
+}
