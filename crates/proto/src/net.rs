@@ -42,10 +42,12 @@ impl Identity {
     }
 }
 
+/// Owner-only on Unix (0600). Elsewhere the file inherits its directory's ACL, so keep `data_dir`
+/// inside the user's profile (on Windows, under `%APPDATA%`), which only that user can read.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
         f.write_all(data)

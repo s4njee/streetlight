@@ -6,5 +6,5 @@ pub mod media;
 pub mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod transfer;
-#[cfg(feature = "desktop-ffi")]
-mod desktop;
+#[cfg(feature = "desktop")]
+pub mod desktop;

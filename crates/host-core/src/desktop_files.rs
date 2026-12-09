@@ -20,22 +20,12 @@ unsafe extern "C" fn sl_host_files(
     if service.is_null() || room.is_null() {
         return ptr::null_mut();
     }
-    let state = &unsafe { &*service }.state;
-    if !state.config.files || state.closed.load(std::sync::atomic::Ordering::Acquire) {
-        return ptr::null_mut();
-    }
     let Ok(id) = unsafe { CStr::from_ptr(room) }.to_str() else {
         return ptr::null_mut();
     };
-    state
-        .session
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|s| {
-            (s.files.id().as_deref() == Some(id)).then(|| Box::into_raw(Box::new(s.files.clone())))
-        })
-        .unwrap_or(ptr::null_mut())
+    unsafe { &*service }
+        .session_files(id)
+        .map_or(ptr::null_mut(), |files| Box::into_raw(Box::new(files)))
 }
 
 #[unsafe(no_mangle)]

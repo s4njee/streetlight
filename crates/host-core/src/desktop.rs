@@ -1,62 +1,185 @@
-//! Native desktop adapter shared through a C ABI. Capture and OS input are callbacks.
-use std::{ffi::{CStr, CString, c_char, c_void}, path::PathBuf,
-    ptr, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
+//! The desktop host service shared by native hosts.
+//!
+//! [`Service`] runs Streetlight's QUIC control, pairing, device trust, per-session permissions,
+//! adaptive bitrate and encrypted media. A platform captures, encodes and injects input through
+//! [`DesktopPlatform`]: Rust backends implement the trait directly, and native apps use the C ABI
+//! in `desktop_ffi.rs` (feature `desktop-ffi`), which wraps the same trait.
+use std::{collections::BTreeMap, path::PathBuf,
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use streetlight_proto::control::{AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, Feedback, InputEvent, MouseButton, Permissions, StreamInfo, StreamRequest};
+use streetlight_proto::control::{AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, Feedback, InputEvent, Permissions, StreamInfo, StreamRequest};
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::control::{
     ChatAuthor, ChatReply, ChatRequest, ClipboardAction, ClipboardReply, ClipboardRequest,
-    MAX_CLIPBOARD_BYTES, SESSION_CHAT, TEXT_CLIPBOARD,
-    valid_clipboard_text,
+    SESSION_CHAT, TEXT_CLIPBOARD, valid_clipboard_text,
 };
+use tokio::sync::watch;
 
-use crate::{adaptive::Controller, control::{self, Host, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys}};
+use crate::{adaptive::Controller, control::{self, Host, PairPrompt, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys}};
 use crate::chat::{ChatRoom, LocalRequest as LocalChat};
-use crate::transfer::SessionFiles;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use crate::transfer::SessionFiles;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub use files_unavailable::SessionFiles;
 use streetlight_proto::transfer::{self, Direction as FileDirection, Failure as FileFailure};
 
-#[path = "desktop_files.rs"]
-mod files_ffi;
+#[cfg(feature = "desktop-ffi")]
+#[path = "desktop_ffi.rs"]
+mod ffi;
 
-type Start = extern "C" fn(*mut c_void, u64, *const c_char) -> bool;
-type Stop = extern "C" fn(*mut c_void, u64);
-type Input = extern "C" fn(*mut c_void, u64, u32, i32, i32);
-type Clipboard = extern "C" fn(*mut c_void, u64, bool, *mut u8, usize, *mut usize) -> u32;
-
-struct Platform { ctx: *mut c_void, start: Start, stop: Stop, input: Input, clipboard: Option<Clipboard> }
-// The embedding app keeps `ctx` alive until sl_host_free returns and allows callbacks on worker threads.
-unsafe impl Send for Platform {}
-unsafe impl Sync for Platform {}
-
-#[derive(Deserialize)]
-struct Config {
-    name: String,
-    data_dir: PathBuf,
-    width: u32,
-    height: u32,
-    #[serde(default)]
-    displays: Vec<streetlight_proto::control::DisplayInfo>,
-    audio: bool,
-    #[serde(default)]
-    hevc: bool,
-    #[serde(default)]
-    control: bool,
-    #[serde(default)]
-    files: bool,
-    #[serde(default)]
-    loopback_only: bool,
-    #[serde(default)]
-    loopback_ipv6: bool,
-    control_port: u16,
-    media_port: u16,
+/// What the platform does for a [`Service`].
+///
+/// Methods may be called on any thread. `start` and `stop` run under the service's lifecycle
+/// lock: never call [`Service::halt`] or drop the service from inside a callback. `input` and
+/// `clipboard` run with no service lock held.
+pub trait DesktopPlatform: Send + Sync + 'static {
+    /// Begin capturing for `epoch` in `format`. Encoded video goes to [`Service::video`] and
+    /// stereo 48 kHz PCM (when `format.audio`) to [`Service::pcm`], both with this epoch.
+    /// An error ends the stream; its text is shown to the viewer.
+    fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String>;
+    /// Stop capturing for `epoch` and release any input still held.
+    fn stop(&self, epoch: u64);
+    /// A keyboard, mouse or scroll event for the active epoch, already permission-checked.
+    /// Absolute positions are normalised to 0..=65535 over the streamed displays.
+    fn input(&self, epoch: u64, event: InputEvent);
+    /// Whether this platform can read and write plain-text clipboard contents.
+    fn clipboard_available(&self) -> bool { false }
+    /// Read or write the clipboard for `epoch`, already permission-checked. Written text has
+    /// passed `valid_clipboard_text`; text read back is checked again by the service.
+    fn clipboard(&self, _epoch: u64, _action: ClipboardAction) -> ClipboardReply { ClipboardReply::Unavailable }
 }
 
-#[derive(Clone, Serialize)]
-struct Format { width: u32, height: u32, fps: u32, codec: Codec, audio: bool, displays: Vec<String> }
+/// The service's settings. Native apps send this as JSON to `sl_host_open`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    /// Name shown to viewers and advertised over mDNS.
+    pub name: String,
+    /// Identity and trusted devices (`clients.json`) live here.
+    pub data_dir: PathBuf,
+    /// Source size when `displays` is empty.
+    pub width: u32,
+    pub height: u32,
+    /// Displays a viewer may select. Empty: one unnamed source of `width` × `height`.
+    #[serde(default)]
+    pub displays: Vec<DisplayInfo>,
+    pub audio: bool,
+    /// Offer HEVC as well as H.264. Ignored when `codecs` is not empty.
+    #[serde(default)]
+    pub hevc: bool,
+    /// Codecs the platform can encode. Empty: H.264, plus HEVC when `hevc` is set.
+    #[serde(default)]
+    pub codecs: Vec<Codec>,
+    /// Allow keyboard and mouse control (still subject to each device's grant).
+    #[serde(default)]
+    pub control: bool,
+    #[serde(default)]
+    pub files: bool,
+    #[serde(default)]
+    pub loopback_only: bool,
+    #[serde(default)]
+    pub loopback_ipv6: bool,
+    pub control_port: u16,
+    pub media_port: u16,
+    /// Largest stream the service will start, whatever the viewer asks for.
+    #[serde(default = "default_max_width")]
+    pub max_width: u32,
+    #[serde(default = "default_max_height")]
+    pub max_height: u32,
+    #[serde(default = "default_max_fps")]
+    pub max_fps: u32,
+    #[serde(default = "default_max_bitrate")]
+    pub max_bitrate_kbps: u32,
+    /// Advertise over mDNS (never when `loopback_only`).
+    #[serde(default = "default_true")]
+    pub advertise: bool,
+    /// mDNS service type, such as `_streetlight._udp.local.`.
+    #[serde(default = "default_mdns_service")]
+    pub mdns_service: String,
+    /// Extra mDNS TXT records.
+    #[serde(default)]
+    pub mdns_txt: BTreeMap<String, String>,
+}
 
-struct Session { owner: u64, epoch: u64, scoped: bool, client: String, fingerprint: String, format: Format, access: Permissions, adaptive: Controller, chat: ChatRoom, files: Arc<SessionFiles> }
+/// Session file transfer needs `file-io` (Linux and macOS). Elsewhere every session's room is
+/// empty and closed, `Config::files` is ignored, and viewers are not offered file transfer.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod files_unavailable {
+    use streetlight_proto::control::Permissions;
+    use streetlight_proto::transfer::{Action, Direction, Failure, Reply};
+
+    pub struct SessionFiles;
+
+    impl SessionFiles {
+        pub fn new(_: Permissions) -> Self { Self }
+        pub fn id(&self) -> Option<String> { None }
+        pub fn allows(&self, _: Direction) -> bool { false }
+        pub fn revoke(&self, _: Direction) {}
+        pub fn close(&self) {}
+        pub fn exchange(&self, _: Action) -> Reply { Reply::Failed(Failure::Denied) }
+    }
+}
+
+const FILES_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+fn default_max_width() -> u32 { 1920 }
+fn default_max_height() -> u32 { 1080 }
+fn default_max_fps() -> u32 { 60 }
+fn default_max_bitrate() -> u32 { 40_000 }
+fn default_true() -> bool { true }
+fn default_mdns_service() -> String { streetlight_proto::control::MDNS_SERVICE.into() }
+
+impl Config {
+    /// A config with Streetlight's ports and limits, audio and control on, files off.
+    pub fn new(name: impl Into<String>, data_dir: impl Into<PathBuf>, width: u32, height: u32) -> Self {
+        Self { name: name.into(), data_dir: data_dir.into(), width, height, displays: Vec::new(), audio: true,
+            hevc: false, codecs: Vec::new(), control: true, files: false, loopback_only: false, loopback_ipv6: false,
+            control_port: streetlight_proto::control::CONTROL_PORT, media_port: streetlight_proto::control::MEDIA_PORT,
+            max_width: default_max_width(), max_height: default_max_height(), max_fps: default_max_fps(),
+            max_bitrate_kbps: default_max_bitrate(), advertise: true, mdns_service: default_mdns_service(),
+            mdns_txt: BTreeMap::new() }
+    }
+}
+
+/// What the platform is asked to capture and encode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: Codec,
+    pub audio: bool,
+    /// Ids of the selected displays; empty for the single unnamed source.
+    pub displays: Vec<String>,
+}
+
+/// What the platform should do with the next frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoControls {
+    pub bitrate_kbps: u32,
+    /// Encode the next frame as a keyframe. Reading this clears the request.
+    pub keyframe: bool,
+}
+
+/// A snapshot for a local status display. Native apps get it as JSON from `sl_host_status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub port: u16,
+    pub pending: Option<PairPrompt>,
+    pub client: Option<String>,
+    pub format: Option<StreamFormat>,
+    pub audio_packets: u64,
+    pub video_frames: u64,
+    pub access: Option<Permissions>,
+    pub devices: Vec<PairedClient>,
+    pub clipboard_available: bool,
+    pub chat_room: Option<String>,
+    pub files_available: bool,
+    pub files_room: Option<String>,
+}
+
+struct Session { owner: u64, epoch: u64, scoped: bool, client: String, fingerprint: String, format: StreamFormat, access: Permissions, adaptive: Controller, chat: ChatRoom, files: Arc<SessionFiles> }
 
 struct Pcm {
     encoder: opus::Encoder,
@@ -65,7 +188,7 @@ struct Pcm {
 }
 
 struct State {
-    platform: Platform,
+    platform: Arc<dyn DesktopPlatform>,
     config: Config,
     identity: Identity,
     pairing: Pairing,
@@ -91,7 +214,7 @@ impl State {
         let previous = next[index].permissions;
         let mut auxiliary_only = None;
         if let Some(permissions) = permissions {
-            let effective = permissions.supported().with_clipboard(permissions, self.platform.clipboard.is_some())
+            let effective = permissions.supported().with_clipboard(permissions, self.platform.clipboard_available())
                 .with_files(permissions, self.config.files);
             if effective == previous { return Ok(()); }
             if (Permissions { chat: previous.chat, file_send: previous.file_send, file_receive: previous.file_receive, ..effective }) == previous {
@@ -123,6 +246,7 @@ impl State {
         if auxiliary_only.is_none() {
             self.pairing.disconnect_peer(fingerprint, if permissions.is_some() { b"access changed" } else { b"access revoked" });
         }
+        self.pairing.notify();
         Ok(())
     }
 
@@ -142,7 +266,8 @@ impl State {
         self.media.end();
         self.audio.lock().unwrap().take();
         if let Some(s) = session {
-            (self.platform.stop)(self.platform.ctx, s.epoch);
+            self.platform.stop(s.epoch);
+            self.pairing.notify();
         }
     }
 
@@ -152,18 +277,17 @@ impl State {
         }).map(|s| (s.epoch, s.scoped));
         let Some((epoch, scoped)) = epoch.filter(|_| !self.closed.load(Ordering::Acquire) && self.control_enabled.load(Ordering::Acquire)) else { return; };
         let Some(event) = event.for_epoch(scoped.then_some(epoch)) else { return };
-        let (kind, a, b) = match event {
-            InputEvent::Key { code, down } => (0, i32::from(code), i32::from(down)),
-            InputEvent::MouseAbs { x, y } => (1, i32::from(x), i32::from(y)),
-            InputEvent::MouseMove { dx, dy } => (2, dx, dy),
-            InputEvent::MouseButton { button, down } => (3, match button {
-                MouseButton::Left => 0, MouseButton::Right => 1, MouseButton::Middle => 2,
-                MouseButton::Back => 3, MouseButton::Forward => 4,
-            }, i32::from(down)),
-            InputEvent::Scroll { dx, dy } => (4, dx, dy),
-            _ => return,
-        };
-        (self.platform.input)(self.platform.ctx, epoch, kind, a, b);
+        if matches!(event, InputEvent::Key { .. } | InputEvent::MouseAbs { .. } | InputEvent::MouseMove { .. }
+            | InputEvent::MouseButton { .. } | InputEvent::Scroll { .. }) {
+            self.platform.input(epoch, event);
+        }
+    }
+
+    fn clipboard_allowed(&self, epoch: u64, writing: bool) -> bool {
+        let right = |p: Permissions| p.view && if writing { p.clipboard_write } else { p.clipboard_read };
+        !self.closed.load(Ordering::Acquire) && self.session.lock().unwrap().as_ref().is_some_and(|session|
+            session.epoch == epoch && right(session.access)
+                && self.device_permissions(&session.fingerprint).is_some_and(right))
     }
 }
 
@@ -179,7 +303,7 @@ impl Host for State {
     fn capabilities(&self) -> DesktopCapabilities {
         let mut extensions = if self.config.displays.is_empty() { vec![] } else { vec![streetlight_proto::control::DISPLAY_SELECTION] };
         extensions.push(SESSION_CHAT);
-        if self.platform.clipboard.is_some() { extensions.push(TEXT_CLIPBOARD); }
+        if self.platform.clipboard_available() { extensions.push(TEXT_CLIPBOARD); }
         if self.config.files { extensions.push(transfer::FILE_TRANSFER); }
         DesktopCapabilities { codecs: self.codecs().to_vec(), mirror: true, virtual_display: false,
             keyboard_mouse: true, touch: false, gamepad: false, audio: self.config.audio, extensions }
@@ -191,13 +315,15 @@ impl Host for State {
         trust.push(client);
         self.save_trust(&trust)?;
         *guard = trust;
+        drop(guard);
+        self.pairing.notify();
         Ok(())
     }
 
     fn apps(&self) -> Vec<AppInfo> { vec![AppInfo { id: "desktop".into(), name: "Desktop".into() }] }
 
     fn clipboard(&self, owner: u64, fingerprint: &str, request: ClipboardRequest) -> ClipboardReply {
-        let Some(exchange) = self.platform.clipboard else { return ClipboardReply::Unavailable; };
+        if !self.platform.clipboard_available() { return ClipboardReply::Unavailable; }
         {
             let running = self.session.lock().unwrap();
             if self.closed.load(Ordering::Acquire)
@@ -206,27 +332,14 @@ impl Host for State {
                 || !self.device_permissions(fingerprint).is_some_and(|p| request.action.allowed(p))
             { return ClipboardReply::Denied; }
         }
-        let (writing, mut buffer, mut count) = match request.action {
-            ClipboardAction::Read => (false, vec![0; MAX_CLIPBOARD_BYTES], 0),
-            ClipboardAction::Write(text) => {
-                if !valid_clipboard_text(&text) { return ClipboardReply::InvalidText; }
-                let size = text.len();
-                (true, text.into_bytes(), size)
-            }
-        };
-        // The AppKit adapter dispatches on the main thread. It rechecks the
-        // active grant there without any Rust locks held across the callback.
-        match exchange(self.platform.ctx, request.epoch, writing, buffer.as_mut_ptr(), buffer.len(), &mut count) {
-            1 if writing => ClipboardReply::Written,
-            2 if !writing && count <= buffer.len() => {
-                buffer.truncate(count);
-                String::from_utf8(buffer).ok().filter(|s| valid_clipboard_text(s))
-                    .map_or(ClipboardReply::InvalidText, |s| ClipboardReply::Text(Some(s)))
-            }
-            3 if !writing => ClipboardReply::Text(None),
-            4 => ClipboardReply::Denied,
-            5 => ClipboardReply::InvalidText,
-            _ => ClipboardReply::Unavailable,
+        if let ClipboardAction::Write(text) = &request.action && !valid_clipboard_text(text) {
+            return ClipboardReply::InvalidText;
+        }
+        // Native adapters may dispatch to a UI thread and recheck the grant there
+        // (`sl_host_clipboard_allowed`), so no lock is held across this call.
+        match self.platform.clipboard(request.epoch, request.action) {
+            ClipboardReply::Text(Some(text)) if !valid_clipboard_text(&text) => ClipboardReply::InvalidText,
+            reply => reply,
         }
     }
 
@@ -264,7 +377,7 @@ impl Host for State {
     fn displays(&self) -> Result<streetlight_proto::control::DisplayList> {
         let displays = self.config.displays.clone();
         Ok(streetlight_proto::control::DisplayList { default_id: displays.first().map(|d| d.id.clone()),
-            all: displays.len() > 1, displays, max_width: 1920, max_height: 1080 })
+            all: displays.len() > 1, displays, max_width: self.config.max_width, max_height: self.config.max_height })
     }
 
     fn start_display(&self, req: StreamRequest, target: streetlight_proto::control::DisplayTarget, owner: u64, client: String, fingerprint: &str, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
@@ -300,16 +413,17 @@ impl Host for State {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn start_capture(&self, req: StreamRequest, target: Option<streetlight_proto::control::DisplayTarget>, owner: u64, client: String, fingerprint: &str, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(!self.closed.load(Ordering::Acquire), "sharing is stopped");
         ensure!(self.session.lock().unwrap().as_ref().is_none_or(|s| s.owner == owner), "host busy");
         ensure!(!req.display.virtual_display, "this host mirrors an existing display; turn off Virtual display or use --mirror");
         ensure!(req.app.as_deref().is_none_or(|id| id == "desktop"), "only Desktop is available");
-        ensure!(req.color == ColorSpace::Sdr709, "the Mac host supports BT.709 SDR only");
+        ensure!(req.color == ColorSpace::Sdr709, "this host supports BT.709 SDR only");
         let codec = control::negotiate_codec(req.codec, &caps.codecs, self.codecs())?;
-        let cap_w = req.display.width.min(caps.max_width).min(1920) & !1;
-        let cap_h = req.display.height.min(caps.max_height).min(1080) & !1;
+        let cap_w = req.display.width.min(caps.max_width).min(self.config.max_width) & !1;
+        let cap_h = req.display.height.min(caps.max_height).min(self.config.max_height) & !1;
         ensure!(cap_w >= 64 && cap_h >= 64, "bad display size");
         let list = self.displays()?;
         let selected = if list.displays.is_empty() && target.is_none() { Vec::new() }
@@ -323,16 +437,16 @@ impl State {
         };
         let (width, height) = fit(source_w, source_h, cap_w, cap_h);
         ensure!(width >= 32 && height >= 32, "display does not fit the requested frame");
-        let fps = req.display.fps.min(caps.max_fps).clamp(1, 60);
-        let bitrate = req.bitrate_kbps.clamp(1_000, 40_000);
+        let fps = req.display.fps.min(caps.max_fps).clamp(1, self.config.max_fps.max(1));
+        let bitrate = req.bitrate_kbps.clamp(1_000, self.config.max_bitrate_kbps.max(1_000));
         let audio = if self.config.audio && access.audio && caps.audio_channels >= 2 {
             opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::LowDelay).ok().map(|mut encoder| {
                 let _ = encoder.set_bitrate(opus::Bitrate::Bits(128_000));
                 Pcm { encoder, pending: Vec::new(), next_us: 0 }
             })
         } else { None };
-        let format = Format { width, height, fps, codec, audio: audio.is_some(), displays: selected.iter().map(|d| d.id.clone()).collect() };
-        let json = CString::new(serde_json::to_vec(&format)?)?;
+        let format = StreamFormat { width, height, fps, codec, audio: audio.is_some(), displays: selected.iter().map(|d| d.id.clone()).collect() };
+        let audio_enabled = format.audio;
         self.stop_locked(Some(owner));
         let keys = SessionKeys::new(&req);
         let (key, token) = (keys.key, keys.token);
@@ -344,19 +458,27 @@ impl State {
         self.video_frames.store(0, Ordering::Relaxed);
         self.audio_packets.store(0, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::Release);
-        let started = (self.platform.start)(self.platform.ctx, epoch, json.as_ptr());
-        let granted = Permissions::basic(true, access.control && self.control_enabled.load(Ordering::Acquire), format.audio)
-            .with_clipboard(access, self.platform.clipboard.is_some()).with_chat(access, true).with_files(access, self.config.files);
-        *self.session.lock().unwrap() = Some(Session { owner, epoch, scoped: target.is_some(), client, fingerprint: fingerprint.into(), format: format.clone(), access: granted, adaptive: Controller::new(bitrate, Instant::now()), chat: ChatRoom::new(granted.chat), files: Arc::new(SessionFiles::new(granted)) });
-        if !started || self.closed.load(Ordering::Acquire) {
+        let started = self.platform.start(epoch, &format);
+        let granted = Permissions::basic(true, access.control && self.control_enabled.load(Ordering::Acquire), audio_enabled)
+            .with_clipboard(access, self.platform.clipboard_available()).with_chat(access, true).with_files(access, self.config.files);
+        *self.session.lock().unwrap() = Some(Session { owner, epoch, scoped: target.is_some(), client, fingerprint: fingerprint.into(), format, access: granted, adaptive: Controller::new(bitrate, Instant::now()), chat: ChatRoom::new(granted.chat), files: Arc::new(SessionFiles::new(granted)) });
+        if let Err(reason) = started {
             self.stop_locked(Some(owner));
-            anyhow::bail!("Mac capture did not start. Check the sharing window on the host.");
+            bail!("{reason}");
         }
+        if self.closed.load(Ordering::Acquire) {
+            self.stop_locked(Some(owner));
+            bail!("sharing is stopped");
+        }
+        self.pairing.notify();
         Ok((StreamInfo { codec, color: ColorSpace::Sdr709, width, height, fps, media_port: self.media.port,
-            key, token, cursor_metadata: false, audio_channels: if format.audio { 2 } else { 0 }, audio_sample_rate: 48_000 }, granted))
+            key, token, cursor_metadata: false, audio_channels: if audio_enabled { 2 } else { 0 }, audio_sample_rate: 48_000 }, granted))
     }
 
-    fn codecs(&self) -> &[Codec] { if self.config.hevc { &[Codec::H264, Codec::Hevc] } else { &[Codec::H264] } }
+    fn codecs(&self) -> &[Codec] {
+        if !self.config.codecs.is_empty() { &self.config.codecs }
+        else if self.config.hevc { &[Codec::H264, Codec::Hevc] } else { &[Codec::H264] }
+    }
 }
 
 fn fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -366,6 +488,9 @@ fn fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     else { ((mh * w / h) as u32 & !1, max_h) }
 }
 
+/// A running desktop host. Dropping it stops sharing, closes the listeners and joins every task.
+///
+/// `open` creates its own Tokio runtime: open and drop the service outside any async context.
 pub struct Service {
     endpoint: quinn::Endpoint,
     state: Arc<State>,
@@ -374,7 +499,11 @@ pub struct Service {
 }
 
 impl Service {
-    fn open(config: Config, platform: Platform) -> Result<Self> {
+    pub fn open(mut config: Config, platform: Arc<dyn DesktopPlatform>) -> Result<Self> {
+        if config.files && !FILES_SUPPORTED {
+            tracing::warn!("session file transfer is not available on this platform");
+            config.files = false;
+        }
         ensure!(config.width > 0 && config.height > 0 && !config.name.trim().is_empty(), "choose a display and host name");
         std::fs::create_dir_all(&config.data_dir)?;
         let identity = Identity::load_or_create(&config.data_dir, "host")?;
@@ -399,10 +528,13 @@ impl Service {
             Some(ip) => MediaServer::bind_at((ip, config.media_port).into()),
             None => MediaServer::bind(config.media_port),
         }.context("bind UDP media socket")?;
-        let discovery = (!config.loopback_only).then(|| advertise(&config.name, actual_port).ok()).flatten();
+        let discovery = (config.advertise && !config.loopback_only)
+            .then(|| advertise(&config.mdns_service, &config.name, actual_port, &config.mdns_txt)
+                .map_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok())
+            .flatten();
         let control = config.control;
         let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), media,
-            pairing: Pairing::new(tokio::sync::watch::channel(0).0),
+            pairing: Pairing::new(watch::channel(0).0),
             session: Mutex::new(None), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
@@ -411,208 +543,187 @@ impl Service {
         Ok(Self { endpoint, state, runtime: Some(runtime), discovery })
     }
 
-    fn end(&self) {
+    /// Stops sharing: closes viewers and the listener and stops capture. Idempotent.
+    pub fn halt(&self) {
         self.state.closed.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"sharing stopped on host");
         let _gate = self.state.lifecycle.lock().unwrap();
         self.state.stop_locked(None);
     }
-}
 
-impl Drop for Service {
-    fn drop(&mut self) {
-        self.end();
-        if let Some(d) = self.discovery.take() { let _ = d.shutdown(); }
-        if let Some(rt) = self.runtime.take() {
-            rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(400), self.endpoint.wait_idle()).await; });
-            // Join all tasks before the native callback context can be freed.
-            drop(rt);
+    /// The UDP port the QUIC control endpoint listens on.
+    pub fn port(&self) -> u16 { self.endpoint.local_addr().map_or(0, |addr| addr.port()) }
+
+    /// The UDP port media is sent from.
+    pub fn media_port(&self) -> u16 { self.state.media.port }
+
+    /// This host's certificate fingerprint, as viewers pin it.
+    pub fn fingerprint(&self) -> String {
+        streetlight_proto::pair::fingerprint_hex(&self.state.identity.fingerprint())
+    }
+
+    /// Ticks whenever a pairing request arrives or is answered, a session starts or stops, or the
+    /// trusted devices change. Read [`Service::status`] after each tick.
+    pub fn changes(&self) -> watch::Receiver<u64> { self.state.pairing.subscribe() }
+
+    pub fn status(&self) -> Status {
+        let state = &self.state;
+        let session = state.session.lock().unwrap();
+        Status {
+            port: self.port(),
+            pending: state.pairing.pending(),
+            client: session.as_ref().map(|s| s.client.clone()),
+            format: session.as_ref().map(|s| s.format.clone()),
+            audio_packets: state.audio_packets.load(Ordering::Relaxed),
+            video_frames: state.video_frames.load(Ordering::Relaxed),
+            access: session.as_ref().map(|s| s.access),
+            devices: state.trust.lock().unwrap().clone(),
+            clipboard_available: state.platform.clipboard_available(),
+            chat_room: session.as_ref().filter(|s| s.chat.is_open()).map(|s| s.chat.id().to_string()),
+            files_available: state.config.files,
+            files_room: session.as_ref().and_then(|s| s.files.id()),
         }
     }
-}
 
-fn advertise(name: &str, port: u16) -> Result<mdns_sd::ServiceDaemon> {
-    let daemon = mdns_sd::ServiceDaemon::new()?;
-    let id = format!("streetlight-{:08x}.local.", rand::random::<u32>());
-    let short: String = name.chars().scan(0, |len, c| { *len += c.len_utf8(); (*len <= 60).then_some(c) }).collect();
-    daemon.register(mdns_sd::ServiceInfo::new(streetlight_proto::control::MDNS_SERVICE,
-        &short, &id, "", port, None)?.enable_addr_auto())?;
-    Ok(daemon)
-}
+    /// Answers the pending pairing request from `owner`: `Some(pin)` approves it with the PIN the
+    /// viewer shows, `None` refuses it. `remember: false` grants this connection only;
+    /// `guest_chat` then also allows chat. False if there is no such request or the PIN is not
+    /// four digits.
+    pub fn respond(&self, owner: u64, pin: Option<&str>, remember: bool, guest_chat: bool) -> bool {
+        self.state.pairing.respond_with_chat(Some(owner), pin.map(str::to_owned), remember, guest_chat)
+    }
 
-fn json_string(value: serde_json::Value) -> *mut c_char {
-    CString::new(value.to_string()).unwrap().into_raw()
-}
+    /// Changes a trusted device's permissions, or with `None` revokes it. Narrowing chat or file
+    /// grants applies at once; other changes end the device's connection.
+    pub fn set_device_policy(&self, fingerprint: &str, permissions: Option<Permissions>) -> Result<()> {
+        self.state.replace_device(fingerprint, permissions)
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_open(config: *const c_char, context: *mut c_void,
-    start: Start, stop: Stop, input: Input, error: *mut *mut c_char) -> *mut Service {
-    unsafe { sl_host_open_with_clipboard(config, context, start, stop, input, None, error) }
-}
+    /// Ends the current viewer's connection without revoking its trust.
+    pub fn disconnect_viewer(&self) {
+        let fingerprint = self.state.session.lock().unwrap().as_ref().map(|s| s.fingerprint.clone());
+        if let Some(fp) = fingerprint { self.state.pairing.disconnect_peer(&fp, b"host disconnected this viewer"); }
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_open_with_clipboard(config: *const c_char, context: *mut c_void,
-    start: Start, stop: Stop, input: Input, clipboard: Option<Clipboard>, error: *mut *mut c_char) -> *mut Service {
-    let res = serde_json::from_slice(unsafe { CStr::from_ptr(config) }.to_bytes()).map_err(anyhow::Error::from)
-        .and_then(|config| Service::open(config, Platform { ctx: context, start, stop, input, clipboard }));
-    match res {
-        Ok(service) => Box::into_raw(Box::new(service)),
-        Err(e) => {
-            if !error.is_null() { unsafe { *error = CString::new(format!("{e:#}").replace('\0', "")).unwrap().into_raw(); } }
-            ptr::null_mut()
+    /// Turns keyboard and mouse control on or off for everyone. A change ends an affected session.
+    pub fn enable_input(&self, enabled: bool) {
+        let state = &self.state;
+        let previous = state.control_enabled.swap(enabled, Ordering::AcqRel);
+        if previous != enabled {
+            let fp = state.session.lock().unwrap().as_ref().filter(|s| {
+                s.access.control || enabled && state.device_permissions(&s.fingerprint).is_some_and(|p| p.control)
+            }).map(|s| s.fingerprint.clone());
+            if let Some(fp) = fp { state.pairing.disconnect_peer(&fp, b"access changed"); }
         }
     }
-}
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_clipboard_allowed(s: *const Service, epoch: u64, writing: bool) -> bool {
-    let state = &unsafe { &*s }.state;
-    let right = |p: Permissions| p.view && if writing { p.clipboard_write } else { p.clipboard_read };
-    !state.closed.load(Ordering::Acquire) && state.session.lock().unwrap().as_ref().is_some_and(|session|
-        session.epoch == epoch && right(session.access)
-            && state.device_permissions(&session.fingerprint).is_some_and(right))
-}
+    /// The bitrate to encode at and whether a keyframe is due, or `None` if `epoch` has ended.
+    pub fn video_controls(&self, epoch: u64) -> Option<VideoControls> {
+        let state = &self.state;
+        if state.epoch.load(Ordering::Acquire) != epoch || state.closed.load(Ordering::Acquire) { return None; }
+        Some(VideoControls { bitrate_kbps: state.bitrate.load(Ordering::Acquire), keyframe: state.force_idr.swap(false, Ordering::AcqRel) })
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_halt(s: *const Service) { unsafe { &*s }.end(); }
+    /// Asks for a keyframe, for example after the encoder was reconfigured.
+    pub fn force_keyframe(&self, epoch: u64) {
+        if self.state.epoch.load(Ordering::Acquire) == epoch { self.state.force_idr.store(true, Ordering::Release); }
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_free(s: *mut Service) {
-    if !s.is_null() { drop(unsafe { Box::from_raw(s) }); }
-}
+    /// One encoded access unit (Annex B, or an AV1 temporal unit). `capture_us` is the low 32
+    /// bits of `streetlight_proto::now_us()` when the frame was captured.
+    pub fn video(&self, epoch: u64, data: Vec<u8>, keyframe: bool, capture_us: u32) {
+        let state = &self.state;
+        if state.closed.load(Ordering::Acquire) || state.epoch.load(Ordering::Acquire) != epoch || !(1..=4_000_000).contains(&data.len()) { return; }
+        if state.media.send_if_epoch(epoch, MediaMsg::Video { data, keyframe, capture_us }) {
+            state.video_frames.fetch_add(1, Ordering::Relaxed);
+        } else { state.force_idr.store(true, Ordering::Release); }
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_string_free(s: *mut c_char) {
-    if !s.is_null() { drop(unsafe { CString::from_raw(s) }); }
-}
+    /// Interleaved stereo 48 kHz samples, any whole number of frames up to 8192.
+    pub fn pcm(&self, epoch: u64, samples: &[f32]) {
+        let state = &self.state;
+        let len = samples.len();
+        if state.closed.load(Ordering::Acquire) || state.epoch.load(Ordering::Acquire) != epoch || !(2..=16384).contains(&len) || len % 2 != 0 { return; }
+        let mut guard = state.audio.lock().unwrap();
+        let Some(pcm) = guard.as_mut().filter(|_| state.epoch.load(Ordering::Acquire) == epoch) else { return; };
+        if pcm.pending.is_empty() {
+            pcm.next_us = (streetlight_proto::now_us() as u32).wrapping_sub((len as u64 / 2 * 1_000_000 / 48_000) as u32);
+        }
+        pcm.pending.extend_from_slice(samples);
+        let frames = pcm.pending.len() / 480;
+        let mut packet = [0; 2048];
+        for frame in pcm.pending[..frames*480].chunks_exact(480) {
+            if let Ok(count) = pcm.encoder.encode_float(frame, &mut packet)
+                && state.media.send_if_epoch(epoch, MediaMsg::Audio { data: packet[..count].to_vec(), capture_us: pcm.next_us }) {
+                state.audio_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            pcm.next_us = pcm.next_us.wrapping_add(5_000);
+        }
+        pcm.pending.drain(..frames*480);
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_status(s: *const Service) -> *mut c_char {
-    let service = unsafe { &*s };
-    let state = &service.state;
-    let session = state.session.lock().unwrap();
-    json_string(serde_json::json!({
-        "port": service.endpoint.local_addr().map_or(0, |addr| addr.port()),
-        "pending": state.pairing.pending(), "client": session.as_ref().map(|s| &s.client),
-        "format": session.as_ref().map(|s| &s.format), "audio_packets": state.audio_packets.load(Ordering::Relaxed),
-        "video_frames": state.video_frames.load(Ordering::Relaxed),
-        "access": session.as_ref().map(|s| s.access), "devices": *state.trust.lock().unwrap(),
-        "clipboard_available": state.platform.clipboard.is_some(),
-        "chat_room": session.as_ref().filter(|s| s.chat.is_open()).map(|s| s.chat.id().to_string()),
-        "files_available": state.config.files,
-        "files_room": session.as_ref().and_then(|s| s.files.id()),
-    }))
-}
+    /// Whether the active session may read (or, with `writing`, write) the clipboard now. For
+    /// platforms that move the clipboard call to another thread and recheck there.
+    pub fn clipboard_allowed(&self, epoch: u64, writing: bool) -> bool { self.state.clipboard_allowed(epoch, writing) }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_respond(s: *const Service, owner: u64, pin: *const c_char) -> bool {
-    unsafe { sl_host_respond_with(s, owner, pin, true) }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_respond_with(s: *const Service, owner: u64, pin: *const c_char, remember: bool) -> bool {
-    unsafe { sl_host_respond_with_chat(s, owner, pin, remember, false) }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_respond_with_chat(s: *const Service, owner: u64, pin: *const c_char, remember: bool, guest_chat: bool) -> bool {
-    let pin = if pin.is_null() { None } else { Some(unsafe { CStr::from_ptr(pin) }.to_string_lossy().into_owned()) };
-    unsafe { &*s }.state.pairing.respond_with_chat(Some(owner), pin, remember, guest_chat)
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_local_chat(s: *const Service, request: *const c_char) -> *mut c_char {
-    if s.is_null() || request.is_null() { return json_string(serde_json::json!(ChatReply::Denied)); }
-    let state = &unsafe { &*s }.state;
-    let Ok(request) = serde_json::from_slice::<LocalChat>(unsafe { CStr::from_ptr(request) }.to_bytes())
-        else { return json_string(serde_json::json!(ChatReply::InvalidText)); };
-    let reply = if state.closed.load(Ordering::Acquire) { ChatReply::Denied } else {
+    /// A chat message or poll from the person at the host.
+    pub fn local_chat(&self, request: LocalChat) -> ChatReply {
+        let state = &self.state;
+        if state.closed.load(Ordering::Acquire) { return ChatReply::Denied; }
         let mut running = state.session.lock().unwrap();
         running.as_mut().map_or(ChatReply::Denied, |session| {
             let reply = session.chat.local(request);
             if matches!(&reply, ChatReply::Closed) { session.access.chat = false; }
             reply
         })
-    };
-    json_string(serde_json::json!(reply))
-}
+    }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_device_policy(s: *const Service, peer: *const c_char, value: *const c_char) -> bool {
-    let Some(peer) = unsafe { CStr::from_ptr(peer) }.to_str().ok() else { return false; };
-    let rules = if value.is_null() { None } else {
-        let Ok(rules) = serde_json::from_slice(unsafe { CStr::from_ptr(value) }.to_bytes()) else { return false; };
-        Some(rules)
-    };
-    unsafe { &*s }.state.replace_device(peer, rules).is_ok()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_disconnect_viewer(s: *const Service) {
-    let state = &unsafe { &*s }.state;
-    let fingerprint = state.session.lock().unwrap().as_ref().map(|s| s.fingerprint.clone());
-    if let Some(fp) = fingerprint { state.pairing.disconnect_peer(&fp, b"host disconnected this viewer"); }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_enable_input(s: *const Service, enabled: bool) {
-    let state = &unsafe { &*s }.state;
-    let previous = state.control_enabled.swap(enabled, Ordering::AcqRel);
-    if previous != enabled {
-        let fp = state.session.lock().unwrap().as_ref().filter(|s| {
-            s.access.control || enabled && state.device_permissions(&s.fingerprint).is_some_and(|p| p.control)
-        }).map(|s| s.fingerprint.clone());
-        if let Some(fp) = fp { state.pairing.disconnect_peer(&fp, b"access changed"); }
+    /// The active session's file room, if its id is `room`. Stop and revoke invalidate it.
+    pub fn session_files(&self, room: &str) -> Option<Arc<SessionFiles>> {
+        let state = &self.state;
+        if !state.config.files || state.closed.load(Ordering::Acquire) { return None; }
+        state.session.lock().unwrap().as_ref().filter(|s| s.files.id().as_deref() == Some(room)).map(|s| s.files.clone())
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_video_controls(s: *const Service, epoch: u64, bitrate: *mut u32) -> bool {
-    let state = &unsafe { &*s }.state;
-    if state.epoch.load(Ordering::Acquire) != epoch || state.closed.load(Ordering::Acquire) { return false; }
-    unsafe { *bitrate = state.bitrate.load(Ordering::Acquire); }
-    state.force_idr.swap(false, Ordering::AcqRel)
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_force_idr(s: *const Service, epoch: u64) {
-    let state = &unsafe { &*s }.state;
-    if state.epoch.load(Ordering::Acquire) == epoch { state.force_idr.store(true, Ordering::Release); }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn sl_host_now_us() -> u32 { streetlight_proto::now_us() as u32 }
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_video(s: *const Service, epoch: u64, data: *const u8, len: usize, keyframe: bool, capture_us: u32) {
-    let state = &unsafe { &*s }.state;
-    if state.closed.load(Ordering::Acquire) || state.epoch.load(Ordering::Acquire) != epoch || !(1..=4_000_000).contains(&len) { return; }
-    let data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-    if state.media.send_if_epoch(epoch, MediaMsg::Video { data, keyframe, capture_us }) {
-        state.video_frames.fetch_add(1, Ordering::Relaxed);
-    } else { state.force_idr.store(true, Ordering::Release); }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sl_host_pcm(s: *const Service, epoch: u64, data: *const f32, len: usize) {
-    let state = &unsafe { &*s }.state;
-    if state.closed.load(Ordering::Acquire) || state.epoch.load(Ordering::Acquire) != epoch || !(2..=16384).contains(&len) || len % 2 != 0 { return; }
-    let mut guard = state.audio.lock().unwrap();
-    let Some(pcm) = guard.as_mut().filter(|_| state.epoch.load(Ordering::Acquire) == epoch) else { return; };
-    let samples = unsafe { std::slice::from_raw_parts(data, len) };
-    if pcm.pending.is_empty() {
-        pcm.next_us = sl_host_now_us().wrapping_sub((len as u64 / 2 * 1_000_000 / 48_000) as u32);
-    }
-    pcm.pending.extend_from_slice(samples);
-    let frames = pcm.pending.len() / 480;
-    let mut packet = [0; 2048];
-    for frame in pcm.pending[..frames*480].chunks_exact(480) {
-        if let Ok(count) = pcm.encoder.encode_float(frame, &mut packet) {
-            if state.media.send_if_epoch(epoch, MediaMsg::Audio { data: packet[..count].to_vec(), capture_us: pcm.next_us }) {
-                state.audio_packets.fetch_add(1, Ordering::Relaxed);
-            }
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.halt();
+        if let Some(d) = self.discovery.take() { let _ = d.shutdown(); }
+        if let Some(rt) = self.runtime.take() {
+            rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(400), self.endpoint.wait_idle()).await; });
+            // Join all tasks before the platform (or a native callback context) can be freed.
+            drop(rt);
         }
-        pcm.next_us = pcm.next_us.wrapping_add(5_000);
     }
-    pcm.pending.drain(..frames*480);
+}
+
+fn advertise(service: &str, name: &str, port: u16, txt: &BTreeMap<String, String>) -> Result<mdns_sd::ServiceDaemon> {
+    let daemon = mdns_sd::ServiceDaemon::new()?;
+    let label = service.trim_start_matches('_').split('.').next().unwrap_or("host");
+    let id = format!("{label}-{:08x}.local.", rand::random::<u32>());
+    let short: String = name.chars().scan(0, |len, c| { *len += c.len_utf8(); (*len <= 60).then_some(c) }).collect();
+    let properties: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    daemon.register(mdns_sd::ServiceInfo::new(service, &short, &id, "", port, &properties[..])?.enable_addr_auto())?;
+    Ok(daemon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_json_defaults_match_the_mac_host() {
+        let config: Config = serde_json::from_str(r#"{"name":"Mac","data_dir":"/tmp/x","width":3024,"height":1964,
+            "audio":true,"control_port":47800,"media_port":47801}"#).unwrap();
+        assert_eq!((config.max_width, config.max_height, config.max_fps, config.max_bitrate_kbps), (1920, 1080, 60, 40_000));
+        assert_eq!(config.mdns_service, "_streetlight._udp.local.");
+        assert!(config.advertise && config.codecs.is_empty() && config.mdns_txt.is_empty());
+    }
+
+    #[test]
+    fn fit_keeps_aspect_and_even_sizes() {
+        assert_eq!(fit(3024, 1964, 1920, 1080), (1662, 1080));
+        assert_eq!(fit(2560, 1440, 1920, 1080), (1920, 1080));
+    }
 }

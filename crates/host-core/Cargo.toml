@@ -8,7 +8,10 @@ license.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [features]
-desktop-ffi = ["dep:opus", "dep:mdns-sd"]
+# The desktop host service for native platforms (Rust API).
+desktop = ["dep:opus", "dep:mdns-sd"]
+# Its C ABI for native apps (the Swift Mac host).
+desktop-ffi = ["desktop"]
 
 [dependencies]
 streetlight-proto.workspace = true

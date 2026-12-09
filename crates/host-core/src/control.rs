@@ -73,7 +73,11 @@ impl Pairing {
         responded
     }
 
-    fn notify(&self) { self.changes.send_modify(|v| *v += 1); }
+    /// Ticks the change counter that [`Pairing::subscribe`] watches.
+    pub fn notify(&self) { self.changes.send_modify(|v| *v += 1); }
+
+    /// Ticks whenever a pairing request arrives or is answered, or a host calls `notify`.
+    pub fn subscribe(&self) -> watch::Receiver<u64> { self.changes.subscribe() }
 
     pub fn disconnect_peer(&self, fingerprint: &str, reason: &'static [u8]) {
         for (fp, conn) in self.connections.lock().unwrap().values() {
