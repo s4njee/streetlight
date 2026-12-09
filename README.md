@@ -1,7 +1,7 @@
 # Streetlight
 
 Low-latency game and desktop streaming from a Linux PC running **KDE Plasma on
-Wayland** with an **AMD GPU**, to a **Raspberry Pi 5** or an **iPad**. Think
+Wayland** with an **AMD GPU**, to a **Raspberry Pi 5**, **iPad**, or **Mac**. Think
 Moonlight/Sunshine, rebuilt around what KWin, PipeWire, VA-API and each client's
 hardware decoder can do natively, with zero copies on the host and direct scan-out
 on the client.
@@ -12,12 +12,16 @@ host   KWin virtual monitor (the client's exact size) → PipeWire DMA-BUF → V
        uinput ← QUIC (input, control, PIN pairing) · Opus 5 ms audio · web UI on 127.0.0.1:47990
 pi 5   UDP → client-core → V4L2 request HEVC → DRM-PRIME dmabuf → GTK4 GraphicsOffload (scan-out)
 ipad   UDP → client-core (Rust, C ABI) → AVSampleBufferDisplayLayer, shown on arrival
+mac    UDP → client-core (Rust, C ABI) → native macOS viewer with stereo audio
 ```
 
-Every stream gets **its own virtual monitor** at the client's native resolution,
-refresh rate and scale, so nothing is ever scaled, letterboxed by the host or
-mirrored from a physical screen: an iPad gets a real 2732×2048 desktop at 2×, a 4K
-TV gets 3840×2160, and the PC's own monitors are left alone.
+Virtual-display mode gives a stream **its own virtual monitor** at the client's
+native resolution, refresh rate and scale. An iPad gets a real 2732×2048 desktop
+at 2× and a 4K TV gets 3840×2160 without affecting the PC's physical monitors.
+The desktop viewers can mirror one existing host display or show all shareable
+monitors. The Mac viewer starts with one display by default. See
+[desktop displays and viewer controls](docs/DESKTOP-DISPLAYS.md) for the Linux
+Wayland portal option, controls, and tested combinations.
 
 ---
 
@@ -33,6 +37,8 @@ TV gets 3840×2160, and the PC's own monitors are left alone.
 - [Host setup (the PC)](#host-setup-the-pc)
 - [Raspberry Pi 5 client](#raspberry-pi-5-client)
 - [iPad client](#ipad-client)
+- [Android development](clients/android/README.md)
+- [macOS viewer](#macos-viewer)
 - [Apps, games and Steam](#apps-games-and-steam)
 - [Testing](#testing)
 - [Status and limitations](#status-and-limitations)
@@ -59,8 +65,8 @@ TV gets 3840×2160, and the PC's own monitors are left alone.
 - **Discovery.** mDNS (`_streetlight._udp`), or an address typed in.
 - **Recovery.** Forward error correction rebuilds frames from partial packets;
   anything worse costs one IDR, and adaptive bitrate backs off under sustained loss.
-- **A webview UI on every client**, with native video underneath: one HTML/JS bundle
-  serves WebKitGTK on the Pi and WKWebView on the iPad.
+- **Native Apple viewers.** SwiftUI handles connections and sessions on iPhone,
+  iPad, and Mac. The Linux/Pi viewer uses a WebKitGTK UI with native video.
 
 ## Measured results
 
@@ -102,7 +108,7 @@ Not met yet: the Pi's 4K decode p95 is 10.5–11 ms against an 8 ms target.
 | Discovery | `mdns-sd`; NWBrowser (Bonjour) on iOS |
 | Pi client | FFmpeg **V4L2 request** HEVC hwaccel → DRM-PRIME (NV12 SAND128) → **GTK 4** `GdkDmabufTexture` under **`GtkGraphicsOffload`** (direct scan-out); **WebKitGTK 6** UI; ALSA/PipeWire audio |
 | Desktop Linux client | VA-API decode → `av_hwframe_map` → DRM-PRIME, same GTK path; Wayland pointer constraints for pointer lock |
-| iPad client | `client-core` through its C ABI; **`AVSampleBufferDisplayLayer`** (hardware HEVC/H.264, display-immediately); `AVAudioEngine` Opus; **GameController** for pads and mice; **WKWebView** UI |
+| iPhone/iPad viewer | **SwiftUI**, `client-core` through its C ABI, and **`AVSampleBufferDisplayLayer`** for H.264 SDR in the initial view-only build |
 
 ## How Streetlight uses KWin
 
@@ -304,7 +310,7 @@ drop rather than build latency.
 
 ## Wire protocol
 
-QUIC ALPN `streetlight/3`; both ends must run the same protocol version.
+Desktop builds negotiate QUIC ALPN `streetlight/4` for access metadata and fall back to `streetlight/3` for older viewers or hosts.
 
 | Port | Protocol | Use |
 |---|---|---|
@@ -413,28 +419,29 @@ Two ways to use an iPad:
   and ships a native player ported from `clients/ios`. This is the path that has been
   run on an iPad Air 13-inch (M2): pairing, Desktop at 2732×2048/60, touch, and
   full-screen games.
-- **The standalone app in `clients/ios`** (needs a Mac; not yet built):
+- **The standalone iPhone and iPad viewer** connects directly to a desktop,
+  pairs with a PIN, saves verified hosts, and mirrors one display in H.264 SDR.
+  It is video-only while the native foundation is being verified. See the
+  [Apple build and test guide](clients/ios/README.md) for the Mac toolchain,
+  device signing, and test instructions.
 
-  ```bash
-  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-  brew install xcodegen
-  cd clients/ios
-  ./build-rust.sh          # builds client-core → StreetlightCore.xcframework
-  xcodegen                 # generates Streetlight.xcodeproj from project.yml
-  open Streetlight.xcodeproj   # set your signing team, run on the iPad
-  ```
+## macOS viewer
 
-On the iPad:
+The native app can view a KDE host or share one display from a signed-in Mac.
+On a Mac with macOS 14 SDK support or newer, Xcode command-line
+tools, and Rust, run these commands from the checkout:
 
-- Video goes through `AVSampleBufferDisplayLayer` (hardware HEVC, shown immediately).
-  At native resolution the host creates a 2732×2048 monitor at 2× scale at the
-  iPad's refresh rate.
-- Touch: tap or drag to click, two-finger tap to right-click, two-finger drag to
-  scroll, three fingers to leave the stream; a touchscreen-passthrough mode sends raw
-  multitouch instead.
-- A hardware keyboard, a mouse (pointer locked while streaming) and MFi, Xbox and
-  PlayStation controllers are passed through. Ctrl+Alt+Shift+Q leaves the stream.
-- The defaults assume Wi-Fi: 20 % FEC and 600 Mbit/s pacing.
+```bash
+bash clients/macos/build.sh
+open clients/macos/build/Streetlight.app
+```
+
+Choose a discovered computer or type its address, then click **Connect**. On the
+first connection, enter the Mac's PIN in the Linux host's local web page or with
+`streetlight-host pair <PIN>`. The viewer opens in view-only mode. To interact,
+click **Take control**, then click inside the picture. Press **Esc** or leave the
+viewer window to release keyboard and mouse input. Use [the Mac client notes](clients/macos/README.md)
+for development checks and the current test coverage. To host, choose **Share this Mac** and approve the local screen-recording permission. Linux can connect with `streetlight-client <mac-address> --mirror --codec h264 --windowed`. See [desktop access](docs/DESKTOP-ACCESS.md) for pairing, permissions and reconnect behavior.
 
 ## Apps, games and Steam
 
@@ -481,6 +488,7 @@ SL_SOAK_SECONDS=1800 scripts/pi-soak.sh <pi-host> <host-ip>
 | Pi 5 client | verified at 1080p60 and 4K60, 30-minute soak |
 | iPad through mpimc's Stream tab | Desktop and games streamed, touch verified |
 | Standalone `clients/ios` app | written, not yet built |
+| Native macOS desktop app | Viewer and signed-in single-display host |
 | Input: keyboard, mouse (absolute and relative), scroll, touch, gamepads | verified end to end on Linux; touch on the iPad |
 | Adaptive bitrate, Auto codec / AV1 | verified on Linux |
 | Client-drawn cursor and pointer lock | Linux overlay and manual Wayland lock (Ctrl+Alt+Shift+M) |
@@ -495,19 +503,22 @@ high-refresh virtual mode selection, and wider device and network testing.
 
 ```
 crates/proto         wire format, FEC, crypto, control messages, QUIC/TLS helpers
+crates/host-core     shared host control, access policy interchange, and UDP media
 crates/host          streetlight-host: capture (KWin, PipeWire), GPU (VA-API), encode,
                      audio, input (uinput), media sender, QUIC server, web UI
 crates/client-core   client transport and reassembly; Rust API + C ABI (for Swift)
 crates/client-linux  Pi / Linux client (GTK 4 + WebKitGTK, dmabuf video, ALSA audio)
-clients/ios          iPad app (Swift, AVSampleBufferDisplayLayer, WKWebView)
-web/client           the client UI shared by the Pi and the iPad (one HTML file)
+clients/ios          Native iPhone/iPad app (SwiftUI, AVSampleBufferDisplayLayer)
+clients/macos        Native Mac viewer (SwiftUI/AppKit, AVFoundation, shared Rust C ABI)
+web/client           the Linux/Pi client UI and legacy iPad shell resource
 web/host             the host web UI
 packaging            systemd units, a desktop entry, the uinput udev rule
 scripts              end-to-end, loss, Pi smoke/soak and report scripts
 docs                 architecture, testing evidence, Pi notes, apps
 ```
 
-`plan.md` is the working plan and progress log that development follows.
+`plan.md` tracks the original streaming work. [plan-desktop.md](plan-desktop.md)
+tracks the cross-platform desktop roadmap.
 
 ## License
 

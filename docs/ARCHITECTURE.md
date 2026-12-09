@@ -57,7 +57,9 @@ web/client          client UI shared by Pi and iPad
 
 ## Current control protocol
 
-QUIC ALPN is `streetlight/3`; both peers must be rebuilt together. Client capability
+Desktop peers negotiate QUIC ALPN `streetlight/4` for host capabilities and session
+grants, falling back to the unchanged `streetlight/3` message sequence with a
+legacy peer. Host authorization applies to both. Client capability
 advertisement includes supported hardware codecs, HDR and cursor metadata. Auto codec
 selection intersects both peers' support; the Pi request decoder advertises HEVC only.
 Feedback carries the actual frame number, cumulative recovery/IDR counts, decode/present

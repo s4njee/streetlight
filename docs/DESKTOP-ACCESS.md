@@ -1,0 +1,27 @@
+# Desktop access on Linux and macOS
+
+Windows is deferred. This covers the Linux WebKit viewer and host management page and the native Mac app. The direct Linux CLI remains a useful diagnostic or explicit view-only connection.
+
+## Connect and reconnect
+
+Discover computers on the LAN or enter a hostname, IP address, or `host:port`. Use a reachable address on a trusted routed network or VPN if discovery is unavailable. Streetlight does not forward router ports. Saved entries are shown most recent first. **Edit saved host** can change the name or endpoint without changing its pinned certificate fingerprint. Discovery matches saved addresses, not host names. If a computer moves, edit its saved address instead of forgetting its trusted identity.
+
+After a timeout or transport reset, the desktop GUI waits 1, 2, 4, then 8 seconds between attempts. Cancel stops the retries. A new connection must prove the same saved identity and already be paired on the host. A successful automatic reconnect begins view-only and never replays input, pairs in the background, or relaunches a Linux app. An explicit disconnect, revocation, or policy change stops the session instead of triggering automatic reconnect.
+
+## Host consent and permissions
+
+Approve the PIN shown in the viewer. Keep **Remember device** checked to authorize the device again in the future, or uncheck it to grant only this connection. A pair-once guest gets view-only access without audio. Denying a prompt does not overwrite another pending request.
+
+For remembered devices, edit **View**, **Keyboard and mouse**, and **Audio** in the host's paired-device list. Granting control or audio never overrides a denied view. On macOS, input additionally requires macOS Accessibility permission and the host's local **Allow keyboard and mouse control** switch, and is paused while Streetlight or its file picker is active. Changes to view, control, or audio end the old connection. **Disconnect viewer** stops the current connection without forgetting trust. **Revoke** removes the paired device and ends any of its connections. Legacy viewers are subject to the same host checks even though they do not display every permission.
+
+Clipboard, file exchange, and chat each require their own grant and a host that advertises the feature. View-only does not imply access to any of them. The Mac and Linux hosts have separate file send and receive grants for remembered devices. New file grants apply on the next stream, and removing one invalidates that direction without interrupting video. In **Session files**, the host chooses exactly one item to offer or approves an incoming item by choosing its destination folder. Viewer input pauses while the host's local file picker is open. Existing destination items are not replaced.
+
+The Linux host management page is loopback-only and token protected. It uses the desktop's XDG FileChooser portal. If a chooser is unavailable, a terminal on the host can use `streetlight-host files status` to list the current offers, `streetlight-host files offer <path>` to offer an item, or `streetlight-host files approve <id> <folder> [--as <name>]` to approve and optionally rename an incoming item.
+
+On the Mac, sharing starts off. Closing **Share this Mac**, choosing **Stop sharing**, or losing the active unlocked desktop shuts down the host. **Open Streetlight at sign-in** is opt-in and does not start sharing. On Linux, the host runs only after someone explicitly starts the process or enables its user service. **Pause sharing** disconnects viewers and rejects capture and pairing while keeping the local management page available. Stop the host process to release its listeners.
+
+## Compatibility
+
+The QUIC handshake negotiates `streetlight/4` for capability and permission messages or falls back to `streetlight/3`. The v3 message discriminants and media packets are unchanged. Host capabilities describe codecs, mirroring, virtual displays, inputs, and audio. A separate grant describes what the viewer may actually use for this session. Unknown optional extension numbers are ignored. The desktop connection setup uses available display modes and a common codec when the saved preference cannot work.
+
+The access tests exercise both ALPN versions, denied view, view-only audio denial, closing an affected connection, rejection of a changed fingerprint, and pair-once access that expires on reconnect. The portable UDP test compares segmented and ordinary sends. The Mac GUI resumed the same paired host in view-only mode after a deliberate control-path timeout in the [loopback smoke test](../clients/macos/Tests/reconnect-smoke.sh). The Linux WebKit frontend builds, and a new Linux receiver also streamed from the legacy-only Mac lab. Physical control on the Mac was intentionally not exercised during the live M2 viewing test.
