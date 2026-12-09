@@ -1,4 +1,5 @@
-//! Desktop audio: PipeWire default-sink monitor → Opus (5 ms frames, low delay).
+//! Desktop audio: the PipeWire default-sink monitor, as Opus (5 ms frames, low delay) or as
+//! interleaved stereo 48 kHz PCM for hosts that encode it themselves (host-core's desktop service).
 
 use std::thread;
 
@@ -17,12 +18,31 @@ pub struct AudioCapture {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+/// What the capture thread hands out.
+enum Output {
+    /// One Opus packet and the host monotonic µs it was encoded.
+    Opus(Box<dyn FnMut(Vec<u8>, u64) + Send>),
+    /// Interleaved stereo samples as PipeWire delivered them, and the host monotonic µs.
+    Pcm(Box<dyn FnMut(&[f32], u64) + Send>),
+}
+
 impl AudioCapture {
+    /// Captures the default sink's monitor as 5 ms Opus packets.
     pub fn start(sink: impl FnMut(Vec<u8>, u64) + Send + 'static) -> Result<Self> {
+        Self::start_with(Output::Opus(Box::new(sink)))
+    }
+
+    /// Captures the default sink's monitor as interleaved stereo 48 kHz `f32` PCM, in chunks of at
+    /// most 8192 samples (4096 frames).
+    pub fn start_pcm(sink: impl FnMut(&[f32], u64) + Send + 'static) -> Result<Self> {
+        Self::start_with(Output::Pcm(Box::new(sink)))
+    }
+
+    fn start_with(output: Output) -> Result<Self> {
         let (stop_tx, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread = thread::Builder::new().name("audio".into()).spawn(move || {
-            if let Err(e) = run(stop_rx, sink, &ready_tx) {
+            if let Err(e) = run(stop_rx, output, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
@@ -42,14 +62,14 @@ impl Drop for AudioCapture {
     }
 }
 
-struct Ud<F> {
-    sink: F,
+struct Ud {
+    output: Output,
     enc: opus::Encoder,
     pcm: Vec<f32>,
     out: Vec<u8>,
 }
 
-fn run<F: FnMut(Vec<u8>, u64) + 'static>(stop: pw::channel::Receiver<()>, sink: F, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+fn run(stop: pw::channel::Receiver<()>, output: Output, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -70,7 +90,7 @@ fn run<F: FnMut(Vec<u8>, u64) + 'static>(stop: pw::channel::Receiver<()>, sink: 
 
     let mut enc = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)?;
     enc.set_bitrate(opus::Bitrate::Bits(256_000))?;
-    let ud = Ud { sink, enc, pcm: Vec::with_capacity(FRAME_SAMPLES * CHANNELS * 4), out: vec![0; 4000] };
+    let ud = Ud { output, enc, pcm: Vec::with_capacity(FRAME_SAMPLES * CHANNELS * 4), out: vec![0; 4000] };
 
     let _listener = stream
         .add_local_listener_with_user_data(ud)
@@ -85,16 +105,26 @@ fn run<F: FnMut(Vec<u8>, u64) + 'static>(stop: pw::channel::Receiver<()>, sink: 
             let Some(bytes) = d.data() else { return };
             let bytes = &bytes[..size.min(bytes.len())];
             ud.pcm.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-            let frame = FRAME_SAMPLES * CHANNELS;
-            let mut off = 0;
-            while ud.pcm.len() - off >= frame {
-                match ud.enc.encode_float(&ud.pcm[off..off + frame], &mut ud.out) {
-                    Ok(n) => (ud.sink)(ud.out[..n].to_vec(), streetlight_proto::now_us()),
-                    Err(e) => tracing::debug!("opus: {e}"),
+            match &mut ud.output {
+                Output::Pcm(sink) => {
+                    let now = streetlight_proto::now_us();
+                    let whole = ud.pcm.len() / CHANNELS * CHANNELS;
+                    for chunk in ud.pcm[..whole].chunks(8192) { sink(chunk, now); }
+                    ud.pcm.drain(..whole);
                 }
-                off += frame;
+                Output::Opus(sink) => {
+                    let frame = FRAME_SAMPLES * CHANNELS;
+                    let mut off = 0;
+                    while ud.pcm.len() - off >= frame {
+                        match ud.enc.encode_float(&ud.pcm[off..off + frame], &mut ud.out) {
+                            Ok(n) => sink(ud.out[..n].to_vec(), streetlight_proto::now_us()),
+                            Err(e) => tracing::debug!("opus: {e}"),
+                        }
+                        off += frame;
+                    }
+                    ud.pcm.drain(..off);
+                }
             }
-            ud.pcm.drain(..off);
         })
         .register()?;
 

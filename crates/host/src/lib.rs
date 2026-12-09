@@ -1,8 +1,10 @@
-//! Host services, shared with in-process integration tests.
+//! The Linux host: KWin and portal capture (`capture`, `video`), the VA-API encoder (`encode`),
+//! PipeWire audio (`audio`) and uinput/libei input (`input`). The `streetlight-host` daemon and
+//! other hosts (xv's Linux backend) use them as a library.
 use streetlight_host_core::adaptive;
 mod app;
 pub mod hdr;
-mod audio;
+pub mod audio;
 pub mod capture;
 mod clipboard;
 pub mod config;
