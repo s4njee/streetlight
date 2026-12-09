@@ -61,6 +61,34 @@ pub trait MediaSink: Send + 'static {
     fn audio_lost(&mut self) {}
 }
 
+/// How a pairing attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairOutcome {
+    Paired,
+    /// The host declined before comparing PINs.
+    Refused,
+    /// The host answered, but its PIN did not match ours (or its proof failed).
+    WrongPin,
+}
+
+/// A host presented a certificate other than the one pinned for it. The message is the one clients
+/// already match on ("identity changed").
+#[derive(Debug, Clone)]
+pub struct IdentityChanged {
+    /// The fingerprint pinned for this host or address, when one is known.
+    pub expected: Option<String>,
+    /// The fingerprint the host presented.
+    pub actual: String,
+}
+
+impl std::fmt::Display for IdentityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("host identity changed; verify the host before forgetting the saved identity")
+    }
+}
+
+impl std::error::Error for IdentityChanged {}
+
 #[derive(Debug, Clone)]
 pub struct Welcome {
     pub host_name: String,
@@ -109,7 +137,7 @@ pub struct Stats {
 }
 
 enum Cmd {
-    Pair { pin: String, client_name: String, reply: oneshot::Sender<Result<bool>> },
+    Pair { pin: String, client_name: String, reply: oneshot::Sender<Result<PairOutcome>> },
     ListApps { reply: oneshot::Sender<Result<Vec<AppInfo>>> },
     ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
     Start { req: StreamRequest, target: Option<DisplayTarget>, reply: oneshot::Sender<Result<StreamInfo>> },
@@ -198,10 +226,15 @@ impl Client {
             let host_fp = net::peer_fingerprint(&conn).context("host sent no certificate")?;
             let host_fp_hex = pair::fingerprint_hex(&host_fp);
             let pinned = known.get(&host_fp_hex).is_some();
-            if expected.is_some_and(|fp| fp != host_fp_hex)
-                || expected.is_none() && !pinned && known.hosts.iter().any(|h| h.last_addr == resolved || h.preferred_addr.as_deref() == Some(opts.host.as_str())) {
+            let same_address = || known.hosts.iter().find(|h| h.last_addr == resolved || h.preferred_addr.as_deref() == Some(opts.host.as_str()));
+            let mismatch = match expected {
+                Some(fp) if fp != host_fp_hex => Some(Some(fp.to_string())),
+                None if !pinned => same_address().map(|h| Some(h.fingerprint.clone())),
+                _ => None,
+            };
+            if let Some(expected) = mismatch {
                 conn.close(0u32.into(), b"host identity mismatch");
-                bail!("host identity changed; verify the host before forgetting the saved identity");
+                return Err(IdentityChanged { expected, actual: host_fp_hex }.into());
             }
             let (mut tx, mut rx) = conn.open_bi().await?;
             net::send_msg(&mut tx, &ClientMsg::Hello { name: opts.client_name.clone(), caps: opts.caps.clone() }).await?;
@@ -270,13 +303,18 @@ impl Client {
 
     /// Show `pin` to the user, then call this; blocks until the host user types it (≤5 min).
     pub fn pair(&self, pin: &str) -> Result<bool> {
-        let ok = self.call(|reply| Cmd::Pair { pin: pin.to_string(), client_name: self.client_name.clone(), reply })?;
-        if ok {
+        Ok(self.pair_outcome(pin)? == PairOutcome::Paired)
+    }
+
+    /// Like [`pair`](Self::pair), saying whether a failure was a refusal or a wrong PIN.
+    pub fn pair_outcome(&self, pin: &str) -> Result<PairOutcome> {
+        let outcome = self.call(|reply| Cmd::Pair { pin: pin.to_string(), client_name: self.client_name.clone(), reply })?;
+        if outcome == PairOutcome::Paired {
             let mut k = store::KnownHosts::load(&self.data_dir);
             k.insert(pair::fingerprint_hex(&self.host_fp), self.host_name.clone(), self.host_addr.to_string());
             k.save(&self.data_dir)?;
         }
-        Ok(ok)
+        Ok(outcome)
     }
 
     pub fn apps(&self) -> Result<Vec<AppInfo>> {
@@ -706,9 +744,9 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
                             let key = side.finish(&spake).context("SPAKE2 failed")?;
                             net::send_msg(tx, &ClientMsg::PairConfirm { mac: key.mac(pair::CLIENT_ID, our_fp, host_fp) }).await?;
                             let HostMsg::PairResult { ok, mac } = next_reply(rx, shared).await? else { bail!("expected PairResult") };
-                            return Ok(ok && key.verify(pair::HOST_ID, our_fp, host_fp, &mac));
+                            return Ok(if ok && key.verify(pair::HOST_ID, our_fp, host_fp, &mac) { PairOutcome::Paired } else { PairOutcome::WrongPin });
                         }
-                        HostMsg::PairResult { ok: false, .. } => return Ok(false),
+                        HostMsg::PairResult { ok: false, .. } => return Ok(PairOutcome::Refused),
                         HostMsg::Error(e) => bail!("{e}"),
                         other => bail!("unexpected {other:?}"),
                     }
