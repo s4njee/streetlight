@@ -100,6 +100,9 @@ pub struct Config {
     /// Extra mDNS TXT records.
     #[serde(default)]
     pub mdns_txt: BTreeMap<String, String>,
+    /// What a newly paired device may do. Default: view and audio, no control.
+    #[serde(default = "default_new_device")]
+    pub new_device_permissions: Permissions,
 }
 
 /// Session file transfer needs `file-io` (Linux and macOS). Elsewhere every session's room is
@@ -128,6 +131,7 @@ fn default_max_height() -> u32 { 1080 }
 fn default_max_fps() -> u32 { 60 }
 fn default_max_bitrate() -> u32 { 40_000 }
 fn default_true() -> bool { true }
+fn default_new_device() -> Permissions { Permissions::basic(true, false, true) }
 fn default_mdns_service() -> String { streetlight_proto::control::MDNS_SERVICE.into() }
 
 impl Config {
@@ -138,7 +142,7 @@ impl Config {
             control_port: streetlight_proto::control::CONTROL_PORT, media_port: streetlight_proto::control::MEDIA_PORT,
             max_width: default_max_width(), max_height: default_max_height(), max_fps: default_max_fps(),
             max_bitrate_kbps: default_max_bitrate(), advertise: true, mdns_service: default_mdns_service(),
-            mdns_txt: BTreeMap::new() }
+            mdns_txt: BTreeMap::new(), new_device_permissions: default_new_device() }
     }
 }
 
@@ -299,7 +303,7 @@ impl Host for State {
     fn device_permissions(&self, fp: &str) -> Option<Permissions> {
         self.trust.lock().unwrap().iter().find(|c| c.fingerprint == fp).map(|c| c.permissions)
     }
-    fn new_device_permissions(&self) -> Permissions { Permissions::basic(true, false, true) }
+    fn new_device_permissions(&self) -> Permissions { self.config.new_device_permissions }
     fn capabilities(&self) -> DesktopCapabilities {
         let mut extensions = if self.config.displays.is_empty() { vec![] } else { vec![streetlight_proto::control::DISPLAY_SELECTION] };
         extensions.push(SESSION_CHAT);
@@ -719,6 +723,7 @@ mod tests {
         assert_eq!((config.max_width, config.max_height, config.max_fps, config.max_bitrate_kbps), (1920, 1080, 60, 40_000));
         assert_eq!(config.mdns_service, "_streetlight._udp.local.");
         assert!(config.advertise && config.codecs.is_empty() && config.mdns_txt.is_empty());
+        assert_eq!(config.new_device_permissions, Permissions::basic(true, false, true));
     }
 
     #[test]
