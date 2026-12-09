@@ -1,0 +1,13 @@
+[package]
+name = "streetlight-file-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+streetlight-proto.workspace = true
+rand.workspace = true
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

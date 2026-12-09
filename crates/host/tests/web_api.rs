@@ -6,10 +6,14 @@ use streetlight_proto::net::Identity;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn request(port: u16, method: &str, headers: &str, body: &str) -> String {
+    request_at(port, method, "/api/settings", headers, body).await
+}
+
+async fn request_at(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    sock.write_all(format!("{method} /api/settings HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    sock.write_all(format!("{method} {path} HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     let mut response = String::new();
     sock.read_to_string(&mut response).await.unwrap();
     response
@@ -90,19 +94,47 @@ fn host_api_security() {
             ("/api/status", "GET", "Host: evil.example:47990\r\n".to_owned(), "403"),
             ("/api/pair", "POST", format!("{valid}Origin: http://evil.example\r\n"), "403"),
             ("/api/pair", "POST", valid.clone(), "200"),
+            ("/api/sharing", "POST", "Host: 127.0.0.1:47990\r\n".to_owned(), "403"),
+            ("/api/viewer/disconnect", "POST", format!("{valid}Origin: http://evil.example\r\n"), "403"),
+            ("/api/viewer/disconnect", "POST", valid.clone(), "204"),
+            ("/api/chat", "POST", "Host: 127.0.0.1:47990\r\n".to_owned(), "403"),
+            ("/api/chat", "POST", format!("{valid}Origin: http://evil.example\r\n"), "403"),
+            ("/api/chat", "POST", valid.clone(), "200"),
+            ("/api/clients/no-such-device", "PUT", "Host: 127.0.0.1:47990\r\n".to_owned(), "403"),
+            ("/api/clients/no-such-device", "PUT", valid.clone(), "404"),
             ("/", "GET", "Host: localhost:47990\r\n".to_owned(), "200"),
             ("/index.html", "GET", "Host: localhost:47990\r\n".to_owned(), "200"),
         ] {
             let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            sock.write_all(format!("{method} {path} HTTP/1.1\r\n{extra}Content-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"pin\":\"1234\"}}",).as_bytes()).await.unwrap();
+            let body = if path == "/api/chat" { r#"{"room":"1","action":{"Since":0}}"# } else { r#"{"pin":"1234"}"# };
+            sock.write_all(format!("{method} {path} HTTP/1.1\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             let mut response = String::new();
             sock.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+            if path == "/api/chat" && expected == "200" { assert!(response.ends_with("\"Denied\"")); }
             if path == "/" || path == "/index.html" {
                 assert!(response.contains(&token));
                 assert!(!response.contains("__STREETLIGHT_TOKEN__"));
                 assert!(response.contains("cache-control: no-store"));
             }
+        }
+        let terminal = "/api/files/terminal";
+        let chooser = "/api/files";
+        let status = r#"{"action":"status"}"#;
+        let browser = format!("{valid}Origin: http://127.0.0.1:47990\r\n");
+        for (path, headers, body, expected, suffix) in [
+            (terminal, "Host: 127.0.0.1:47990\r\n".to_owned(), status, "403", ""),
+            (terminal, browser.clone(), status, "403", ""),
+            (terminal, format!("{valid}Sec-Fetch-Site: same-origin\r\n"), status, "403", ""),
+            (terminal, valid.clone(), status, "200", r#""room":null,"send_allowed":false}}"#),
+            (terminal, valid.clone(), r#"{"action":"offer","room":"old","path":"/tmp/file"}"#, "200", r#"{"error":"Denied"}"#),
+            (chooser, format!("{valid}Origin: http://evil.example\r\n"), r#"{"action":"status","room":"old"}"#, "403", ""),
+            (chooser, browser.clone(), r#"{"action":"status","room":"old"}"#, "200", r#"{"error":"Denied"}"#),
+            (chooser, browser, r#"{"action":"offer-file","room":"old","path":"/tmp/file"}"#, "422", ""),
+        ] {
+            let response = request_at(port, "POST", path, &headers, body).await;
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+            assert!(response.ends_with(suffix), "{response}");
         }
         server.abort();
     });

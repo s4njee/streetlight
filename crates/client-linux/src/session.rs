@@ -112,21 +112,21 @@ fn finish(client: Arc<Client>, info: StreamInfo, present: Present) -> Session {
 }
 
 /// Direct CLI path. The callback and its owner are always created on the GTK thread.
-pub fn start(client: &Arc<Client>, req: StreamRequest, mailbox: Arc<FrameMailbox>, present: impl Fn() + 'static) -> Result<Session> {
+pub fn start(client: &Arc<Client>, req: StreamRequest, target: Option<streetlight_client_core::DisplayTarget>, mailbox: Arc<FrameMailbox>, present: impl Fn() + 'static) -> Result<Session> {
     let (sink, owner) = prepare(client, req.codec, mailbox, present);
-    let info = client.start(req, sink)?;
+    let info = client.start_display(req, target, sink)?;
     Ok(finish(client.clone(), info, owner))
 }
 
 /// Webview path: only transport startup runs on a worker. GTK closures are created,
 /// invoked and dropped on the main thread, including the failure path.
 #[cfg(feature = "webview")]
-pub fn start_async(client: Arc<Client>, req: StreamRequest, mailbox: Arc<FrameMailbox>, present: impl Fn() + 'static,
+pub fn start_async(client: Arc<Client>, req: StreamRequest, target: Option<streetlight_client_core::DisplayTarget>, mailbox: Arc<FrameMailbox>, present: impl Fn() + 'static,
     done: impl FnOnce(Result<Session>) + 'static) {
     let (sink, owner) = prepare(&client, req.codec, mailbox, present);
     let done = glib::thread_guard::ThreadGuard::new(done);
     thread::spawn(move || {
-        let result = client.start(req, sink);
+        let result = client.start_display(req, target, sink);
         glib::idle_add_once(move || {
             let result = result.map(|info| finish(client, info, owner));
             done.into_inner()(result);

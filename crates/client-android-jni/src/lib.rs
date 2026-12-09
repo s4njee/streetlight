@@ -1,0 +1,681 @@
+mod input;
+mod media;
+
+use std::{
+    collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, ensure};
+use jni::{
+    JNIEnv,
+    objects::{JByteBuffer, JObject, JString},
+    sys::{jboolean, jint, jlong, jstring},
+};
+use serde_json::{Value, json};
+use streetlight_client_core::{
+    ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ConnectOptions, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
+    StreamRequest, VideoFrame,
+};
+
+use input::Held;
+use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
+
+const ABI_VERSION: jint = 1;
+static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
+static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct Session {
+    /// Connect, pair, start and graceful stop must run in order. Terminal close
+    /// deliberately does not take this lock, so it can cancel a waiting pair.
+    operations: Mutex<()>,
+    state: Mutex<State>,
+    media: Arc<Media>,
+    audio: Mutex<AudioDecoder>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    peer: Option<Arc<Client>>,
+    generation: i64,
+    session_epoch: u64,
+    running: bool,
+    local_control: bool,
+    touch_supported: bool,
+    held: Held,
+}
+
+impl Session {
+    fn peer(&self) -> Result<Arc<Client>> {
+        let state = self.state.lock().unwrap();
+        ensure!(!state.closed, "session closed");
+        state.peer.clone().context("not connected")
+    }
+
+    fn connect(&self, options: ConnectOptions, pin: Option<&str>) -> Result<Value> {
+        let _op = self.operations.lock().unwrap();
+        {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                !state.closed && state.peer.is_none(),
+                "session is closed or already connected"
+            );
+        }
+        let (client, welcome) = Client::connect_pinned(options, pin)?;
+        client.set_local_input_enabled(false);
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed, "connection cancelled");
+        state.touch_supported = welcome.capabilities.as_ref().is_some_and(|caps| caps.touch);
+        state.peer = Some(Arc::new(client));
+        Ok(json!({
+            "host_name": welcome.host_name, "paired": welcome.paired,
+            "host_fingerprint": welcome.host_fingerprint, "capabilities": welcome.capabilities
+        }))
+    }
+
+    fn pair(&self, pin: &str) -> Result<bool> {
+        ensure!(
+            pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit()),
+            "PIN must contain four digits"
+        );
+        let _op = self.operations.lock().unwrap();
+        self.peer()?.pair(pin)
+    }
+
+    fn start(&self, request: StreamRequest, target: Option<DisplayTarget>) -> Result<Value> {
+        let _op = self.operations.lock().unwrap();
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let client = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(!state.closed, "session closed");
+            ensure!(
+                state.generation == 0,
+                "stop the current stream before starting another"
+            );
+            let client = state.peer.clone().context("not connected")?;
+            client.set_local_input_enabled(false);
+            self.media.reset(generation);
+            state.generation = generation;
+            client
+        };
+        let sink = AndroidSink {
+            queue: self.media.clone(),
+            keyframes: client.keyframe_requester(),
+            generation,
+        };
+        let result = client.start_display(request, target, sink);
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            !state.closed && state.generation == generation,
+            "start cancelled"
+        );
+        match result {
+            Ok(info) => {
+                state.running = true;
+                state.session_epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
+                // Session keys and the media probe token stay inside Rust.
+                Ok(
+                    json!({ "generation": generation, "codec": info.codec, "color": info.color,
+                    "width": info.width, "height": info.height, "fps": info.fps,
+                    "cursor_metadata": info.cursor_metadata, "audio_channels": info.audio_channels,
+                    "audio_sample_rate": info.audio_sample_rate, "permissions": client.permissions() }),
+                )
+            }
+            Err(error) => {
+                state.generation = 0;
+                self.media.reset(0);
+                Err(error)
+            }
+        }
+    }
+
+    fn stop(&self, generation: i64) {
+        let _op = self.operations.lock().unwrap();
+        let client = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed || generation == 0 || generation != state.generation {
+                return;
+            }
+            self.invalidate(&mut state);
+            state.peer.clone()
+        };
+        if let Some(client) = client {
+            client.stop();
+        }
+    }
+
+    fn disable_input(state: &mut State) {
+        if let Some(client) = &state.peer {
+            state.held.release(|event| client.send_input(event));
+            client.set_local_input_enabled(false);
+        } else {
+            state.held.release(|_| {});
+        }
+        state.local_control = false;
+    }
+
+    fn invalidate(&self, state: &mut State) {
+        Self::disable_input(state);
+        state.running = false;
+        state.generation = 0;
+        state.session_epoch = 0;
+        self.media.reset(0);
+    }
+
+    fn close(&self) {
+        let client = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            self.invalidate(&mut state);
+            state.peer.take()
+        };
+        // A pending operation can own a clone, so explicitly interrupt it.
+        if let Some(client) = client {
+            client.disconnect();
+        }
+    }
+
+    fn grants_control(state: &State, generation: i64, client: &Client) -> bool {
+        state.running
+            && generation != 0
+            && state.generation == generation
+            && client.permissions().is_some_and(|p| p.control)
+    }
+
+    fn allow_input(&self, generation: i64, enabled: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(client) = state.peer.clone() else {
+            return false;
+        };
+        if generation == 0 || generation != state.generation {
+            return false;
+        }
+        if enabled && Self::grants_control(&state, generation, &client) {
+            state.local_control = true;
+            client.set_local_input_enabled(true);
+            true
+        } else {
+            Self::disable_input(&mut state);
+            !enabled
+        }
+    }
+
+    fn input(&self, generation: i64, event: InputEvent) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(client) = state.peer.clone() else {
+            return false;
+        };
+        if !state.local_control
+            || !Self::grants_control(&state, generation, &client)
+            || (matches!(event, InputEvent::Touch { .. }) && !state.touch_supported)
+            || !state.held.accept(&event)
+        {
+            return false;
+        }
+        client.send_input(event);
+        true
+    }
+
+    fn refresh(&self, generation: i64) -> bool {
+        let state = self.state.lock().unwrap();
+        if !state.running || state.generation != generation || !self.media.clear_video(generation) {
+            return false;
+        }
+        if let Some(client) = &state.peer {
+            client.request_idr();
+        }
+        true
+    }
+
+    fn stats(&self) -> Result<Value> {
+        let peer = self.peer()?;
+        Ok(
+            json!({ "stats": peer.stats(), "stop_reason": peer.stopped_reason(), "reconnectable": peer.reconnectable() }),
+        )
+    }
+
+    fn clipboard(&self, generation: i64, action: ClipboardAction) -> Result<Option<String>> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        let reply = peer.clipboard_at(epoch, action)?;
+        self.live_peer(generation)?;
+        Ok(reply)
+    }
+
+    fn chat(&self, generation: i64, action: ChatAction) -> Result<ChatReply> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        let reply = peer.chat_at(epoch, action)?;
+        self.live_peer(generation)?;
+        Ok(reply)
+    }
+
+    fn live_peer(&self, generation: i64) -> Result<(Arc<Client>, u64)> {
+        let state = self.state.lock().unwrap();
+        ensure!(!state.closed && state.running && state.generation == generation, "desktop session changed");
+        Ok((state.peer.clone().context("not connected")?, state.session_epoch))
+    }
+}
+
+struct AndroidSink {
+    queue: Arc<Media>,
+    keyframes: KeyframeRequester,
+    generation: i64,
+}
+
+impl MediaSink for AndroidSink {
+    fn video(&mut self, frame: VideoFrame) {
+        if self.queue.push_video(self.generation, frame) {
+            self.keyframes.request();
+        }
+    }
+    fn audio(&mut self, packet: &[u8]) {
+        self.queue.push_audio(self.generation, Some(packet));
+    }
+    fn audio_lost(&mut self) {
+        self.queue.push_audio(self.generation, None);
+    }
+}
+
+fn lookup(handle: jlong) -> Result<Arc<Session>> {
+    SESSIONS
+        .lock()
+        .unwrap()
+        .get(&handle)
+        .cloned()
+        .context("session closed")
+}
+
+fn call<T>(mut env: JNIEnv<'_>, fallback: T, body: impl FnOnce(&mut JNIEnv<'_>) -> Result<T>) -> T {
+    let reason = match catch_unwind(AssertUnwindSafe(|| body(&mut env))) {
+        Ok(Ok(value)) => return value,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => "Streetlight native bridge failed".into(),
+    };
+    if !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new("java/lang/IllegalStateException", reason);
+    }
+    fallback
+}
+
+fn string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<String> {
+    Ok(env.get_string(value)?.into())
+}
+
+fn output(env: &mut JNIEnv<'_>, value: Value) -> Result<jstring> {
+    Ok(env.new_string(serde_json::to_string(&value)?)?.into_raw())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_abiVersion(
+    _: JNIEnv,
+    _: JObject,
+) -> jint {
+    ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_create(
+    env: JNIEnv,
+    _: JObject,
+) -> jlong {
+    call(env, 0, |_| {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        SESSIONS
+            .lock()
+            .unwrap()
+            .insert(handle, Arc::new(Session::default()));
+        Ok(handle)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_connect(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    host: JString,
+    name: JString,
+    directory: JString,
+    caps: JString,
+    expected: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let expected = if expected.is_null() {
+            None
+        } else {
+            Some(string(env, &expected)?)
+        };
+        let caps: ClientCaps =
+            serde_json::from_str(&string(env, &caps)?).context("invalid client capabilities")?;
+        let options = ConnectOptions {
+            host: string(env, &host)?,
+            client_name: string(env, &name)?,
+            data_dir: PathBuf::from(string(env, &directory)?),
+            caps,
+        };
+        output(env, lookup(handle)?.connect(options, expected.as_deref())?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_randomPin(
+    env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        Ok(env
+            .new_string(streetlight_client_core::random_pin())?
+            .into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_pair(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    pin: JString,
+) -> jboolean {
+    call(env, 0, |env| {
+        Ok(lookup(handle)?.pair(&string(env, &pin)?)?.into())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_start(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    request: JString,
+    target: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let request =
+            serde_json::from_str(&string(env, &request)?).context("invalid stream request")?;
+        let target = if target.is_null() {
+            None
+        } else {
+            Some(serde_json::from_str(&string(env, &target)?).context("invalid display target")?)
+        };
+        output(env, lookup(handle)?.start(request, target)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_displays(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        output(
+            env,
+            serde_json::to_value(lookup(handle)?.peer()?.displays()?)?,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_stats(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        output(env, lookup(handle)?.stats()?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_poll(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    out: JByteBuffer,
+    audio: jboolean,
+) -> jint {
+    call(env, STALE, |env| {
+        let Some(session) = SESSIONS.lock().unwrap().get(&handle).cloned() else {
+            return Ok(STALE);
+        };
+        let capacity = env.get_direct_buffer_capacity(&out)?;
+        ensure!(
+            (HEADER_BYTES..=8 * 1024 * 1024 + HEADER_BYTES).contains(&capacity),
+            "invalid polling buffer size"
+        );
+        let data = env.get_direct_buffer_address(&out)?;
+        // The PollReader owns this direct buffer exclusively and uses it on one
+        // worker at a time. JNI keeps the local reference alive until we return.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, capacity) };
+        Ok(session.media.poll(generation, bytes, audio != 0))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_pollPcm(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    out: JByteBuffer,
+) -> jint {
+    call(env, STALE, |env| {
+        let Some(session) = SESSIONS.lock().unwrap().get(&handle).cloned() else {
+            return Ok(STALE);
+        };
+        let size = env.get_direct_buffer_capacity(&out)?;
+        ensure!(
+            (media::PCM_BUFFER_BYTES..=8192).contains(&size),
+            "invalid PCM polling buffer size"
+        );
+        let data = env.get_direct_buffer_address(&out)?;
+        // Same single-owner direct buffer contract as the encoded poll method.
+        let output = unsafe { std::slice::from_raw_parts_mut(data, size) };
+        let result = session
+            .audio
+            .lock()
+            .unwrap()
+            .poll(&session.media, generation, output);
+        result
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_inputEnabled(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    enabled: jboolean,
+) -> jboolean {
+    call(env, 0, |_| {
+        Ok(lookup(handle)?.allow_input(generation, enabled != 0).into())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_input(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    event: JString,
+) -> jboolean {
+    call(env, 0, |env| {
+        let event = serde_json::from_str(&string(env, &event)?).context("invalid input event")?;
+        Ok(lookup(handle)?.input(generation, event).into())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_clipboard(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    text: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let action = if text.is_null() {
+            ClipboardAction::Read
+        } else {
+            ClipboardAction::Write(string(env, &text)?)
+        };
+        let reply = lookup(handle)?.clipboard(generation, action)?;
+        reply.map(|text| Ok(env.new_string(text)?.into_raw())).transpose().map(|value| value.unwrap_or_default())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_chat(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    after: jlong,
+    text: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let action = if text.is_null() {
+            ChatAction::Since(u64::try_from(after).context("invalid chat cursor")?)
+        } else {
+            ChatAction::Post(string(env, &text)?)
+        };
+        let reply = lookup(handle)?.chat(generation, action)?;
+        Ok(env.new_string(serde_json::to_string(&reply)?)?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_refresh(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+) -> jboolean {
+    call(env, 0, |_| Ok(lookup(handle)?.refresh(generation).into()))
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_stop(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+) {
+    call(env, (), |_| {
+        let session = SESSIONS.lock().unwrap().get(&handle).cloned();
+        if let Some(session) = session {
+            session.stop(generation);
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_close(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) {
+    call(env, (), |_| {
+        let session = SESSIONS.lock().unwrap().remove(&handle);
+        if let Some(session) = session {
+            session.close();
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_profiles(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let dir = PathBuf::from(string(env, &directory)?);
+        let mut hosts = streetlight_client_core::store::KnownHosts::load(&dir).hosts;
+        hosts.sort_by_key(|host| std::cmp::Reverse(host.last_used));
+        output(env, serde_json::to_value(hosts)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_editProfile(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    fingerprint: JString,
+    alias: JString,
+    endpoint: JString,
+) -> jboolean {
+    call(env, 0, |env| {
+        let dir = PathBuf::from(string(env, &directory)?);
+        let fingerprint = string(env, &fingerprint)?;
+        let mut hosts = streetlight_client_core::store::KnownHosts::load(&dir);
+        if !hosts.edit(
+            &fingerprint,
+            &string(env, &alias)?,
+            &string(env, &endpoint)?,
+        ) {
+            return Ok(0);
+        }
+        hosts.save(&dir)?;
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_forgetProfile(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    fingerprint: JString,
+) -> jboolean {
+    call(env, 0, |env| {
+        let dir = PathBuf::from(string(env, &directory)?);
+        let fingerprint = string(env, &fingerprint)?;
+        let mut hosts = streetlight_client_core::store::KnownHosts::load(&dir);
+        if hosts.get(&fingerprint).is_none() {
+            return Ok(0);
+        }
+        hosts.remove(&fingerprint);
+        hosts.save(&dir)?;
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_setBitrate(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    kbps: jint,
+) -> jboolean {
+    call(env, 0, |_| {
+        ensure!((1_000..=100_000).contains(&kbps), "invalid bitrate");
+        let session = lookup(handle)?;
+        let state = session.state.lock().unwrap();
+        if !state.running || state.generation != generation {
+            return Ok(0);
+        }
+        let Some(peer) = &state.peer else {
+            return Ok(0);
+        };
+        peer.set_bitrate(kbps as u32);
+        Ok(1)
+    })
+}

@@ -33,6 +33,7 @@ pub struct Encoder {
     frames: *mut ff::AVBufferRef,
     ctx: *mut ff::AVCodecContext,
     pkt: *mut ff::AVPacket,
+    last_image: *mut ff::AVFrame,
     pub va: va::Display,
     vpp: std::mem::ManuallyDrop<va::Vpp>,
     pts: i64,
@@ -84,7 +85,7 @@ impl Encoder {
                 Ok(vpp)=>std::mem::ManuallyDrop::new(vpp),
                 Err(e)=>{let mut ctx=ctx;let mut frames=frames;ff::avcodec_free_context(&mut ctx);ff::av_buffer_unref(&mut frames);ff::av_buffer_unref(&mut device);return Err(e);}
             };
-            Ok(Self { cfg, device, frames, ctx, pkt: ff::av_packet_alloc(), va, vpp, pts: 0 })
+            Ok(Self { cfg, device, frames, ctx, pkt: ff::av_packet_alloc(), va, vpp, last_image: ptr::null_mut(), pts: 0 })
         }
     }
 
@@ -214,10 +215,12 @@ impl Encoder {
         src_size: (u32, u32),
         force_idr: bool,
         release_src: impl FnOnce(),
-        mut sink: impl FnMut(&[u8], bool),
+        retain: bool,
+        sink: impl FnMut(&[u8], bool),
     ) -> Result<()> {
         unsafe {
             let mut frame = ff::av_frame_alloc();
+            anyhow::ensure!(!frame.is_null(), "allocate encoder surface frame");
             let r = (|| -> Result<()> {
                 ck(ff::av_hwframe_get_buffer(self.frames, frame, 0), "av_hwframe_get_buffer")?;
                 let dst = (*frame).data[3] as usize as va::ffi::VASurfaceID;
@@ -232,6 +235,28 @@ impl Encoder {
                 ff::av_frame_free(&mut frame);
                 return Err(e);
             }
+            if retain {
+                self.clear_last_image();
+                self.last_image = ff::av_frame_clone(frame);
+            }
+            self.encode_frame(frame, force_idr, sink)
+        }
+    }
+
+    pub fn clear_last_image(&mut self) {
+        unsafe { ff::av_frame_free(&mut self.last_image); }
+    }
+
+    pub fn repeat_frame(&mut self, force_idr: bool, sink: impl FnMut(&[u8], bool)) -> Result<()> {
+        if self.last_image.is_null() { return Ok(()); }
+        let frame = unsafe { ff::av_frame_clone(self.last_image) };
+        anyhow::ensure!(!frame.is_null(), "retain static display frame");
+        self.encode_frame(frame, force_idr, sink)
+    }
+
+    fn encode_frame(&mut self, mut frame: *mut ff::AVFrame, force_idr: bool,
+                    mut sink: impl FnMut(&[u8], bool)) -> Result<()> {
+        unsafe {
             if let Some(metadata)=&self.cfg.hdr_metadata {
                 let md=hdr_ffi::av_mastering_display_metadata_create_side_data(frame.cast());
                 let cl=hdr_ffi::av_content_light_metadata_create_side_data(frame.cast());
@@ -279,6 +304,7 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        self.clear_last_image();
         unsafe {
             std::mem::ManuallyDrop::drop(&mut self.vpp);
             ff::av_packet_free(&mut self.pkt);

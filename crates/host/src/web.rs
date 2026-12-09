@@ -20,6 +20,7 @@ use serde_json::json;
 use streetlight_proto::pair;
 
 use crate::config::Settings;
+use crate::files;
 use crate::server::AppState;
 
 #[derive(Embed)]
@@ -31,7 +32,7 @@ pub async fn run(state: Arc<AppState>, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let token = new_token();
     write_token(&token_path()?, &token)?;
-    let app = router(state, token);
+    let app = router_at(state, token, port);
     tracing::info!("web UI on http://127.0.0.1:{port}/");
     axum::serve(listener, app).await?;
     Ok(())
@@ -99,20 +100,24 @@ fn check_private(path: &FsPath, directory: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-const AUTHORITIES: [&str; 3] = ["127.0.0.1:47990", "localhost:47990", "[::1]:47990"];
+#[derive(Clone)]
+struct LocalApi {
+    token: Arc<String>,
+    authorities: [String; 3],
+}
 
-async fn guard(State(token): State<Arc<String>>, request: Request, next: Next) -> Response {
+async fn guard(State(api): State<LocalApi>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let single = |name: &str| {
         let mut values = headers.get_all(name).iter();
         let first = values.next().and_then(|v| v.to_str().ok());
         if values.next().is_some() { None } else { first }
     };
-    let host_ok = single("host").is_some_and(|h| AUTHORITIES.contains(&h));
+    let host_ok = single("host").is_some_and(|h| api.authorities.iter().any(|allowed| allowed == h));
     let origin_ok = !headers.contains_key("origin")
-        || single("origin").is_some_and(|o| AUTHORITIES.iter().any(|h| o == format!("http://{h}")));
+        || single("origin").is_some_and(|o| api.authorities.iter().any(|h| o == format!("http://{h}")));
     let mutation = request.method() != Method::GET;
-    let token_ok = single("x-streetlight-token").is_some_and(|t| t == token.as_str());
+    let token_ok = single("x-streetlight-token").is_some_and(|t| t == api.token.as_str());
     if !host_ok || (mutation && (!origin_ok || !token_ok)) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -131,15 +136,26 @@ async fn guard(State(token): State<Arc<String>>, request: Request, next: Next) -
 
 /// The fixed Host allowlist remains in force when tests serve this on an ephemeral port.
 pub fn router(state: Arc<AppState>, token: String) -> Router {
+    router_at(state, token, streetlight_proto::control::WEB_PORT)
+}
+
+/// The socket is still loopback-only, including when a lab uses another port.
+pub fn router_at(state: Arc<AppState>, token: String, port: u16) -> Router {
     let token = Arc::new(token);
+    let api = LocalApi { token: token.clone(), authorities: [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")] };
     Router::new()
         .route("/api/status", get(status))
         .route("/api/pair", post(submit_pin))
-        .route("/api/clients/{fp}", delete(unpair))
+        .route("/api/chat", post(chat))
+        .route("/api/files", post(local_file_dialog))
+        .route("/api/files/terminal", post(local_file_terminal))
+        .route("/api/clients/{fp}", delete(unpair).put(update_policy))
+        .route("/api/sharing", post(set_sharing))
+        .route("/api/viewer/disconnect", post(disconnect_viewer))
         .route("/api/settings", get(get_settings).put(put_settings))
         .fallback(get(static_file).with_state(token.clone()))
         .with_state(state)
-        .layer(middleware::from_fn_with_state(token, guard))
+        .layer(middleware::from_fn_with_state(api, guard))
 }
 
 async fn static_file(State(token): State<Arc<String>>, uri: axum::http::Uri) -> Response {
@@ -167,11 +183,9 @@ async fn static_file(State(token): State<Arc<String>>, uri: axum::http::Uri) -> 
 
 async fn status(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let pending = s
-        .pending
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|p| json!({ "client_name": p.client_name, "fingerprint": p.fingerprint }));
+        .pairing
+        .pending()
+        .map(|p| json!({ "client_name": p.client_name, "fingerprint": p.fingerprint, "owner": p.owner }));
     Json(json!({
         "host_name": s.settings.lock().unwrap().host_name,
         "host_fingerprint": pair::fingerprint_hex(&s.identity.fingerprint()),
@@ -179,29 +193,85 @@ async fn status(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "status": *s.status.lock().unwrap(),
         "pending": pending,
         "clients": s.trust.lock().unwrap().clients,
+        "clipboard_available": s.clipboard_available(),
+        "files_available": true,
+        "sharing": s.sharing.load(std::sync::atomic::Ordering::Acquire),
     }))
 }
 
 #[derive(Deserialize)]
 struct PinBody {
-    pin: String,
+    pin: Option<String>,
+    owner: Option<u64>,
+    remember: Option<bool>,
+    guest_chat: Option<bool>,
 }
 
 async fn submit_pin(
     State(s): State<Arc<AppState>>,
     Json(b): Json<PinBody>,
 ) -> Json<serde_json::Value> {
-    let pin: String = b.pin.chars().filter(|c| c.is_ascii_digit()).collect();
-    Json(json!({ "ok": pin.len() == 4 && s.submit_pin(pin) }))
+    let ok = b.pin.is_some() || b.owner.is_some();
+    Json(json!({ "ok": ok && s.pairing.respond_with_chat(
+        b.owner, b.pin, b.remember.unwrap_or(true), b.guest_chat.unwrap_or(false)) }))
+}
+
+async fn chat(State(s): State<Arc<AppState>>, Json(request): Json<streetlight_host_core::chat::LocalRequest>)
+    -> Json<streetlight_proto::control::ChatReply> {
+    Json(tokio::task::spawn_blocking(move || s.host_chat(request)).await
+        .unwrap_or(streetlight_proto::control::ChatReply::Denied))
+}
+
+fn file_response(result: files::Result) -> Json<serde_json::Value> {
+    Json(match result {
+        Ok(snapshot) => json!({"status": snapshot}),
+        Err(error) => json!({"error": error}),
+    })
+}
+
+async fn local_file_dialog(State(state): State<Arc<AppState>>, Json(request): Json<files::DialogRequest>) -> Json<serde_json::Value> {
+    file_response(files::dialog(state, request).await)
+}
+
+async fn local_file_terminal(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap,
+                             Json(request): Json<files::CliRequest>) -> Response {
+    // Browser requests must use the chooser endpoint. Do not accept submitted
+    // filesystem paths from the browser, even with a valid management token.
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    file_response(files::cli(state, request).await).into_response()
 }
 
 async fn unpair(State(s): State<Arc<AppState>>, Path(fp): Path<String>) -> StatusCode {
-    let mut t = s.trust.lock().unwrap();
-    t.clients.retain(|c| c.fingerprint != fp);
-    match t.save() {
+    match s.set_device(&fp, None) {
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn update_policy(State(s): State<Arc<AppState>>, Path(fp): Path<String>,
+    Json(policy): Json<streetlight_proto::control::Permissions>) -> StatusCode {
+    match s.set_device(&fp, Some(policy)) {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[derive(Deserialize)]
+struct Sharing { enabled: bool }
+
+async fn set_sharing(State(s): State<Arc<AppState>>, Json(sharing): Json<Sharing>) -> StatusCode {
+    match tokio::task::spawn_blocking(move || s.set_sharing(sharing.enabled)).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+async fn disconnect_viewer(State(s): State<Arc<AppState>>) -> StatusCode {
+    s.disconnect_viewer();
+    StatusCode::NO_CONTENT
 }
 
 async fn get_settings(State(s): State<Arc<AppState>>) -> Json<Settings> {
@@ -251,6 +321,34 @@ async fn put_settings(
 
 /// `streetlight-host pair 1234` — submit a PIN to a running host without a browser.
 pub fn submit_pin_cli(pin: &str, port: u16) -> anyhow::Result<bool> {
+    Ok(local_post(port, "/api/pair", json!({ "pin": pin }))?["ok"].as_bool().unwrap_or(false))
+}
+
+pub fn files_cli(args: &[String], port: u16) -> anyhow::Result<()> {
+    use files::CliRequest;
+    let status = |request| local_post(port, "/api/files/terminal", serde_json::to_value(request)?);
+    let initial = status(CliRequest::Status)?;
+    if args == ["status"] {
+        println!("{}", serde_json::to_string_pretty(&initial["status"])?);
+        return Ok(());
+    }
+    let room = initial["status"]["room"].as_str().context("no active file session")?.to_string();
+    let absolute = |path: &str| -> anyhow::Result<PathBuf> { Ok(std::env::current_dir()?.join(path)) };
+    let request = match args {
+        [action, path] if action == "offer" => CliRequest::Offer { room, path: absolute(path)? },
+        [action, id, directory] if action == "approve" => CliRequest::Approve { room, id: id.clone(), directory: absolute(directory)?, name: None },
+        [action, id, directory, flag, name] if action == "approve" && flag == "--as" => CliRequest::Approve { room, id: id.clone(), directory: absolute(directory)?, name: Some(name.clone()) },
+        [action, direction, id] if action == "cancel" && matches!(direction.as_str(), "incoming" | "outgoing") =>
+            CliRequest::Cancel { room, id: id.clone(), incoming: direction == "incoming" },
+        _ => bail!("use `files status`, `files offer <path>`, `files approve <id> <folder> [--as <name>]`, or `files cancel <incoming|outgoing> <id>`"),
+    };
+    let reply = status(request)?;
+    if let Some(error) = reply["error"].as_str() { bail!("file action failed: {error}"); }
+    println!("{}", serde_json::to_string_pretty(&reply["status"])?);
+    Ok(())
+}
+
+fn local_post(port: u16, endpoint: &str, body: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     use std::io::{Read, Write};
     let path = token_path()?;
     check_private(path.parent().unwrap(), true)?;
@@ -259,20 +357,21 @@ pub fn submit_pin_cli(pin: &str, port: u16) -> anyhow::Result<bool> {
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid host API token");
     }
-    let body = json!({ "pin": pin }).to_string();
+    let body = body.to_string();
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
     write!(
         s,
-        "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Streetlight-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Streetlight-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     let mut resp = String::new();
     s.read_to_string(&mut resp)?;
     if !resp.starts_with("HTTP/1.1 200 ") {
         bail!(
-            "host API rejected pairing: {}",
+            "host API request failed: {}",
             resp.lines().next().unwrap_or("empty response")
         );
     }
-    Ok(resp.contains("\"ok\":true"))
+    let (_, response) = resp.split_once("\r\n\r\n").context("invalid host API response")?;
+    Ok(serde_json::from_str(response)?)
 }

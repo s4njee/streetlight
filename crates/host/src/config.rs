@@ -109,12 +109,7 @@ pub struct Trust {
     pub clients: Vec<PairedClient>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairedClient {
-    pub name: String,
-    pub fingerprint: String,
-    pub paired_at: u64,
-}
+pub use streetlight_host_core::control::PairedClient;
 
 impl Trust {
     pub fn load() -> Self {
@@ -122,8 +117,7 @@ impl Trust {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(config_dir())?;
-        std::fs::write(config_dir().join("clients.json"), serde_json::to_vec_pretty(self).unwrap())
+        streetlight_host_core::storage::write_private(&config_dir().join("clients.json"), &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn is_trusted(&self, fp: &str) -> bool {

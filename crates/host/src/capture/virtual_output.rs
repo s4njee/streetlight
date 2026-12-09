@@ -48,6 +48,7 @@ impl CursorMode {
 
 #[derive(Debug, Clone)]
 pub enum Source {
+    Region { rect: super::layout::Rect, scale: f64 },
     /// New virtual monitor. Size is in *logical* pixels; physical = logical × scale.
     Virtual { name: String, width: u32, height: u32, scale: f64 },
     /// Mirror an existing output (first one if `name` is None).
@@ -106,6 +107,9 @@ fn run(source: Source, cursor: CursorMode, tx: &mpsc::Sender<Result<u32>>, stop:
     let mut state = State::default();
 
     let stream = match &source {
+        Source::Region { rect, scale } => sc.stream_region(
+            rect.x, rect.y, rect.w as u32, rect.h as u32, *scale, cursor.raw(), &qh, (),
+        ),
         Source::Virtual { name, width, height, scale } => sc.stream_virtual_output_with_description(
             name.clone(),
             format!("Streetlight ({name})"),

@@ -49,6 +49,8 @@ pub static INPUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 struct Args {
     host: Option<String>,
     dump: Option<String>,
+    display: Option<String>,
+    list_displays: bool,
     seconds: u64,
     report_json: bool,
     decode_only: bool,
@@ -56,6 +58,7 @@ struct Args {
     latency: bool,
     timed: bool,
     windowed: bool,
+    actual_pixels: bool,
     selftest: bool,
     clicks: bool,
     no_input: bool,
@@ -85,11 +88,20 @@ fn parse() -> Args {
                 a.report_json = true;
             },
             "--windowed" => a.windowed = true,
+            "--actual-pixels" => a.actual_pixels = true,
+            "--display" => {
+                a.display = Some(it.next().filter(|v| !v.starts_with("--")).unwrap_or_else(|| {
+                    eprintln!("--display requires an output ID or all"); std::process::exit(2)
+                }));
+                a.overrides.virtual_display = Some(false);
+            },
+            "--list-displays" => a.list_displays = true,
+            "--mirror" => a.overrides.virtual_display = Some(false),
             "--selftest" => a.selftest = true,
             "--clicks" => a.clicks = true,
             "--no-input" => a.no_input = true,
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--latency] [--report json] [--windowed --no-input --no-audio]");
+                println!("usage: streetlight-client [host] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -108,7 +120,7 @@ pub fn connect_cli(host: &str) -> Result<Arc<core::Client>> {
     println!("connected to '{}' (paired: {})", welcome.host_name, welcome.paired);
     if !welcome.paired {
         let pin = core::random_pin();
-        println!("\n  Pairing PIN: {pin}\n  Enter it in the host web UI (http://127.0.0.1:47990) or run `streetlight-host pair {pin}` on the host.\n");
+        println!("\n  Pairing PIN: {pin}\n  Enter it in Streetlight on the host computer. On a Linux host, you can also run `streetlight-host pair {pin}`.\n");
         if !client.pair(&pin)? {
             bail!("pairing failed");
         }
@@ -156,12 +168,24 @@ impl MediaSink for DumpSink {
     fn audio(&mut self, _: &[u8]) {}
 }
 
+fn display_target(client: &core::Client, req: &core::StreamRequest, display: Option<String>) -> Result<Option<core::DisplayTarget>> {
+    use core::DisplayTarget;
+    if let Some(display) = display {
+        return Ok(Some(if display == "all" { DisplayTarget::All } else { DisplayTarget::Display(display) }));
+    }
+    if !req.display.virtual_display && client.supports_displays() {
+        return Ok(client.displays()?.default_id.map(DisplayTarget::Display));
+    }
+    Ok(None)
+}
+
 fn dump(args: Args) -> Result<()> {
     let client = connect_cli(&resolve_host(args.host)?)?;
     let req = settings::Settings::load().request(None, &args.overrides, None);
     let decoder = None;
     let sink = DumpSink { file: args.dump.as_ref().map(std::fs::File::create).transpose()?, decoder, decode_enabled: args.decode_only, client: Arc::downgrade(&client) };
-    let info = client.start(req, sink)?;
+    let target = display_target(&client, &req, args.display)?;
+    let info = client.start_display(req, target, sink)?;
     println!("stream: {}x{}@{} {:?} {:?}", info.width, info.height, info.fps, info.codec, info.color);
     for second in 1..=args.seconds {
         std::thread::sleep(Duration::from_secs(1));
@@ -192,6 +216,11 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = parse();
+    if args.list_displays {
+        let client = connect_cli(&resolve_host(args.host)?)?;
+        println!("{}", serde_json::to_string_pretty(&client.displays()?)?);
+        return Ok(());
+    }
     INPUT_ENABLED.store(!args.no_input, std::sync::atomic::Ordering::Relaxed);
     if args.no_audio { audio::DISABLED.store(true, std::sync::atomic::Ordering::Relaxed); }
     if args.dump.is_some() || args.decode_only {
@@ -219,10 +248,12 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let window = gtk4::ApplicationWindow::builder().application(app).title("Streetlight").default_width(1280).default_height(720).build();
     let view = view::StreamView::new();
     window.set_child(Some(&view.root));
+    view.observe_window(window.upcast_ref());
     if !args.windowed {
         window.fullscreen();
     }
     view.set_input_enabled(!args.no_input);
+    if args.actual_pixels { view.set_pixel_mode(true); }
 
     #[cfg(feature = "webview")]
     if args.host.is_none() {
@@ -238,7 +269,9 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let req = settings::Settings::load().request(None, &args.overrides, native_mode(&window));
     let v = view.clone();
     let mb = mailbox.clone();
-    let sess = session::start(&client, req, mailbox, move || v.present(&mb))?;
+    let target = display_target(&client, &req, args.display)?;
+    view.allow_relative_pointer(!matches!(target, Some(core::DisplayTarget::All)));
+    let sess = session::start(&client, req, target, mailbox, move || v.present(&mb))?;
     println!("stream: {}x{}@{} {:?} {:?}", sess.info.width, sess.info.height, sess.info.fps, sess.info.codec, sess.info.color);
     view.set_stream_color(sess.info.color)?;
     view.attach(Some(client.clone()), (sess.info.width, sess.info.height));

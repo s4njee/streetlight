@@ -3,6 +3,19 @@
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"streetlight/3";
+pub const DESKTOP_ALPN: &[u8] = b"streetlight/4";
+pub const DISPLAY_SELECTION: u16 = 1;
+pub const TEXT_CLIPBOARD: u16 = 2;
+pub const SESSION_CHAT: u16 = 3;
+// The first two bytes cannot be a ClipboardRequest (epoch zero followed
+// by an unknown action), preserving the existing untagged clipboard wire.
+pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
+pub const MAX_CHAT_BYTES: usize = 2048;
+pub const MAX_CHAT_PAGE: usize = 16;
+pub const MAX_CHAT_MESSAGE: usize = MAX_CHAT_BYTES + 64;
+pub const MAX_CHAT_REPLY: usize = MAX_CHAT_PAGE * (MAX_CHAT_BYTES + 32) + 128;
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+pub const MAX_CLIPBOARD_MESSAGE: usize = MAX_CLIPBOARD_BYTES + 32;
 pub const CONTROL_PORT: u16 = 47800;
 pub const MEDIA_PORT: u16 = 47801;
 pub const WEB_PORT: u16 = 47990;
@@ -83,6 +96,8 @@ pub enum ClientMsg {
     RequestIdr,
     SetBitrate { kbps: u32 },
     Ping { client_us: u64 },
+    ListDisplays,
+    StartDisplay(StreamRequest, DisplayTarget),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +112,177 @@ pub enum HostMsg {
     StreamStopped { reason: String },
     Pong { client_us: u64, host_us: u64 },
     Error(String),
+    // Only sent after negotiating DESKTOP_ALPN. Leave the legacy discriminants unchanged.
+    DesktopCapabilities(DesktopCapabilities),
+    SessionAccess(Permissions),
+    Displays(DisplayList),
+}
+
+/// Physical display selection never changes the host's display configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayTarget {
+    Display(String),
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Native pixel dimensions in desktop orientation, not encoded dimensions.
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub rotation: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayList {
+    pub displays: Vec<DisplayInfo>,
+    pub default_id: Option<String>,
+    pub all: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+impl DisplayList {
+    pub fn selection(&self, target: Option<&DisplayTarget>) -> Option<Vec<&DisplayInfo>> {
+        match target {
+            Some(DisplayTarget::All) if self.all && !self.displays.is_empty() => Some(self.displays.iter().collect()),
+            Some(DisplayTarget::All) => None,
+            Some(DisplayTarget::Display(id)) => self.displays.iter().find(|d| &d.id == id).map(|d| vec![d]),
+            None => self.selection(Some(&DisplayTarget::Display(self.default_id.clone()?))),
+        }
+    }
+}
+
+/// Positive runtime capabilities; unknown extension numbers are safe to ignore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DesktopCapabilities {
+    pub codecs: Vec<Codec>,
+    pub mirror: bool,
+    pub virtual_display: bool,
+    pub keyboard_mouse: bool,
+    pub touch: bool,
+    pub gamepad: bool,
+    pub audio: bool,
+    pub extensions: Vec<u16>,
+}
+
+/// Host-enforced session grants, independent of what the platform supports.
+/// Auxiliary grants are off by default and must also be backed by a capability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Permissions {
+    pub view: bool,
+    pub control: bool,
+    pub audio: bool,
+    pub clipboard_read: bool,
+    pub clipboard_write: bool,
+    pub file_send: bool,
+    pub file_receive: bool,
+    pub chat: bool,
+}
+
+impl Permissions {
+    pub fn basic(view: bool, control: bool, audio: bool) -> Self {
+        Self { view, control: view && control, audio: view && audio, ..Self::default() }
+    }
+    pub fn legacy() -> Self { Self::basic(true, true, true) }
+    pub fn supported(self) -> Self {
+        Self::basic(self.view, self.control, self.audio).with_clipboard(self, true)
+            .with_chat(self, true).with_files(self, true)
+    }
+    pub fn with_clipboard(mut self, access: Self, available: bool) -> Self {
+        self.clipboard_read = self.view && access.view && available && access.clipboard_read;
+        self.clipboard_write = self.view && access.view && available && access.clipboard_write;
+        self
+    }
+    pub fn with_chat(mut self, access: Self, available: bool) -> Self {
+        self.chat = self.view && access.view && available && access.chat;
+        self
+    }
+    pub fn with_files(mut self, access: Self, available: bool) -> Self {
+        self.file_send = self.view && access.view && available && access.file_send;
+        self.file_receive = self.view && access.view && available && access.file_receive;
+        self
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub epoch: u64,
+    pub action: ChatAction,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ChatAction {
+    Since(u64),
+    Post(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAuthor { Host, Viewer }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: u64,
+    pub author: ChatAuthor,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ChatReply {
+    Page(Vec<ChatMessage>),
+    Posted(u64),
+    Denied,
+    InvalidText,
+    RateLimited,
+    Closed,
+}
+
+pub fn valid_chat_text(text: &str) -> bool {
+    text.len() <= MAX_CHAT_BYTES && !text.trim().is_empty()
+        && text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+}
+
+/// One explicit request on its own reliable QUIC stream, never a subscription.
+/// Epoch binds it to the live desktop, including legacy single-display starts.
+#[derive(Serialize, Deserialize)]
+pub struct ClipboardRequest {
+    pub epoch: u64,
+    pub action: ClipboardAction,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ClipboardAction {
+    Read,
+    Write(String),
+}
+
+impl ClipboardAction {
+    pub fn allowed(&self, permissions: Permissions) -> bool {
+        permissions.view && match self {
+            Self::Read => permissions.clipboard_read,
+            Self::Write(_) => permissions.clipboard_write,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ClipboardReply {
+    Text(Option<String>),
+    Written,
+    Denied,
+    InvalidText,
+    Unavailable,
+}
+
+pub fn valid_clipboard_text(text: &str) -> bool {
+    text.len() <= MAX_CLIPBOARD_BYTES && !text.contains('\0')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +368,21 @@ pub enum InputEvent {
     Touch { id: u8, phase: TouchPhase, x: u16, y: u16 },
     Gamepad(GamepadState),
     GamepadDisconnected { id: u8 },
+    /// Display-selection sessions reject input queued for an earlier stream.
+    Scoped { epoch: u64, body: Vec<u8> },
+}
+
+impl InputEvent {
+    pub fn for_epoch(self, expected: Option<u64>) -> Option<Self> {
+        match (self, expected) {
+            (Self::Scoped { epoch, body }, Some(expected)) if epoch == expected && body.len() <= 64 => {
+                let event = decode(&body).ok()?;
+                (!matches!(event, Self::Scoped { .. })).then_some(event)
+            }
+            (event, None) if !matches!(event, Self::Scoped { .. }) => Some(event),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -204,3 +405,63 @@ pub fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, postcard::Err
 }
 
 pub const MAX_CONTROL_MSG: usize = 1 << 20;
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn chat_tag_cannot_be_a_legacy_clipboard_request() {
+        assert!(decode::<ClipboardRequest>(CHAT_TAG).is_err());
+        for action in [ClipboardAction::Read, ClipboardAction::Write("🌍".into())] {
+            let legacy = encode(&ClipboardRequest { epoch: 0, action });
+            assert!(!legacy[4..].starts_with(CHAT_TAG));
+            assert!(decode::<ClipboardRequest>(&legacy[4..]).is_ok());
+        }
+        assert!(!valid_chat_text(&"🌍".repeat(513)));
+        assert!(valid_chat_text(&"🌍".repeat(512)));
+        assert!(!valid_chat_text(" \n\t"));
+    }
+
+    #[test]
+    fn clipboard_grants_and_utf8_limits_are_independent_of_input() {
+        let read = Permissions { clipboard_read: true, ..Permissions::basic(true, false, false) };
+        let write = Permissions { clipboard_write: true, ..Permissions::basic(true, false, false) };
+        assert!(ClipboardAction::Read.allowed(read.supported()));
+        assert!(!ClipboardAction::Read.allowed(write.supported()));
+        let text = "日本語\nمرحبا 🌍\n";
+        let action = ClipboardAction::Write(text.to_owned());
+        assert!(action.allowed(write));
+        assert!(!action.allowed(read));
+        assert!(!action.allowed(Permissions { view: false, ..write }.supported()));
+        assert!(!action.allowed(Permissions::legacy()));
+        let request = ClipboardRequest { epoch: 23, action };
+        let bytes = encode(&request);
+        let parsed: ClipboardRequest = decode(&bytes[4..]).unwrap();
+        assert_eq!(parsed.epoch, 23);
+        assert!(matches!(parsed.action, ClipboardAction::Write(value) if value == text));
+        assert!(valid_clipboard_text(&"🌍".repeat(MAX_CLIPBOARD_BYTES / 4)));
+        assert!(!valid_clipboard_text(&"🌍".repeat(MAX_CLIPBOARD_BYTES / 4 + 1)));
+        assert!(!valid_clipboard_text("not\0plain"));
+    }
+
+    #[test]
+    fn new_variants_leave_v3_v4_discriminants_unchanged() {
+        assert_eq!(encode(&ClientMsg::Stop)[4], 5);
+        assert_eq!(encode(&ClientMsg::Ping { client_us: 0 })[4], 8);
+        assert_eq!(encode(&HostMsg::SessionAccess(Permissions::legacy()))[4], 10);
+        assert_eq!(encode(&ClientMsg::ListDisplays)[4], 9);
+    }
+
+    #[test]
+    fn display_epoch_blocks_old_unscoped_and_nested_input() {
+        let key = InputEvent::Key { code: 86, down: true };
+        let scope = |epoch, event: &InputEvent| InputEvent::Scoped { epoch, body: encode(event)[4..].to_vec() };
+        assert!(scope(1, &key).for_epoch(Some(2)).is_none());
+        assert!(scope(2, &key).for_epoch(None).is_none());
+        assert!(key.clone().for_epoch(Some(2)).is_none());
+        assert!(scope(2, &scope(2, &key)).for_epoch(Some(2)).is_none());
+        assert!(matches!(scope(2, &key).for_epoch(Some(2)), Some(InputEvent::Key { code: 86, down: true })));
+        assert!(key.for_epoch(None).is_some());
+    }
+}

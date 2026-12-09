@@ -103,28 +103,53 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 
 pub fn server_config(id: &Identity) -> anyhow::Result<quinn::ServerConfig> {
+    server_config_with_desktop(id, false)
+}
+
+pub fn desktop_server_config(id: &Identity) -> anyhow::Result<quinn::ServerConfig> {
+    server_config_with_desktop(id, true)
+}
+
+fn server_config_with_desktop(id: &Identity, desktop: bool) -> anyhow::Result<quinn::ServerConfig> {
     let p = provider();
     let mut tls = rustls::ServerConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(AnyCert(p)))
         .with_single_cert(vec![id.cert.clone()], PrivateKeyDer::Pkcs8(id.key.clone_key()))?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols(desktop);
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
 }
 
 pub fn client_config(id: &Identity) -> anyhow::Result<quinn::ClientConfig> {
+    client_config_with_desktop(id, false)
+}
+
+pub fn desktop_client_config(id: &Identity) -> anyhow::Result<quinn::ClientConfig> {
+    client_config_with_desktop(id, true)
+}
+
+fn client_config_with_desktop(id: &Identity, desktop: bool) -> anyhow::Result<quinn::ClientConfig> {
     let p = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCert(p)))
         .with_client_auth_cert(vec![id.cert.clone()], PrivateKeyDer::Pkcs8(id.key.clone_key()))?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols(desktop);
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport());
     Ok(cfg)
+}
+
+fn protocols(desktop: bool) -> Vec<Vec<u8>> {
+    if desktop { vec![crate::control::DESKTOP_ALPN.to_vec(), ALPN.to_vec()] } else { vec![ALPN.to_vec()] }
+}
+
+pub fn is_desktop(conn: &quinn::Connection) -> bool {
+    conn.handshake_data().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|d| d.protocol).as_deref() == Some(crate::control::DESKTOP_ALPN)
 }
 
 /// SHA-256 of the peer's leaf certificate.
@@ -140,6 +165,28 @@ pub async fn send_msg<T: Serialize>(s: &mut quinn::SendStream, msg: &T) -> anyho
 }
 
 pub async fn recv_msg<T: DeserializeOwned>(r: &mut quinn::RecvStream) -> anyhow::Result<Option<T>> {
+    recv_msg_bounded(r, MAX_CONTROL_MSG).await
+}
+
+pub async fn recv_msg_bounded<T: DeserializeOwned>(
+    r: &mut quinn::RecvStream,
+    limit: usize,
+) -> anyhow::Result<Option<T>> {
+    recv_frame_bounded(r, limit).await?.map(|b| postcard::from_bytes(&b).map_err(Into::into)).transpose()
+}
+
+pub async fn send_tagged_msg<T: Serialize>(s: &mut quinn::SendStream, tag: &[u8], msg: &T) -> anyhow::Result<()> {
+    let encoded = crate::control::encode(msg);
+    let payload = &encoded[4..];
+    let size = payload.len().checked_add(tag.len()).filter(|&len| len <= MAX_CONTROL_MSG)
+        .ok_or_else(|| anyhow::anyhow!("control message too large"))?;
+    s.write_all(&(size as u32).to_le_bytes()).await?;
+    s.write_all(tag).await?;
+    s.write_all(payload).await?;
+    Ok(())
+}
+
+pub async fn recv_frame_bounded(r: &mut quinn::RecvStream, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(()) => {}
@@ -147,8 +194,8 @@ pub async fn recv_msg<T: DeserializeOwned>(r: &mut quinn::RecvStream) -> anyhow:
         Err(e) => return Err(e.into()),
     }
     let n = u32::from_le_bytes(len) as usize;
-    anyhow::ensure!(n <= MAX_CONTROL_MSG, "control message too large ({n})");
+    anyhow::ensure!(n <= limit.min(MAX_CONTROL_MSG), "control message too large ({n})");
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf).await?;
-    Ok(Some(postcard::from_bytes(&buf)?))
+    Ok(Some(buf))
 }

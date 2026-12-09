@@ -4,12 +4,15 @@
 //! Decoding and presentation are left to the platform.
 
 mod impairment;
+mod input_worker;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+mod file_exchange;
 pub mod latency;
 pub mod discovery;
 pub mod ffi;
 pub mod store;
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,18 +21,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 pub use streetlight_proto::control::{
-    AppInfo, ClientCaps, Codec, ColorSpace, DisplayRequest, GamepadState, InputEvent, MouseButton, StreamInfo, StreamRequest, TouchPhase,
+    AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, Permissions, StreamInfo, StreamRequest, TouchPhase, DISPLAY_SELECTION,
     pad_buttons,
 };
+pub use streetlight_proto::control::{ChatAction, ChatReply, ClipboardAction, SESSION_CHAT, TEXT_CLIPBOARD};
+use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD_MESSAGE, valid_clipboard_text};
+use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
 use streetlight_proto::media::{HEADER_LEN, MediaHeader, StreamKind};
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::pair::{self, PairSide};
+pub use streetlight_proto::transfer;
 use tokio::sync::{mpsc, oneshot};
 
 pub use streetlight_proto::control::CONTROL_PORT;
+mod routes;
+pub use routes::resolve;
 
 /// One complete compressed video access unit (Annex B).
 pub struct VideoFrame {
@@ -58,6 +67,7 @@ pub struct Welcome {
     /// Both sides trust each other (host knows our cert, we pinned the host's).
     pub paired: bool,
     pub host_fingerprint: String,
+    pub capabilities: Option<DesktopCapabilities>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -99,14 +109,30 @@ pub struct Stats {
 }
 
 enum Cmd {
-    Pair { pin: String, reply: oneshot::Sender<Result<bool>> },
+    Pair { pin: String, client_name: String, reply: oneshot::Sender<Result<bool>> },
     ListApps { reply: oneshot::Sender<Result<Vec<AppInfo>>> },
-    Start { req: StreamRequest, reply: oneshot::Sender<Result<StreamInfo>> },
+    ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
+    Start { req: StreamRequest, target: Option<DisplayTarget>, reply: oneshot::Sender<Result<StreamInfo>> },
     Stop { reply: std::sync::mpsc::Sender<Result<()>> },
     RequestIdr,
+    SetBitrate(u32),
+}
+
+/// A media worker can request recovery without owning a Client that would
+/// otherwise have to join that same worker during teardown.
+#[derive(Clone)]
+pub struct KeyframeRequester(mpsc::UnboundedSender<Cmd>);
+
+impl KeyframeRequester {
+    pub fn request(&self) { let _ = self.0.send(Cmd::RequestIdr); }
 }
 
 struct Shared {
+    permissions: Mutex<Option<Permissions>>,
+    streaming: AtomicBool,
+    local_input: AtomicBool,
+    input_generation: AtomicU64,
+    scoped_input: AtomicBool,
     cursor: Mutex<streetlight_proto::cursor::Snapshot>,
     cursor_epoch: AtomicU64,
     latency: Mutex<latency::Window>,
@@ -117,6 +143,7 @@ struct Shared {
     decode_us: AtomicU32,
     present_us: AtomicU32,
     stopped: Mutex<Option<String>>,
+    host_stopped: AtomicBool,
 }
 
 pub struct Client {
@@ -124,12 +151,14 @@ pub struct Client {
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
     cmd: mpsc::UnboundedSender<Cmd>,
-    input: mpsc::UnboundedSender<InputEvent>,
+    input: mpsc::UnboundedSender<input_worker::Command>,
     shared: Arc<Shared>,
     host_fp: [u8; 32],
     host_addr: SocketAddr,
     our_fp: [u8; 32],
     host_name: String,
+    client_name: String,
+    capabilities: Option<DesktopCapabilities>,
     data_dir: PathBuf,
     media: Mutex<Option<MediaReceiver>>,
 }
@@ -154,28 +183,47 @@ pub fn random_pin() -> String {
 
 impl Client {
     pub fn connect(opts: ConnectOptions) -> Result<(Self, Welcome)> {
+        Self::connect_pinned(opts, None)
+    }
+
+    pub fn connect_pinned(opts: ConnectOptions, expected: Option<&str>) -> Result<(Self, Welcome)> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("sl-net").build()?;
         let identity = Identity::load_or_create(&opts.data_dir, "client")?;
         let our_fp = identity.fingerprint();
-        let host_addr = resolve(&opts.host)?;
-        let (endpoint, conn, tx, rx, welcome_host) = rt.block_on(async {
-            let mut ep = quinn::Endpoint::client(if host_addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? })?;
-            ep.set_default_client_config(net::client_config(&identity)?);
-            let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect(host_addr, "streetlight")?)
-                .await
-                .context("connection timed out")??;
+        let addresses = routes::resolve_candidates(&opts.host)?;
+        let mut known = store::KnownHosts::load(&opts.data_dir);
+        let (endpoint, conn, host_addr, tx, rx, welcome_host, host_fp, host_fp_hex, pinned) = rt.block_on(async {
+            let (ep, conn, host_addr) = routes::connect_transport(addresses, net::desktop_client_config(&identity)?).await?;
+            let resolved = host_addr.to_string();
+            let host_fp = net::peer_fingerprint(&conn).context("host sent no certificate")?;
+            let host_fp_hex = pair::fingerprint_hex(&host_fp);
+            let pinned = known.get(&host_fp_hex).is_some();
+            if expected.is_some_and(|fp| fp != host_fp_hex)
+                || expected.is_none() && !pinned && known.hosts.iter().any(|h| h.last_addr == resolved || h.preferred_addr.as_deref() == Some(opts.host.as_str())) {
+                conn.close(0u32.into(), b"host identity mismatch");
+                bail!("host identity changed; verify the host before forgetting the saved identity");
+            }
             let (mut tx, mut rx) = conn.open_bi().await?;
             net::send_msg(&mut tx, &ClientMsg::Hello { name: opts.client_name.clone(), caps: opts.caps.clone() }).await?;
-            let Some(HostMsg::Welcome { host_name, paired, .. }) = net::recv_msg(&mut rx).await? else { bail!("unexpected reply") };
-            anyhow::Ok((ep, conn, tx, rx, (host_name, paired)))
+            let Some(HostMsg::Welcome { host_name, paired, .. }) = tokio::time::timeout(Duration::from_secs(5), net::recv_msg(&mut rx)).await.context("host did not finish the handshake")?? else { bail!("unexpected reply") };
+            let caps = if net::is_desktop(&conn) {
+                let Some(HostMsg::DesktopCapabilities(caps)) = tokio::time::timeout(Duration::from_secs(5), net::recv_msg(&mut rx)).await.context("host capabilities timed out")?? else { bail!("host did not send desktop capabilities") };
+                Some(caps)
+            } else { None };
+            anyhow::Ok((ep, conn, host_addr, tx, rx, (host_name, paired, caps), host_fp, host_fp_hex, pinned))
         })?;
-        let host_fp = net::peer_fingerprint(&conn).context("host sent no certificate")?;
-        let host_fp_hex = pair::fingerprint_hex(&host_fp);
-        let known = store::KnownHosts::load(&opts.data_dir);
-        let pinned = known.get(&host_fp_hex).is_some();
-        let welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_fingerprint: host_fp_hex };
+        let welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_fingerprint: host_fp_hex, capabilities: welcome_host.2 };
+        if welcome.paired {
+            known.insert(welcome.host_fingerprint.clone(), welcome.host_name.clone(), host_addr.to_string());
+            known.save(&opts.data_dir)?;
+        }
 
         let shared = Arc::new(Shared {
+            permissions: Mutex::new(None),
+            streaming: AtomicBool::new(false),
+            local_input: AtomicBool::new(true),
+            input_generation: AtomicU64::new(0),
+            scoped_input: AtomicBool::new(false),
             cursor: Mutex::new(Default::default()),
             cursor_epoch: AtomicU64::new(0),
             latency: Mutex::new(latency::Window::default()),
@@ -185,11 +233,12 @@ impl Client {
             decode_us: AtomicU32::new(0),
             present_us: AtomicU32::new(0),
             stopped: Mutex::new(None),
+            host_stopped: AtomicBool::new(false),
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         rt.spawn(control_task(tx, rx, cmd_rx, shared.clone(), host_fp, our_fp));
-        rt.spawn(input_task(conn.clone(), in_rx));
+        rt.spawn(input_worker::run(conn.clone(), in_rx, shared.clone()));
         rt.spawn(feedback_task(conn.clone(), shared.clone()));
         rt.spawn(cursor_positions(conn.clone(),shared.clone()));
         rt.spawn(cursor_bitmaps(conn.clone(),shared.clone()));
@@ -204,6 +253,8 @@ impl Client {
             host_addr,
             our_fp,
             host_name: welcome.host_name.clone(),
+            client_name: opts.client_name,
+            capabilities: welcome.capabilities.clone(),
             data_dir: opts.data_dir,
             media: Mutex::new(None),
         };
@@ -219,7 +270,7 @@ impl Client {
 
     /// Show `pin` to the user, then call this; blocks until the host user types it (≤5 min).
     pub fn pair(&self, pin: &str) -> Result<bool> {
-        let ok = self.call(|reply| Cmd::Pair { pin: pin.to_string(), reply })?;
+        let ok = self.call(|reply| Cmd::Pair { pin: pin.to_string(), client_name: self.client_name.clone(), reply })?;
         if ok {
             let mut k = store::KnownHosts::load(&self.data_dir);
             k.insert(pair::fingerprint_hex(&self.host_fp), self.host_name.clone(), self.host_addr.to_string());
@@ -232,28 +283,190 @@ impl Client {
         self.call(|reply| Cmd::ListApps { reply })
     }
 
-    pub fn start(&self, req: StreamRequest, mut sink: impl MediaSink) -> Result<StreamInfo> {
+    pub fn displays(&self) -> Result<DisplayList> {
+        anyhow::ensure!(self.supports_displays(), "host does not support display selection");
+        self.call(|reply| Cmd::ListDisplays { reply })
+    }
+
+    pub fn supports_displays(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&DISPLAY_SELECTION))
+    }
+
+    /// Perform an explicit action on its own QUIC stream. The application
+    /// never polls for changes or touches its OS clipboard in this layer.
+    pub fn clipboard(&self, action: ClipboardAction) -> Result<Option<String>> {
+        self.clipboard_at(self.shared.cursor_epoch.load(Ordering::Acquire), action)
+    }
+
+    pub fn clipboard_at(&self, epoch: u64, action: ClipboardAction) -> Result<Option<String>> {
+        anyhow::ensure!(self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&TEXT_CLIPBOARD)),
+            "host does not support text clipboard");
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.permissions().is_some_and(|p| action.allowed(p)), "clipboard permission not granted");
+        let writing = matches!(&action, ClipboardAction::Write(_));
+        if let ClipboardAction::Write(text) = &action {
+            anyhow::ensure!(valid_clipboard_text(text), "clipboard text is not supported or exceeds 64 KiB");
+        }
+        anyhow::ensure!(self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        let reply = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (mut tx, mut rx) = self.conn.open_bi().await?;
+                net::send_msg(&mut tx, &ClipboardRequest { epoch, action }).await?;
+                tx.finish()?;
+                net::recv_msg_bounded::<ClipboardReply>(&mut rx, MAX_CLIPBOARD_MESSAGE).await?
+                    .context("host did not answer the clipboard request")
+            }).await.context("clipboard request timed out")?
+        })?;
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        anyhow::ensure!(self.permissions().is_some_and(|p| p.view &&
+            if writing { p.clipboard_write } else { p.clipboard_read }), "clipboard permission not granted");
+        match reply {
+            ClipboardReply::Text(text) if !writing => {
+                anyhow::ensure!(text.as_ref().is_none_or(|t| valid_clipboard_text(t)), "invalid clipboard text from host");
+                Ok(text)
+            }
+            ClipboardReply::Written if writing => Ok(None),
+            ClipboardReply::Denied => bail!("clipboard permission not granted"),
+            ClipboardReply::InvalidText => bail!("clipboard text is not supported or exceeds 64 KiB"),
+            ClipboardReply::Unavailable => bail!("the host clipboard is unavailable"),
+            _ => bail!("unexpected clipboard reply"),
+        }
+    }
+
+    /// Chat is negotiated separately from input and scoped to one live stream.
+    pub fn chat_at(&self, epoch: u64, action: ChatAction) -> Result<ChatReply> {
+        anyhow::ensure!(self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&SESSION_CHAT)),
+            "host does not support session chat");
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.permissions().is_some_and(|p| p.view && p.chat), "chat permission not granted");
+        anyhow::ensure!(self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        let after = match &action {
+            ChatAction::Since(after) => Some(*after),
+            ChatAction::Post(text) => {
+                anyhow::ensure!(valid_chat_text(text), "invalid chat text or more than 2 KiB");
+                None
+            }
+        };
+        let reply = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (mut tx, mut rx) = self.conn.open_bi().await?;
+                net::send_tagged_msg(&mut tx, CHAT_TAG, &ChatRequest { epoch, action }).await?;
+                tx.finish()?;
+                net::recv_msg_bounded::<ChatReply>(&mut rx, MAX_CHAT_REPLY).await?
+                    .context("host did not answer the chat request")
+            }).await.context("chat request timed out")?
+        })?;
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        if !self.permissions().is_some_and(|p| p.view && p.chat) { return Ok(ChatReply::Denied); }
+        match (&reply, after) {
+            (ChatReply::Page(page), Some(mut previous)) => {
+                anyhow::ensure!(page.len() <= MAX_CHAT_PAGE, "invalid chat page");
+                for line in page {
+                    anyhow::ensure!(line.id > previous && valid_chat_text(&line.text), "invalid chat message from host");
+                    previous = line.id;
+                }
+            }
+            (ChatReply::Posted(id), None) if *id != 0 => {}
+            (ChatReply::Denied | ChatReply::Closed | ChatReply::InvalidText | ChatReply::RateLimited, _) => {}
+            _ => bail!("unexpected chat reply"),
+        }
+        Ok(reply)
+    }
+
+    /// One bounded, low-priority file request. Apps own the document
+    /// handles and stream a chunk at a time instead of passing local paths.
+    pub fn transfer_at(&self, epoch: u64, action: transfer::Action) -> Result<transfer::Reply> {
+        use transfer::{Action, Reply};
+        let direction = action.direction();
+        anyhow::ensure!(self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&transfer::FILE_TRANSFER)),
+            "host does not support file transfer");
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.permissions().is_some_and(|p| direction.allowed(p)), "file transfer permission not granted");
+        anyhow::ensure!(self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        let matches_reply: fn(&Reply) -> bool = match &action {
+            Action::Offered => |r| matches!(r, Reply::Offered(_) | Reply::Failed(_)),
+            Action::Offer(manifest) => {
+                manifest.validate().map_err(|reason| anyhow::anyhow!("invalid file offer: {reason:?}"))?;
+                |r| matches!(r, Reply::Accepted(1..) | Reply::Failed(_))
+            }
+            Action::Pull { limit, .. } => {
+                anyhow::ensure!((1..=transfer::CHUNK_BYTES as u32).contains(limit), "invalid file chunk size");
+                |r| matches!(r, Reply::Chunk(_) | Reply::Failed(_))
+            }
+            Action::Push { bytes, .. } => {
+                anyhow::ensure!((1..=transfer::CHUNK_BYTES).contains(&bytes.len()), "invalid file chunk size");
+                |r| matches!(r, Reply::Progress { .. } | Reply::Failed(_))
+            }
+            _ => |r| matches!(r, Reply::Progress { .. } | Reply::Failed(_)),
+        };
+        let limit = if let Action::Pull { limit, .. } = &action { *limit as usize } else { 0 };
+        let reply = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (mut tx, mut rx) = self.conn.open_bi().await?;
+                tx.set_priority(-10)?;
+                net::send_tagged_msg(&mut tx, transfer::FILE_TAG, &transfer::Request { epoch, action }).await?;
+                tx.finish()?;
+                net::recv_msg_bounded::<Reply>(&mut rx, transfer::MAX_FRAME).await?
+                    .context("host did not answer the file request")
+            }).await.context("file request timed out")?
+        })?;
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
+            self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");
+        if !self.file_transfer_allowed(epoch, direction) { return Ok(Reply::Failed(transfer::Failure::Denied)); }
+        anyhow::ensure!(matches_reply(&reply), "unexpected file transfer reply");
+        match &reply {
+            Reply::Chunk(data) => anyhow::ensure!((1..=limit).contains(&data.len()), "invalid file chunk from host"),
+            Reply::Offered(Some(offer)) => anyhow::ensure!(offer.id != 0 && offer.manifest.validate().is_ok(), "invalid file offer from host"),
+            Reply::Progress { done, .. } => anyhow::ensure!(*done <= transfer::MAX_BUNDLE_BYTES, "invalid file progress from host"),
+            _ => {}
+        }
+        Ok(reply)
+    }
+
+    fn file_transfer_allowed(&self, epoch: u64, direction: transfer::Direction) -> bool {
+        self.shared.streaming.load(Ordering::Acquire) && self.shared.cursor_epoch.load(Ordering::Acquire) == epoch
+            && self.permissions().is_some_and(|p| direction.allowed(p))
+    }
+
+    pub fn start(&self, req: StreamRequest, sink: impl MediaSink) -> Result<StreamInfo> {
+        self.start_display(req, None, sink)
+    }
+
+    pub fn start_display(&self, req: StreamRequest, target: Option<DisplayTarget>, mut sink: impl MediaSink) -> Result<StreamInfo> {
+        anyhow::ensure!(target.is_none() || self.supports_displays(), "host does not support display selection");
+        self.shared.streaming.store(false, Ordering::Release);
+        *self.shared.permissions.lock().unwrap() = None;
         self.stop_media();
         *self.shared.stopped.lock().unwrap() = None;
-        let info = self.call(|reply| Cmd::Start { req, reply })?;
+        self.shared.host_stopped.store(false, Ordering::Release);
+        self.shared.scoped_input.store(target.is_some(), Ordering::Relaxed);
+        let info = self.call(|reply| Cmd::Start { req, target, reply })?;
         *self.shared.cursor.lock().unwrap()=Default::default();
         self.shared.cursor_epoch.store(u64::from_le_bytes(info.token[..8].try_into().unwrap()),Ordering::Relaxed);
         if let Err(e) = sink.configure(&info) { self.stop(); return Err(e); }
         let mut media_addr = self.host_addr;
         media_addr.set_port(if info.media_port != 0 { info.media_port } else { MEDIA_PORT });
-        let rx = MediaReceiver::start(media_addr, &info, Box::new(sink), self.cmd.clone(), self.shared.clone())?;
+        let rx = match MediaReceiver::start(media_addr, &info, Box::new(sink), self.cmd.clone(), self.shared.clone()) {
+            Ok(rx) => rx,
+            Err(e) => { self.stop(); return Err(e); }
+        };
         *self.media.lock().unwrap() = Some(rx);
+        self.shared.streaming.store(true, Ordering::Release);
         Ok(info)
     }
 
     /// Queue a stop without waiting on the UI thread. Session teardown still
     /// calls `stop` to join media and confirm that the host released capture.
     pub fn request_stop(&self) {
+        self.shared.streaming.store(false, Ordering::Release);
         let (reply, _) = std::sync::mpsc::channel();
         let _ = self.cmd.send(Cmd::Stop { reply });
     }
 
     pub fn stop(&self) {
+        self.shared.streaming.store(false, Ordering::Release);
         self.stop_media();
         let (reply, result) = std::sync::mpsc::channel();
         if self.cmd.send(Cmd::Stop { reply }).is_ok() {
@@ -271,11 +484,62 @@ impl Client {
     }
 
     pub fn send_input(&self, ev: InputEvent) {
-        let _ = self.input.send(ev);
+        let stamp = input_worker::Stamp::current(&self.shared);
+        if !self.shared.streaming.load(Ordering::Acquire) || !self.shared.local_input.load(Ordering::Acquire)
+            || self.permissions().is_some_and(|p| !p.view || !p.control)
+            || matches!(ev, InputEvent::Scoped { .. }) { return; }
+        let _ = self.input.send(input_worker::Command::Send(stamp, ev));
+    }
+
+    pub fn permissions(&self) -> Option<Permissions> { *self.shared.permissions.lock().unwrap() }
+
+    pub fn set_local_input_enabled(&self, enabled: bool) {
+        if self.shared.local_input.swap(enabled, Ordering::AcqRel) && !enabled {
+            self.shared.input_generation.fetch_add(1, Ordering::AcqRel);
+            let epoch = self.shared.cursor_epoch.load(Ordering::Acquire);
+            let _ = self.input.send(input_worker::Command::Release(epoch));
+        }
+    }
+
+    /// Apple viewers use explicit grants only; legacy sessions remain view-only.
+    pub fn arm_viewer_input(&self) -> bool {
+        if self.shared.streaming.load(Ordering::Acquire)
+            && self.permissions().is_some_and(|p| p.view && p.control) {
+            self.set_local_input_enabled(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reconnectable(&self) -> bool {
+        !self.shared.host_stopped.load(Ordering::Acquire)
+            && !self.permissions().is_some_and(|p| !p.view)
+            && matches!(self.conn.close_reason(), Some(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset))
+    }
+
+    pub fn disconnect(&self) { self.conn.close(0u32.into(), b"viewer disconnected"); }
+
+    pub fn compatible_request(&self, mut req: StreamRequest, viewer: &ClientCaps) -> StreamRequest {
+        if let Some(caps) = &self.capabilities {
+            if req.display.virtual_display && !caps.virtual_display && caps.mirror { req.display.virtual_display = false; }
+            if !req.display.virtual_display && !caps.mirror && caps.virtual_display { req.display.virtual_display = true; }
+            if req.codec != Codec::Auto && !caps.codecs.contains(&req.codec)
+                && caps.codecs.iter().any(|codec| viewer.codecs.contains(codec)) { req.codec = Codec::Auto; }
+        }
+        req
     }
 
     pub fn request_idr(&self) {
         let _ = self.cmd.send(Cmd::RequestIdr);
+    }
+
+    pub fn keyframe_requester(&self) -> KeyframeRequester {
+        KeyframeRequester(self.cmd.clone())
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) {
+        let _ = self.cmd.send(Cmd::SetBitrate(kbps));
     }
 
     /// Platform reports how long decode / present took (rolling averages kept by caller or here).
@@ -363,17 +627,6 @@ fn host_to_local(shared: &Shared, host_us32: u32) -> u64 {
     (host_now + delta - off).max(0) as u64
 }
 
-pub fn resolve(host: &str) -> Result<SocketAddr> {
-    let with_port = if host.parse::<SocketAddr>().is_ok() || host.rsplit_once(':').is_some_and(|(h, p)| !h.ends_with(':') && p.parse::<u16>().is_ok() && !h.contains(':')) {
-        host.to_string()
-    } else if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{CONTROL_PORT}")
-    } else {
-        format!("{host}:{CONTROL_PORT}")
-    };
-    with_port.to_socket_addrs()?.next().with_context(|| format!("can't resolve {host}"))
-}
-
 async fn control_task(
     mut tx: quinn::SendStream,
     mut rx: quinn::RecvStream,
@@ -419,17 +672,22 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
             }
             shared.rtt_us.store(if old == 0 { rtt as u32 } else { (old * 3 + rtt as u32) / 4 }, Ordering::Relaxed);
         }
-        HostMsg::StreamStopped { reason } => *shared.stopped.lock().unwrap() = Some(reason),
+        HostMsg::StreamStopped { reason } => {
+            shared.host_stopped.store(true, Ordering::Release);
+            shared.streaming.store(false, Ordering::Release);
+            *shared.stopped.lock().unwrap() = Some(reason);
+        }
+        HostMsg::SessionAccess(access) => *shared.permissions.lock().unwrap() = Some(access.supported()),
         HostMsg::Error(e) => tracing::warn!("host error: {e}"),
         other => tracing::debug!("unsolicited {other:?}"),
     }
 }
 
-/// Read until a non-Pong message arrives (Pongs are processed on the way).
+/// Read a command reply, processing interleaved latency and grant updates.
 async fn next_reply(rx: &mut quinn::RecvStream, shared: &Shared) -> Result<HostMsg> {
     loop {
         match net::recv_msg::<HostMsg>(rx).await?.context("connection closed")? {
-            m @ HostMsg::Pong { .. } => unsolicited(m, shared),
+            m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_)) => unsolicited(m, shared),
             m => return Ok(m),
         }
     }
@@ -437,11 +695,10 @@ async fn next_reply(rx: &mut quinn::RecvStream, shared: &Shared) -> Result<HostM
 
 async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream, shared: &Shared, host_fp: &[u8; 32], our_fp: &[u8; 32]) -> Result<()> {
     match cmd {
-        Cmd::Pair { pin, reply } => {
+        Cmd::Pair { pin, client_name, reply } => {
             let r = async {
                 let (side, spake_a) = PairSide::client(&pin);
-                let name = std::env::var("HOSTNAME").unwrap_or_else(|_| "streetlight-client".into());
-                net::send_msg(tx, &ClientMsg::PairStart { client_name: name, spake: spake_a }).await?;
+                net::send_msg(tx, &ClientMsg::PairStart { client_name, spake: spake_a }).await?;
                 loop {
                     match next_reply(rx, shared).await? {
                         HostMsg::PairAwaitingPin => continue,
@@ -472,9 +729,24 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
             .await;
             let _ = reply.send(r);
         }
-        Cmd::Start { req, reply } => {
+        Cmd::ListDisplays { reply } => {
             let r = async {
-                net::send_msg(tx, &ClientMsg::Start(req)).await?;
+                net::send_msg(tx, &ClientMsg::ListDisplays).await?;
+                match next_reply(rx, shared).await? {
+                    HostMsg::Displays(list) => Ok(list),
+                    HostMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(r);
+        }
+        Cmd::Start { req, target, reply } => {
+            let r = async {
+                let msg = match target {
+                    Some(target) => ClientMsg::StartDisplay(req, target),
+                    None => ClientMsg::Start(req),
+                };
+                net::send_msg(tx, &msg).await?;
                 loop {
                     match next_reply(rx, shared).await? {
                         HostMsg::StreamStarted(i) => return Ok(i),
@@ -502,45 +774,9 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
             net::send_msg(tx, &ClientMsg::RequestIdr).await?;
             shared.stats.lock().unwrap().idr_requests += 1;
         },
+        Cmd::SetBitrate(kbps) => net::send_msg(tx, &ClientMsg::SetBitrate { kbps }).await?,
     }
     Ok(())
-}
-
-async fn input_task(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<InputEvent>) {
-    let Ok(mut s) = conn.open_uni().await else { return };
-    let _ = s.set_priority(10);
-    let mut pending: Option<InputEvent> = None;
-    loop {
-        let ev = match pending.take() {
-            Some(e) => e,
-            None => match rx.recv().await {
-                Some(e) => e,
-                None => return,
-            },
-        };
-        // Coalesce queued relative motion so a slow link never builds an input backlog.
-        let ev = match ev {
-            InputEvent::MouseMove { mut dx, mut dy } => {
-                while let Ok(next) = rx.try_recv() {
-                    match next {
-                        InputEvent::MouseMove { dx: x, dy: y } => {
-                            dx += x;
-                            dy += y;
-                        }
-                        other => {
-                            pending = Some(other);
-                            break;
-                        }
-                    }
-                }
-                InputEvent::MouseMove { dx, dy }
-            }
-            e => e,
-        };
-        if net::send_msg(&mut s, &ev).await.is_err() {
-            return;
-        }
-    }
 }
 
 async fn cursor_positions(conn:quinn::Connection,shared:Arc<Shared>) {
@@ -850,6 +1086,11 @@ mod media_tests {
             audio_sample_rate: 48_000,
         };
         let shared = Arc::new(Shared {
+            permissions: Mutex::new(None),
+            streaming: AtomicBool::new(false),
+            local_input: AtomicBool::new(true),
+            input_generation: AtomicU64::new(0),
+            scoped_input: AtomicBool::new(false),
             cursor: Mutex::new(Default::default()),
             cursor_epoch: AtomicU64::new(0),
             latency: Mutex::new(latency::Window::default()),
@@ -859,6 +1100,7 @@ mod media_tests {
             decode_us: AtomicU32::new(0),
             present_us: AtomicU32::new(0),
             stopped: Mutex::new(None),
+            host_stopped: AtomicBool::new(false),
         });
         let (tx, mut cmds) = mpsc::unbounded_channel();
         let received = Arc::new(Mutex::new(Vec::new()));

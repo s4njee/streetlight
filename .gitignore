@@ -4,3 +4,7 @@
 *.mkv
 .DS_Store
 clients/ios/build/
+clients/ios/Streetlight.xcodeproj/
+clients/ios/StreetlightCore.xcframework/
+clients/ios/Streetlight/Info.plist
+clients/macos/build/

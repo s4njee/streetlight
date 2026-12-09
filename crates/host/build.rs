@@ -7,7 +7,7 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     bindgen::Builder::default()
         .header_contents("va_wrap.h", "#include <va/va.h>\n#include <va/va_drmcommon.h>\n#include <va/va_vpp.h>\n")
-        .allowlist_function("va(CreateSurfaces|DestroySurfaces|CreateConfig|DestroyConfig|CreateContext|DestroyContext|CreateBuffer|DestroyBuffer|BeginPicture|RenderPicture|EndPicture|SyncSurface|ErrorStr|ExportSurfaceHandle|QueryVendorString|MaxNumEntrypoints|QueryConfigEntrypoints)")
+        .allowlist_function("va(CreateSurfaces|DestroySurfaces|CreateConfig|DestroyConfig|CreateContext|DestroyContext|CreateBuffer|DestroyBuffer|BeginPicture|RenderPicture|EndPicture|SyncSurface|ErrorStr|ExportSurfaceHandle|QueryVendorString|MaxNumEntrypoints|QueryConfigEntrypoints|MaxNumImageFormats|QueryImageFormats|CreateImage|DestroyImage|MapBuffer|UnmapBuffer|PutImage)")
         .allowlist_type("VA.*|_VA.*")
         .allowlist_var("VA_.*")
         .derive_default(true)

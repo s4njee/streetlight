@@ -14,6 +14,79 @@ use anyhow::Context;
 
 use crate::decode::DmabufFrame;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Viewport { x: f64, y: f64, w: f64, h: f64 }
+
+fn viewport(window: (f64, f64), video: (u32, u32), backing: Option<f64>, pan: (f64, f64)) -> (Viewport, (f64, f64)) {
+    let (sw, sh) = (f64::from(video.0.max(1)), f64::from(video.1.max(1)));
+    let scale = backing.map_or_else(|| (window.0 / sw).min(window.1 / sh), |d| 1.0 / d);
+    let (w, h) = (sw * scale, sh * scale);
+    let (xm, ym) = (((w - window.0) / 2.0).max(0.0), ((h - window.1) / 2.0).max(0.0));
+    let pan = (pan.0.clamp(-xm, xm), pan.1.clamp(-ym, ym));
+    let origin = |viewport, video, pan| {
+        let p: f64 = (viewport - video) / 2.0 + pan;
+        backing.map_or(p, |d| (p * d).round() / d)
+    };
+    (Viewport { x: origin(window.0, w, pan.0), y: origin(window.1, h, pan.1), w, h }, pan)
+}
+
+mod pixel {
+    use super::*;
+    use gtk4::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct Canvas {
+        pub(super) texture: RefCell<Option<gdk::Texture>>,
+        pub(super) pan: Cell<(f64, f64)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Canvas {
+        const NAME: &'static str = "StreetlightPixelCanvas";
+        type Type = super::PixelCanvas;
+        type ParentType = gtk4::Widget;
+    }
+    impl ObjectImpl for Canvas {}
+    impl WidgetImpl for Canvas {
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let obj = self.obj();
+            let window = (f64::from(obj.width()), f64::from(obj.height()));
+            let clip = gtk4::graphene::Rect::new(0.0, 0.0, window.0 as f32, window.1 as f32);
+            snapshot.append_color(&gdk::RGBA::BLACK, &clip);
+            let texture = self.texture.borrow();
+            let Some(tex) = texture.as_ref() else { return };
+            let (r, _) = viewport(window, (tex.width() as u32, tex.height() as u32),
+                Some(display_scale(&*obj)), self.pan.get());
+            snapshot.push_clip(&clip);
+            snapshot.append_texture(tex, &gtk4::graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
+            snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct PixelCanvas(ObjectSubclass<pixel::Canvas>) @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl PixelCanvas {
+    fn update(&self, texture: Option<&gdk::Texture>) {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        *self.imp().texture.borrow_mut() = texture.cloned();
+        self.queue_draw();
+    }
+
+    fn pan_to(&self, pan: (f64, f64)) {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        self.imp().pan.set(pan);
+        self.queue_draw();
+    }
+}
+
+fn display_scale(widget: &impl IsA<gtk4::Widget>) -> f64 {
+    widget.native().and_then(|n| n.surface()).map_or_else(|| f64::from(widget.scale_factor()), |s| s.scale()).max(1.0)
+}
+
 pub struct FrameMailbox {
     slot: Mutex<Option<(DmabufFrame, u64, u64)>>,
 }
@@ -37,6 +110,12 @@ impl FrameMailbox {
 pub struct StreamView {
     pub root: gtk4::Overlay,
     picture: gtk4::Picture,
+    offload: gtk4::GraphicsOffload,
+    pixels: PixelCanvas,
+    controls: gtk4::MenuButton,
+    pixel_mode: Cell<bool>,
+    pan: Cell<(f64, f64)>,
+    buttons: RefCell<Vec<MouseButton>>,
     cursor_layer: gtk4::Fixed,
     cursor_picture: gtk4::Picture,
     cursor_shape: Cell<Option<u32>>,
@@ -46,6 +125,7 @@ pub struct StreamView {
     color: RefCell<gdk::ColorState>,
     pressed: RefCell<HashSet<u32>>,
     input_enabled: Cell<bool>,
+    relative_allowed: Cell<bool>,
     pointer_lock: RefCell<Option<crate::pointer_lock::PointerLock>>,
     queued_timing: RefCell<Option<(u64, u64)>>,
     painted_timings: RefCell<VecDeque<(i64, u64, u64)>>,
@@ -64,26 +144,37 @@ impl StreamView {
         let root = gtk4::Overlay::new();
         root.set_child(Some(&offload));
         root.set_focusable(true);
+        let pixels: PixelCanvas = glib::Object::new();
+        pixels.set_can_target(false);
+        pixels.set_visible(false);
+        root.add_overlay(&pixels);
         let cursor_layer=gtk4::Fixed::new();cursor_layer.set_can_target(false);
         cursor_layer.set_overflow(gtk4::Overflow::Hidden);
         let cursor_picture=gtk4::Picture::new();cursor_picture.set_can_target(false);
         cursor_picture.set_content_fit(gtk4::ContentFit::Fill);
         cursor_layer.put(&cursor_picture,0.0,0.0);root.add_overlay(&cursor_layer);
 
+        let controls = gtk4::MenuButton::builder().icon_name("emblem-system-symbolic")
+            .tooltip_text("Viewer options (Ctrl+Alt+Shift+V)").halign(gtk4::Align::End)
+            .valign(gtk4::Align::Start).margin_end(8).margin_top(8).visible(false).build();
+        root.add_overlay(&controls);
         let v = Rc::new(Self {
-            root,
+            root, offload, pixels, controls, pixel_mode: Cell::new(false),
+            pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
             picture, cursor_layer,cursor_picture,cursor_shape:Cell::new(None),local_pointer:Cell::new(None),
             stream_size: Cell::new((1920, 1080)),
             client: RefCell::new(None),
             color: RefCell::new(gdk::ColorState::srgb()),
             pressed: RefCell::new(HashSet::new()),
             input_enabled: Cell::new(true),
+            relative_allowed: Cell::new(true),
             pointer_lock: RefCell::new(None),
             queued_timing: RefCell::new(None),
             painted_timings: RefCell::new(VecDeque::new()),
             on_escape: RefCell::new(None),
         });
         v.install_input();
+        v.install_controls();
         v.install_presentation_timing();
         let weak=Rc::downgrade(&v);
         glib::timeout_add_local(std::time::Duration::from_millis(4),move || {
@@ -116,12 +207,17 @@ impl StreamView {
 
     pub fn attach(&self, client: Option<Arc<Client>>, size: (u32, u32)) {
         self.stream_size.set(size);
+        self.pan.set((0.0, 0.0));
+        self.pixels.pan_to((0.0, 0.0));
+        self.controls.popdown();
+        self.controls.set_visible(client.is_some() && !self.is_fullscreen());
         if client.is_none() {
             self.pointer_lock.borrow_mut().take();
             self.cursor_picture.set_visible(false);self.cursor_shape.set(None);self.local_pointer.set(None);self.root.set_cursor_from_name(None);
             self.queued_timing.borrow_mut().take();
             self.painted_timings.borrow_mut().clear();
             self.picture.set_paintable(None::<&gdk::Paintable>);
+            self.pixels.update(None);
             self.release_all_keys();
         }
         *self.client.borrow_mut() = client;
@@ -152,7 +248,8 @@ impl StreamView {
         // GTK keeps the dmabuf until it's done scanning out / sampling, then we free the frame.
         match unsafe { b.build_with_release_func(move || drop(f)) } {
             Ok(tex) => {
-                self.picture.set_paintable(Some(&tex));
+                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
+                else { self.picture.set_paintable(Some(&tex)); }
                 *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
             }
             Err(e) => {
@@ -164,8 +261,8 @@ impl StreamView {
 
     fn install_presentation_timing(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.picture.connect_realize(move |picture| {
-            let (Some(view), Some(clock)) = (weak.upgrade(), picture.frame_clock()) else { return };
+        self.root.connect_realize(move |root| {
+            let (Some(view), Some(clock)) = (weak.upgrade(), root.frame_clock()) else { return };
             let weak = Rc::downgrade(&view);
             clock.connect_after_paint(move |clock| {
                 let Some(view) = weak.upgrade() else { return };
@@ -177,7 +274,7 @@ impl StreamView {
             });
         });
         let weak = Rc::downgrade(self);
-        self.picture.add_tick_callback(move |_, clock| {
+        self.root.add_tick_callback(move |_, clock| {
             let Some(view) = weak.upgrade() else { return glib::ControlFlow::Break };
             let mut pending = view.painted_timings.borrow_mut();
             while let Some(&(counter, decoded, captured)) = pending.front() {
@@ -197,6 +294,113 @@ impl StreamView {
         });
     }
 
+    fn viewport(&self) -> Viewport {
+        let backing = self.pixel_mode.get().then(|| display_scale(&self.root));
+        let (rect, _) = viewport((self.root.width().into(), self.root.height().into()), self.stream_size.get(), backing, self.pan.get());
+        rect
+    }
+
+    pub fn set_pixel_mode(&self, enabled: bool) {
+        if self.pixel_mode.replace(enabled) == enabled { return; }
+        self.release_all_keys();
+        self.pointer_lock.borrow_mut().take();
+        self.pan.set((0.0, 0.0));
+        self.pixels.pan_to((0.0, 0.0));
+        self.offload.set_visible(!enabled);
+        self.pixels.set_visible(enabled);
+        if enabled { self.picture.set_paintable(None::<&gdk::Paintable>); }
+        else { self.pixels.update(None); }
+        self.local_pointer.set(None);
+        self.root.grab_focus();
+        if let Some(client) = self.client.borrow().as_ref() { client.request_idr(); }
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.root.root().and_downcast::<gtk4::Window>().is_some_and(|w| w.is_fullscreen())
+    }
+
+    pub fn observe_window(self: &Rc<Self>, window: &gtk4::Window) {
+        let weak = Rc::downgrade(self);
+        window.connect_fullscreened_notify(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.controls.popdown();
+                view.controls.set_visible(view.streaming() && !view.is_fullscreen());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() && let Some(view) = weak.upgrade() {
+                view.release_all_keys();
+                view.pointer_lock.borrow_mut().take();
+                view.local_pointer.set(None);
+            }
+        });
+    }
+
+    fn toggle_fullscreen(&self) {
+        self.release_all_keys();
+        if let Some(window) = self.root.root().and_downcast::<gtk4::Window>() {
+            if window.is_fullscreen() { window.unfullscreen(); } else { window.fullscreen(); }
+        }
+    }
+
+    fn install_controls(self: &Rc<Self>) {
+        let popover = gtk4::Popover::new();
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        let options = [
+            "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen (F11)", "Refresh picture",
+            "Economy · up to 4 Mbps", "Balanced · up to 10 Mbps", "Sharp · up to 20 Mbps",
+            "Send Escape", "Send Alt–Tab", "Send Super–Space", "Return / disconnect",
+        ];
+        for (i, label) in options.into_iter().enumerate() {
+            let button = gtk4::Button::with_label(label);
+            if i == 1 { button.set_tooltip_text(Some("Scroll to pan in view-only, or hold Alt while scrolling")); }
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                let Some(view) = weak.upgrade() else { return; };
+                view.controls.popdown();
+                view.release_all_keys();
+                match i {
+                    0 | 1 => view.set_pixel_mode(i == 1),
+                    2 => view.toggle_fullscreen(),
+                    3..=6 => if let Some(client) = view.client.borrow().as_ref() {
+                        if i == 3 { client.request_idr(); } else { client.set_bitrate([4_000, 10_000, 20_000][i - 4]); }
+                    },
+                    7..=9 => {
+                        let codes: &[u16] = match i { 7 => &[1], 8 => &[56, 15], _ => &[125, 57] };
+                        for &code in codes { view.send(InputEvent::Key { code, down: true }); }
+                        for &code in codes.iter().rev() { view.send(InputEvent::Key { code, down: false }); }
+                    }
+                    _ => if let Some(cb) = view.on_escape.borrow().as_ref() { cb(); },
+                }
+                if view.streaming() { view.root.grab_focus(); }
+            });
+            if matches!(i, 7..=9) {
+                button.set_sensitive(self.input_enabled.get());
+                let weak = Rc::downgrade(self);
+                let button = button.downgrade();
+                popover.connect_show(move |_| {
+                    if let (Some(view), Some(button)) = (weak.upgrade(), button.upgrade()) {
+                        button.set_sensitive(view.input_enabled.get());
+                    }
+                });
+            }
+            list.append(&button);
+        }
+        let weak = Rc::downgrade(self);
+        popover.connect_show(move |_| {
+            if let Some(v) = weak.upgrade() { v.release_all_keys(); }
+        });
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.controls.set_visible(view.streaming() && !view.is_fullscreen());
+            }
+        });
+        popover.set_child(Some(&list));
+        self.controls.set_popover(Some(&popover));
+    }
+
     fn update_cursor(&self) {
         let Some(client)=self.client.borrow().as_ref().cloned() else {return};
         let cursor=client.cursor();let p=cursor.position;
@@ -211,25 +415,30 @@ impl StreamView {
             self.cursor_picture.set_paintable(Some(&texture));self.cursor_shape.set(Some(bitmap.id));
             tracing::info!("cursor overlay: shape {} {}x{} on {}x{} source",bitmap.id,bitmap.width,bitmap.height,p.source_width,p.source_height);
         }
-        let (ww,wh)=(self.picture.width() as f64,self.picture.height() as f64);
-        let scale=(ww/p.source_width as f64).min(wh/p.source_height as f64);
-        let ox=(ww-p.source_width as f64*scale)/2.0;let oy=(wh-p.source_height as f64*scale)/2.0;
-        self.cursor_picture.set_size_request((bitmap.width as f64*scale).round() as i32,(bitmap.height as f64*scale).round() as i32);
-        let (x,y)=self.local_pointer.get().map(|(x,y)|(x-bitmap.hotspot_x as f64*scale,y-bitmap.hotspot_y as f64*scale))
-            .unwrap_or((ox+(p.x-bitmap.hotspot_x) as f64*scale,oy+(p.y-bitmap.hotspot_y) as f64*scale));
+        let r = self.viewport();
+        let sx = r.w / f64::from(p.source_width);
+        let sy = r.h / f64::from(p.source_height);
+        self.cursor_picture.set_size_request((f64::from(bitmap.width)*sx).round() as i32,(f64::from(bitmap.height)*sy).round() as i32);
+        let (x,y)=self.local_pointer.get().map(|(x,y)|(x-f64::from(bitmap.hotspot_x)*sx,y-f64::from(bitmap.hotspot_y)*sy))
+            .unwrap_or((r.x+(f64::from(p.x)-f64::from(bitmap.hotspot_x))*sx,r.y+(f64::from(p.y)-f64::from(bitmap.hotspot_y))*sy));
         self.cursor_layer.move_(&self.cursor_picture,x,y);
-        if self.input_enabled.get() { self.root.set_cursor_from_name(Some("none")); }
+        if self.input_enabled.get() {
+            let hide = self.local_pointer.get().is_some() || self.pointer_lock.borrow().as_ref().is_some_and(|p| p.active());
+            self.root.set_cursor_from_name(hide.then_some("none"));
+        }
         self.cursor_picture.set_visible(true);
     }
 
     pub fn toggle_pointer_lock(self: &Rc<Self>) {
-        if !self.input_enabled.get() || !self.streaming() { return; }
+        if !self.input_enabled.get() || !self.relative_allowed.get() || !self.streaming() { return; }
         let mut pointer=self.pointer_lock.borrow_mut();
         if pointer.is_none() {
             let Some(surface)=self.root.native().and_then(|n| n.surface()) else { return };
             let weak=Rc::downgrade(self);
             match crate::pointer_lock::PointerLock::new(&surface,move |dx,dy| {
-                if let Some(v)=weak.upgrade() { v.send(InputEvent::MouseMove { dx,dy }); }
+                if let Some(v) = weak.upgrade().filter(|v| v.window_active() && v.root.has_focus()) {
+                    v.send(InputEvent::MouseMove { dx,dy });
+                }
             }) {
                 Ok(lock)=>*pointer=Some(lock),
                 Err(e)=>{tracing::warn!("relative pointer unavailable; using absolute input: {e:#}");return;}
@@ -241,9 +450,19 @@ impl StreamView {
         self.root.set_cursor_from_name(if enable { Some("none") } else { None });
     }
 
+    pub fn allow_relative_pointer(&self, allowed: bool) {
+        self.relative_allowed.set(allowed);
+        if !allowed { self.pointer_lock.borrow_mut().take(); }
+    }
+
     pub fn set_input_enabled(&self, on: bool) {
+        if !on { self.release_all_keys(); }
         self.input_enabled.set(on);
         if !on { self.pointer_lock.borrow_mut().take(); self.root.set_cursor_from_name(None); }
+    }
+
+    fn window_active(&self) -> bool {
+        self.root.root().and_downcast::<gtk4::Window>().is_some_and(|w| w.is_active())
     }
 
     fn send(&self, ev: InputEvent) {
@@ -256,6 +475,8 @@ impl StreamView {
     }
 
     fn release_all_keys(&self) {
+        let buttons = std::mem::take(&mut *self.buttons.borrow_mut());
+        for button in buttons { self.send(InputEvent::MouseButton { button, down: false }); }
         let keys: Vec<u32> = self.pressed.borrow_mut().drain().collect();
         for k in keys {
             self.send(InputEvent::Key { code: k as u16, down: false });
@@ -264,17 +485,19 @@ impl StreamView {
 
     /// Widget coords → 0..65535 over the letterboxed video rectangle.
     fn map_abs(&self, x: f64, y: f64) -> Option<(u16, u16)> {
-        let (sw, sh) = self.stream_size.get();
-        let (ww, wh) = (self.picture.width() as f64, self.picture.height() as f64);
-        if ww <= 0.0 || wh <= 0.0 {
-            return None;
-        }
-        let scale = (ww / sw as f64).min(wh / sh as f64);
-        let (vw, vh) = (sw as f64 * scale, sh as f64 * scale);
-        let (ox, oy) = ((ww - vw) / 2.0, (wh - vh) / 2.0);
-        let nx = ((x - ox) / vw).clamp(0.0, 1.0);
-        let ny = ((y - oy) / vh).clamp(0.0, 1.0);
-        Some(((nx * 65535.0) as u16, (ny * 65535.0) as u16))
+        let r = self.viewport();
+        if r.w <= 0.0 || r.h <= 0.0 { return None; }
+        let nx = (x - r.x) / r.w;
+        let ny = (y - r.y) / r.h;
+        let dragging = !self.buttons.borrow().is_empty();
+        if !dragging && (!(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny)) { return None; }
+        Some(((nx.clamp(0.0, 1.0) * 65535.0).round() as u16, (ny.clamp(0.0, 1.0) * 65535.0).round() as u16))
+    }
+
+    fn over_controls(&self, x: f64, y: f64) -> bool {
+        if self.controls.popover().is_some_and(|p| p.is_visible()) { return true; }
+        self.controls.is_visible() && self.controls.compute_bounds(&self.root).is_some_and(|r|
+            r.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)))
     }
 
     fn install_input(self: &Rc<Self>) {
@@ -284,11 +507,21 @@ impl StreamView {
         let v = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, keyval, keycode, state| {
             let Some(v) = v.upgrade() else { return glib::Propagation::Proceed };
-            if !v.streaming() {
+            if !v.streaming() || !v.root.has_focus() || !v.window_active() {
                 return glib::Propagation::Proceed;
+            }
+            if keyval == gdk::Key::F11 {
+                v.toggle_fullscreen();
+                return glib::Propagation::Stop;
             }
             // Ctrl+Alt+Shift+Q leaves the stream.
             let combo = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK;
+            if state.contains(combo) && keyval.to_lower() == gdk::Key::v {
+                v.release_all_keys();
+                v.controls.set_visible(true);
+                v.controls.popup();
+                return glib::Propagation::Stop;
+            }
             if state.contains(combo) && keyval.to_lower() == gdk::Key::m {
                 v.release_all_keys(); v.toggle_pointer_lock(); return glib::Propagation::Stop;
             }
@@ -299,6 +532,7 @@ impl StreamView {
                 }
                 return glib::Propagation::Stop;
             }
+            if !v.input_enabled.get() { return glib::Propagation::Proceed; }
             let code = keycode.saturating_sub(8);
             if code > 0 && v.pressed.borrow_mut().insert(code) {
                 v.send(InputEvent::Key { code: code as u16, down: true });
@@ -330,7 +564,9 @@ impl StreamView {
         motion.connect_motion(move |_, x, y| {
             let Some(v) = v.upgrade() else { return };
             if v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active()) { v.local_pointer.set(None);return; }
-            if v.input_enabled.get() && v.streaming() {v.local_pointer.set(Some((x,y)));}
+            if !v.root.has_focus() || !v.window_active() || v.over_controls(x, y) { v.local_pointer.set(None); return; }
+            if v.input_enabled.get() && v.streaming() && v.map_abs(x, y).is_some() {v.local_pointer.set(Some((x,y)));}
+            else { v.local_pointer.set(None); }
             if !v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active())
                 && let Some((x, y)) = v.map_abs(x, y) {
                 v.send(InputEvent::MouseAbs { x, y });
@@ -338,7 +574,7 @@ impl StreamView {
         });
         let v=Rc::downgrade(self);
         motion.connect_leave(move |_|{if let Some(v)=v.upgrade(){v.local_pointer.set(None);}});
-        self.picture.add_controller(motion);
+        self.root.add_controller(motion);
 
         let click = gtk4::GestureClick::new();
         click.set_button(0);
@@ -353,32 +589,62 @@ impl StreamView {
         };
         click.connect_pressed(move |g, _, x, y| {
             let Some(v) = v.upgrade() else { return };
-            v.root.grab_focus();
-            if !v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active())
-                && let Some((x, y)) = v.map_abs(x, y) {
+            if v.over_controls(x, y) || !v.streaming() || !v.window_active() || !v.input_enabled.get() { return; }
+            if !v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active()) {
+                let Some((x, y)) = v.map_abs(x, y) else { return; };
                 v.send(InputEvent::MouseAbs { x, y });
             }
+            v.root.grab_focus();
             if let Some(b) = map_btn(g.current_button()) {
-                v.send(InputEvent::MouseButton { button: b, down: true });
+                let mut held = v.buttons.borrow_mut();
+                if !held.contains(&b) {
+                    held.push(b);
+                    v.send(InputEvent::MouseButton { button: b, down: true });
+                }
             }
         });
         let v = Rc::downgrade(self);
         click.connect_released(move |g, _, _, _| {
             let Some(v) = v.upgrade() else { return };
             if let Some(b) = map_btn(g.current_button()) {
-                v.send(InputEvent::MouseButton { button: b, down: false });
+                let mut held = v.buttons.borrow_mut();
+                if let Some(i) = held.iter().position(|button| *button == b) {
+                    held.remove(i);
+                    v.send(InputEvent::MouseButton { button: b, down: false });
+                }
             }
         });
-        self.picture.add_controller(click);
+        let v = Rc::downgrade(self);
+        click.connect_cancel(move |_, _| { if let Some(v) = v.upgrade() { v.release_all_keys(); } });
+        self.root.add_controller(click);
 
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
         let v = Rc::downgrade(self);
-        scroll.connect_scroll(move |_, dx, dy| {
-            if let Some(v) = v.upgrade() {
+        scroll.connect_scroll(move |controller, dx, dy| {
+            let Some(v) = v.upgrade().filter(|v| v.streaming()) else { return glib::Propagation::Proceed; };
+            if v.pixel_mode.get() && (!v.input_enabled.get() || controller.current_event_state().contains(gdk::ModifierType::ALT_MASK)) {
+                let (px, py) = v.pan.get();
+                let (_, pan) = viewport((v.root.width().into(), v.root.height().into()), v.stream_size.get(),
+                    Some(display_scale(&v.root)), (px - dx * 32.0, py - dy * 32.0));
+                v.pan.set(pan); v.pixels.pan_to(pan); v.local_pointer.set(None);
+            } else if v.root.has_focus() && v.window_active() && v.local_pointer.get().is_some() {
                 v.send(InputEvent::Scroll { dx: (dx * 120.0) as i32, dy: (-dy * 120.0) as i32 });
             }
             glib::Propagation::Stop
         });
-        self.picture.add_controller(scroll);
+        self.root.add_controller(scroll);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actual_pixels_are_backing_pixels_and_panning_cannot_overscroll() {
+        let (r, pan) = viewport((300.0, 220.0), (1920, 1080), Some(2.0), (900.0, -500.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, -320.0, 960.0, 540.0));
+        assert_eq!(pan, (330.0, -160.0));
+        let (r, _) = viewport((960.0, 720.0), (1920, 1080), None, (0.0, 0.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 90.0, 960.0, 540.0));
     }
 }

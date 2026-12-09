@@ -1,4 +1,4 @@
-//! C ABI for the iPad app (see clients/ios/include/StreetlightCore.h).
+//! C ABI for the Apple viewers (see clients/ios/include/StreetlightCore.h).
 //!
 //! Strings returned by the library are heap-allocated UTF-8 and must be released
 //! with `sl_string_free`. Errors are reported through an optional `char **err`.
@@ -8,11 +8,16 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 
-use crate::{Client, ConnectOptions, InputEvent, MediaSink, MouseButton, StreamRequest, TouchPhase, VideoFrame};
-use streetlight_proto::control::{ClientCaps, Codec, GamepadState};
+use crate::{Client, ConnectOptions, DisplayTarget, InputEvent, MediaSink, MouseButton, StreamRequest, TouchPhase, VideoFrame};
+use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, Codec, GamepadState, MAX_CLIPBOARD_BYTES};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[path = "file_ffi.rs"]
+mod file_ffi;
 
 pub type VideoCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, frame: u32, keyframe: bool, received_us: u64);
 pub type AudioCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+pub type ConfigureCb = extern "C" fn(ctx: *mut c_void, info_json: *const c_char) -> bool;
 
 fn cstr(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
@@ -51,6 +56,29 @@ pub unsafe extern "C" fn sl_connect(
     welcome_json: *mut *mut c_char,
     err: *mut *mut c_char,
 ) -> *mut Client {
+    unsafe { sl_connect_pinned(host, client_name, data_dir, caps_json, ptr::null(), welcome_json, err) }
+}
+
+/// Like sl_connect, optionally require a specific saved fingerprint before pairing or starting media.
+/// # Safety
+/// Every non-null C string must point to valid bytes for the entire call. Outputs must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_connect_pinned(
+    host: *const c_char, client_name: *const c_char, data_dir: *const c_char, caps_json: *const c_char,
+    expected: *const c_char, welcome_json: *mut *mut c_char, err: *mut *mut c_char,
+) -> *mut Client {
+    unsafe { sl_connect_pinned_status(host, client_name, data_dir, caps_json, expected, welcome_json, err, ptr::null_mut()) }
+}
+
+/// As sl_connect_pinned, with an optional retry classification for transport failures.
+/// # Safety
+/// Inputs must use the sl_connect_pinned contract. retryable must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_connect_pinned_status(
+    host: *const c_char, client_name: *const c_char, data_dir: *const c_char, caps_json: *const c_char,
+    expected: *const c_char, welcome_json: *mut *mut c_char, err: *mut *mut c_char, retryable: *mut bool,
+) -> *mut Client {
+    if !retryable.is_null() { unsafe { *retryable = false }; }
     let caps = serde_json::from_str::<ClientCaps>(&cstr(caps_json)).unwrap_or(ClientCaps {
         codecs: vec![Codec::Hevc],
         hdr: false,
@@ -60,19 +88,125 @@ pub unsafe extern "C" fn sl_connect(
         cursor_metadata: false, audio_channels: 2,
     });
     let opts = ConnectOptions { host: cstr(host), client_name: cstr(client_name), data_dir: PathBuf::from(cstr(data_dir)), caps };
-    match Client::connect(opts) {
+    let pinned = cstr(expected);
+    match Client::connect_pinned(opts, (!pinned.is_empty()).then_some(pinned.as_str())) {
         Ok((c, w)) => {
             if !welcome_json.is_null() {
-                let j = serde_json::json!({ "host_name": w.host_name, "paired": w.paired, "host_fingerprint": w.host_fingerprint });
+                let j = serde_json::json!({ "host_name": w.host_name, "paired": w.paired, "host_fingerprint": w.host_fingerprint, "host_addr": c.host_addr.to_string(), "capabilities": w.capabilities });
                 unsafe { *welcome_json = out_string(j.to_string()) };
             }
             Box::into_raw(Box::new(c))
         }
         Err(e) => {
+            if !retryable.is_null() {
+                unsafe { *retryable = retryable_connect_error(&e) };
+            }
             set_err(err, format!("{e:#}"));
             ptr::null_mut()
         }
     }
+}
+
+fn retryable_connect_error(error: &anyhow::Error) -> bool {
+    error.is::<tokio::time::error::Elapsed>()
+        || matches!(error.downcast_ref::<quinn::ConnectionError>(),
+            Some(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_typed_transport_failure_is_retryable() {
+        let timeout = anyhow::Error::new(quinn::ConnectionError::TimedOut).context("while connecting");
+        assert!(retryable_connect_error(&timeout));
+        assert!(retryable_connect_error(&quinn::ConnectionError::Reset.into()));
+        assert!(!retryable_connect_error(&quinn::ConnectionError::LocallyClosed.into()));
+        assert!(!retryable_connect_error(&anyhow::anyhow!("host identity changed")));
+        assert!(!retryable_connect_error(&anyhow::anyhow!("connection timed out")));
+    }
+}
+
+/// # Safety
+/// `c` must be a live client throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_permissions_json(c: *const Client) -> *mut c_char {
+    out_string(serde_json::to_string(&unsafe { &*c }.permissions()).unwrap_or_default())
+}
+
+/// Null text with a true result means the host has no plain text to copy.
+/// # Safety
+/// `c` must be live and the output pointers must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_clipboard_read(c: *const Client, text: *mut *mut c_char, err: *mut *mut c_char) -> bool {
+    if !text.is_null() { unsafe { *text = ptr::null_mut() }; }
+    match unsafe { &*c }.clipboard(ClipboardAction::Read) {
+        Ok(value) => {
+            if !text.is_null() { unsafe { *text = value.map_or(ptr::null_mut(), out_string) }; }
+            true
+        }
+        Err(e) => { set_err(err, e); false }
+    }
+}
+
+/// # Safety
+/// `c` must be live, `text` must reference `len` bytes (unless empty), and `err` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_clipboard_write(c: *const Client, text: *const u8, len: usize, err: *mut *mut c_char) -> bool {
+    if len > MAX_CLIPBOARD_BYTES || (len != 0 && text.is_null()) {
+        set_err(err, "clipboard text is not supported or exceeds 64 KiB");
+        return false;
+    }
+    let bytes = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text, len) } };
+    let Ok(value) = std::str::from_utf8(bytes) else {
+        set_err(err, "clipboard text is not valid UTF-8");
+        return false;
+    };
+    match unsafe { &*c }.clipboard(ClipboardAction::Write(value.into())) {
+        Ok(_) => true,
+        Err(e) => { set_err(err, e); false }
+    }
+}
+
+/// Snapshot the current scope for auxiliary requests on a successfully started stream.
+/// # Safety
+/// `c` must be a live client throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_session_epoch(c: *const Client) -> u64 {
+    unsafe { &*c }.shared.cursor_epoch.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Perform an explicit chat exchange bound to a snapshot of the stream epoch.
+/// # Safety
+/// `c` must be live. `action_json` must be a NUL-terminated C string. `err` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_chat_json(c: *const Client, epoch: u64, action_json: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    let action = match serde_json::from_str::<ChatAction>(&cstr(action_json)) {
+        Ok(action) => action,
+        Err(_) => { set_err(err, "invalid chat action"); return ptr::null_mut(); }
+    };
+    match unsafe { &*c }.chat_at(epoch, action) {
+        Ok(reply) => match serde_json::to_string(&reply) {
+            Ok(reply) => out_string(reply),
+            Err(_) => { set_err(err, "could not encode chat reply"); ptr::null_mut() }
+        },
+        Err(e) => { set_err(err, e); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `c` must be a live client throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_reconnectable(c: *const Client) -> bool { unsafe { &*c }.reconnectable() }
+
+/// # Safety
+/// Every non-null C string must be valid and NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_edit_host(dir: *const c_char, fp: *const c_char, name: *const c_char, address: *const c_char) -> bool {
+    let dir = PathBuf::from(cstr(dir));
+    let mut known = crate::store::KnownHosts::load(&dir);
+    known.edit(&cstr(fp), &cstr(name), &cstr(address)) && known.save(&dir).is_ok()
 }
 
 /// # Safety
@@ -124,12 +258,21 @@ pub unsafe extern "C" fn sl_apps_json(c: *const Client, err: *mut *mut c_char) -
 
 struct CSink {
     ctx: *mut c_void,
+    configure: Option<ConfigureCb>,
     video: VideoCb,
     audio: AudioCb,
 }
 unsafe impl Send for CSink {}
 
 impl MediaSink for CSink {
+    fn configure(&mut self, info: &crate::StreamInfo) -> anyhow::Result<()> {
+        if let Some(configure) = self.configure {
+            let json = CString::new(stream_info_json(info))?;
+            anyhow::ensure!(configure(self.ctx, json.as_ptr()), "viewer rejected the negotiated stream format");
+        }
+        Ok(())
+    }
+
     fn video(&mut self, f: VideoFrame) {
         (self.video)(self.ctx, f.data.as_ptr(), f.data.len(), f.frame_number, f.keyframe, f.received_us);
     }
@@ -154,6 +297,41 @@ pub unsafe extern "C" fn sl_start(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut c_char {
+    unsafe { sl_start_configured(c, request_json, None, video, audio, ctx, err) }
+}
+
+fn stream_info_json(info: &crate::StreamInfo) -> String {
+    serde_json::json!({
+        "width": info.width, "height": info.height, "fps": info.fps,
+        "codec": format!("{:?}", info.codec), "color": format!("{:?}", info.color),
+        "audio_channels": info.audio_channels, "audio_sample_rate": info.audio_sample_rate,
+    }).to_string()
+}
+
+/// Like `sl_start`, with synchronous negotiation before any media callbacks.
+/// # Safety
+/// Same requirements as `sl_start`. The configuration JSON is valid only during the callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_start_configured(
+    c: *const Client,
+    request_json: *const c_char,
+    configure: Option<ConfigureCb>,
+    video: VideoCb,
+    audio: AudioCb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe { sl_start_display_configured(c, request_json, ptr::null(), configure, video, audio, ctx, err) }
+}
+
+/// # Safety
+/// Same contract as sl_start_configured. target_json can be null for the default display.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_start_display_configured(
+    c: *const Client, request_json: *const c_char, target_json: *const c_char,
+    configure: Option<ConfigureCb>, video: VideoCb, audio: AudioCb, ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut c_char {
     let c = unsafe { &*c };
     let req: StreamRequest = match serde_json::from_str(&cstr(request_json)) {
         Ok(r) => r,
@@ -162,20 +340,61 @@ pub unsafe extern "C" fn sl_start(
             return ptr::null_mut();
         }
     };
-    match c.start(req, CSink { ctx, video, audio }) {
-        Ok(info) => out_string(
-            serde_json::json!({
-                "width": info.width, "height": info.height, "fps": info.fps,
-                "codec": format!("{:?}", info.codec), "audio_channels": info.audio_channels,
-                "audio_sample_rate": info.audio_sample_rate,
-            })
-            .to_string(),
-        ),
+    let target: Option<DisplayTarget> = if target_json.is_null() { None } else {
+        match serde_json::from_str(&cstr(target_json)) {
+            Ok(target) => Some(target),
+            Err(e) => { set_err(err, format!("bad display target: {e}")); return ptr::null_mut(); }
+        }
+    };
+    match c.start_display(req, target, CSink { ctx, configure, video, audio }) {
+        Ok(info) => out_string(stream_info_json(&info)),
         Err(e) => {
             set_err(err, format!("{e:#}"));
             ptr::null_mut()
         }
     }
+}
+
+/// # Safety
+/// c must remain a live client and err must be null or point to writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_displays_json(c: *const Client, err: *mut *mut c_char) -> *mut c_char {
+    match unsafe { &*c }.displays() {
+        Ok(list) => out_string(serde_json::to_string(&list).expect("serializable display inventory")),
+        Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// c must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_bitrate(c: *const Client, kbps: u32) {
+    unsafe { &*c }.set_bitrate(kbps);
+}
+
+/// Close without joining or freeing the client, allowing a concurrent pair/start to return.
+/// # Safety
+/// `c` must be a non-null live handle that cannot be freed until this call completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_cancel(c: *const Client) {
+    unsafe { &*c }.disconnect();
+}
+
+/// Gate every input path locally, independently of host grants or protocol version.
+/// # Safety
+/// `c` must remain a live client throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_disable_input(c: *const Client) {
+    unsafe { &*c }.set_local_input_enabled(false);
+}
+
+/// Arm input only for a running stream with explicit view and control grants.
+/// Legacy connections without permission metadata cannot be armed this way.
+/// # Safety
+/// `c` must remain a live client throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_enable_input(c: *const Client) -> bool {
+    unsafe { &*c }.arm_viewer_input()
 }
 
 /// # Safety

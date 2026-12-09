@@ -8,8 +8,12 @@ use anyhow::Result;
 use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, WEB_PORT};
 
 const USAGE: &str = "usage:
-  streetlight-host [serve]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
+  streetlight-host [serve [--portal]]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
+  streetlight-host files status         inspect the active file exchange
+  streetlight-host files offer <path>   offer one local file or folder
+  streetlight-host files approve <id> <folder> [--as <name>]
+  streetlight-host files cancel <incoming|outgoing> <id>
   streetlight-host capture-test [secs] [out.hevc] [WxH] [--hdr] [--node ID | --gamescope CMD [--input-test]]
                                         capture a virtual display (or a PipeWire node, or CMD in a headless gamescope) to a file;
                                         --input-test sends keys, pointer, wheel and a tap to CMD through gamescope's libei";
@@ -20,7 +24,9 @@ fn main() -> Result<()> {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("serve") => serve(),
+        None => serve(false),
+        Some("serve") if args.len() == 1 => serve(false),
+        Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve(true),
         Some("pair") => {
             let pin = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
             if web::submit_pin_cli(pin, WEB_PORT)? {
@@ -31,6 +37,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("capture-test") => capture_test(&args[1..]),
+        Some("files") => web::files_cli(&args[1..], WEB_PORT),
         _ => {
             eprintln!("{USAGE}");
             Ok(())
@@ -38,13 +45,17 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve() -> Result<()> {
+fn serve(portal: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async {
         let settings = config::Settings::load();
         let identity = streetlight_proto::net::Identity::load_or_create(&config::config_dir(), "host")?;
         let media = media::MediaServer::bind(MEDIA_PORT)?;
-        let state = server::AppState::new(identity, settings, media);
+        let state = if portal {
+            let support = capture::portal::Support::probe().await?;
+            tracing::info!(control = support.keyboard_mouse, "XDG portal backend ready; each session requires local approval");
+            server::AppState::new_portal(identity, settings, media, support)
+        } else { server::AppState::new(identity, settings, media) };
         let _mdns = advertise(&state.settings.lock().unwrap().host_name);
         tokio::select! {
             r = server::run(state.clone(), CONTROL_PORT) => r,

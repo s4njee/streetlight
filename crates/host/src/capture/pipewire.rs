@@ -21,10 +21,12 @@ pub struct Frame<'a> {
     /// Stable identity of the underlying PipeWire buffer (for import caching).
     pub buffer_key: usize,
     pub pts_ns: i64,
+    pub shm: Option<(&'a [u8], usize)>,
 }
 
 pub enum Event<'a> {
     Frame(Frame<'a>),
+    Idle,
     Cursor(super::cursor::Update),
     /// Buffer is going away; drop any cached import keyed by it.
     BufferRemoved(usize),
@@ -69,7 +71,7 @@ fn enum_format(fmt: VideoFormat, modifiers: &[u64], size: (u32, u32), max_fps: u
                 flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
                 value: Value::Choice(ChoiceValue::Long(Choice(
                     ChoiceFlags::empty(),
-                    ChoiceEnum::Enum { default: mods[0], alternatives: mods.clone() },
+                    ChoiceEnum::Enum { default: mods.first().copied().unwrap_or(0), alternatives: mods.clone() },
                 ))),
             },
             Property::new(
@@ -97,6 +99,7 @@ fn enum_format(fmt: VideoFormat, modifiers: &[u64], size: (u32, u32), max_fps: u
             ),
         ],
     };
+    if modifiers.is_empty() { object.properties.retain(|p| p.key != FormatProperties::VideoModifier.as_raw()); }
     if hdr {
         object.properties.extend([
             Property::new(FormatProperties::VideoColorRange.as_raw(),Value::Id(Id(spa::sys::SPA_VIDEO_COLOR_RANGE_0_255))),
@@ -108,7 +111,7 @@ fn enum_format(fmt: VideoFormat, modifiers: &[u64], size: (u32, u32), max_fps: u
     serialize(object)
 }
 
-fn buffers_param() -> Vec<u8> {
+fn buffers_param(shm: bool) -> Vec<u8> {
     serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),
@@ -117,7 +120,7 @@ fn buffers_param() -> Vec<u8> {
                 spa::sys::SPA_PARAM_BUFFERS_buffers,
                 Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Range { default: 4, min: 2, max: 16 }))),
             ),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_dataType, Value::Int(1 << spa::sys::SPA_DATA_DmaBuf)),
+            Property::new(spa::sys::SPA_PARAM_BUFFERS_dataType, Value::Int(if shm { (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr) } else { 1 << spa::sys::SPA_DATA_DmaBuf })),
         ],
     })
 }
@@ -151,20 +154,32 @@ struct UserData<F> {
 /// or the stream errors out.
 pub fn run<F>(
     node_id: u32,
+    remote: Option<std::os::fd::OwnedFd>,
     formats: &[(u32, Vec<u64>)],
     size: (u32, u32),
+    repeat_static: bool,
     max_fps: u32,
     hdr: bool,
     ctl: pw::channel::Receiver<Control>,
     on_event: F,
 ) -> Result<()>
 where
-    F: FnMut(Event<'_>) + 'static,
+    F: for<'a> FnMut(Event<'a>) + 'static,
 {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let core = context.connect_rc(None).context("connect to PipeWire")?;
+    let shm = remote.is_some();
+    let core = match remote { Some(fd) => context.connect_fd_rc(fd, None), None => context.connect_rc(None) }
+        .context("connect to PipeWire")?;
+    let on_event = Rc::new(RefCell::new(on_event));
+    let callback = on_event.clone();
+    let _timer = if repeat_static {
+        let timer = mainloop.loop_().add_timer(move |_| (callback.borrow_mut())(Event::Idle));
+        let interval = Some(std::time::Duration::from_millis(250));
+        timer.update_timer(interval, interval).into_result()?;
+        Some(timer)
+    } else { None };
 
     let stream = pw::stream::StreamRc::new(
         core,
@@ -182,7 +197,7 @@ where
     });
 
     let data = UserData {
-        on_event,
+        on_event: move |ev: Event<'_>| (on_event.borrow_mut())(ev),
         desc: DmabufDesc { width: size.0, height: size.1, drm_format: 0, modifier: 0, planes: vec![] },
         warned_shm: false,
         logged_timestamp: None,
@@ -197,7 +212,7 @@ where
                 ml_err.quit();
             }
         })
-        .param_changed(|stream, ud, id, param| {
+        .param_changed(move |stream, ud, id, param| {
             let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
@@ -232,7 +247,7 @@ where
                     && info.transfer_function()==spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084
                     && info.color_primaries()==spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
             });
-            let b = buffers_param();
+            let b = buffers_param(shm);
             let h = header_param();
             let cursor = cursor_param();
             let mut params = [Pod::from_bytes(&b).unwrap(), Pod::from_bytes(&h).unwrap(), Pod::from_bytes(&cursor).unwrap()];
@@ -243,7 +258,7 @@ where
         .remove_buffer(|_, ud, buf| {
             (ud.on_event)(Event::BufferRemoved(unsafe { (*buf).buffer } as usize));
         })
-        .process(|stream, ud| unsafe {
+        .process(move |stream, ud| unsafe {
             // Drain to the newest buffer; return stale ones immediately.
             let mut newest: *mut pw::sys::pw_buffer = std::ptr::null_mut();
             loop {
@@ -271,25 +286,44 @@ where
                 }
             }
             let n = (*sbuf).n_datas as usize;
-            let datas = std::slice::from_raw_parts((*sbuf).datas, n);
-            if n == 0 || datas[0].type_ != spa::sys::SPA_DATA_DmaBuf {
-                if !ud.warned_shm {
-                    tracing::warn!("received non-DMA-BUF buffer (type {}); skipping", datas.first().map_or(0, |d| d.type_));
-                    ud.warned_shm = true;
-                }
-                stream.queue_raw_buffer(newest);
-                return;
-            }
-            let chunk = &*datas[0].chunk;
+            let datas = if n > 0 && !(*sbuf).datas.is_null() { std::slice::from_raw_parts((*sbuf).datas, n) } else { &[] };
+            let Some(first) = datas.first().filter(|d| !d.chunk.is_null()) else {
+                stream.queue_raw_buffer(newest); return;
+            };
+            let chunk = &*first.chunk;
             if chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 || chunk.size == 0 {
                 stream.queue_raw_buffer(newest);
                 return;
             }
             ud.desc.planes.clear();
-            for d in datas {
-                let c = &*d.chunk;
-                ud.desc.planes.push(DmabufPlane { fd: d.fd as i32, offset: c.offset, stride: c.stride as u32 });
-            }
+            let mapped = if shm {
+                if !matches!(first.type_, spa::sys::SPA_DATA_MemFd | spa::sys::SPA_DATA_MemPtr)
+                    || first.data.is_null() || chunk.stride <= 0 || first.maxsize > 256 * 1024 * 1024 {
+                    stream.queue_raw_buffer(newest); return;
+                }
+                let start = chunk.offset as usize;
+                let length = chunk.size as usize;
+                let stride = chunk.stride as usize;
+                let width = ud.desc.width as usize * 4;
+                let needed = (ud.desc.height as usize).saturating_sub(1).saturating_mul(stride).saturating_add(width);
+                if stride < width || needed > length || start.saturating_add(length) > first.maxsize as usize {
+                    stream.queue_raw_buffer(newest); return;
+                }
+                Some((std::slice::from_raw_parts((first.data as *const u8).add(start), needed), stride))
+            } else {
+                if datas.len() > 4 || datas.iter().any(|d| d.type_ != spa::sys::SPA_DATA_DmaBuf || d.chunk.is_null()) {
+                    if !ud.warned_shm {
+                        tracing::warn!("received unsupported DMA-BUF layout; skipping");
+                        ud.warned_shm = true;
+                    }
+                    stream.queue_raw_buffer(newest); return;
+                }
+                for d in datas {
+                    let c = &*d.chunk;
+                    ud.desc.planes.push(DmabufPlane { fd: d.fd as i32, offset: c.offset, stride: c.stride as u32 });
+                }
+                None
+            };
             let mut pts_ns = 0;
             let metas = if (*sbuf).metas.is_null() { &[][..] }
                 else { std::slice::from_raw_parts((*sbuf).metas, (*sbuf).n_metas as usize) };
@@ -308,7 +342,7 @@ where
                 tracing::info!("capture timestamp: {}", if from_header { "spa_meta_header.pts" } else { "receive time approximation (source supplied no header)" });
                 ud.logged_timestamp = Some(from_header);
             }
-            (ud.on_event)(Event::Frame(Frame { desc: &ud.desc, buffer_key: sbuf as usize, pts_ns }));
+            (ud.on_event)(Event::Frame(Frame { desc: &ud.desc, buffer_key: sbuf as usize, pts_ns, shm: mapped }));
             stream.queue_raw_buffer(newest);
         })
         .register()?;
@@ -318,7 +352,7 @@ where
     let pods: Vec<Vec<u8>> = preferred.into_iter()
         .filter_map(|f| {
             let drm = spa_to_drm(f)?;
-            let mods = &formats.iter().find(|(d, _)| *d == drm)?.1;
+            let mods: &[u64] = if shm { &[] } else { &formats.iter().find(|(d, _)| *d == drm)?.1 };
             Some(enum_format(f, mods, size, max_fps, hdr))
         })
         .collect();
@@ -326,7 +360,7 @@ where
     stream.connect(
         spa::utils::Direction::Input,
         Some(node_id),
-        pw::stream::StreamFlags::AUTOCONNECT,
+        pw::stream::StreamFlags::AUTOCONNECT | if shm { pw::stream::StreamFlags::MAP_BUFFERS } else { pw::stream::StreamFlags::empty() },
         &mut params,
     )?;
     mainloop.run();

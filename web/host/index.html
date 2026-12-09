@@ -58,6 +58,9 @@
     <form class="row" id="pairform">
       <input id="pin" class="pin" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="0000" aria-label="PIN">
       <button class="primary">Pair</button>
+      <label><input id="remember" type="checkbox" checked> Remember device</label>
+      <label id="guest-chat-label" hidden><input id="guest-chat" type="checkbox"> Allow chat for this visit</label>
+      <button id="deny" type="button">Deny</button>
       <span id="pairmsg" class="muted"></span>
     </form>
   </section>
@@ -65,13 +68,37 @@
   <section>
     <h2>Status</h2>
     <p id="state"><span class="dot"></span>Idle — waiting for a client.</p>
+    <div class="row"><button id="sharing">Pause sharing</button><button id="disconnect" hidden>Disconnect viewer</button></div>
     <div class="stat" id="stats" hidden></div>
   </section>
 
   <section>
     <h2>Paired devices</h2>
-    <table><thead><tr><th>Name</th><th>Paired</th><th>Fingerprint</th><th></th></tr></thead><tbody id="clients"></tbody></table>
-    <p class="muted" id="noclients" hidden>No devices paired yet. Open Streetlight on your Pi or iPad to start.</p>
+    <table><thead><tr><th>Name</th><th>Paired</th><th>Fingerprint</th><th>Permissions</th><th></th></tr></thead><tbody id="clients"></tbody></table>
+    <p class="muted" id="noclients" hidden>No devices paired yet. Open a Streetlight viewer to start.</p>
+  </section>
+
+  <section id="session-chat" hidden>
+    <details id="chat-details">
+      <summary>Session chat</summary>
+      <div id="chat-log" role="log" aria-label="Session messages" style="white-space:pre-wrap;overflow:auto;max-height:16em"></div>
+      <form id="chat-form" class="row">
+        <input id="chat-text" aria-label="Message to viewer" maxlength="2048" autocomplete="off" placeholder="Message to viewer">
+        <button id="chat-send" class="primary">Send</button>
+        <button id="chat-end" type="button">End chat</button>
+      </form>
+      <span id="chat-note" class="muted" role="status"></span>
+    </details>
+  </section>
+
+  <section id="session-files" hidden>
+    <details id="files-details">
+      <summary>Session files</summary>
+      <p class="muted">Only items you explicitly select are shared. Remote input pauses while the local picker is open.</p>
+      <div id="file-actions" class="row"></div>
+      <div id="file-transfers"></div>
+      <p id="file-note" class="muted" role="status"></p>
+    </details>
   </section>
 
   <section>
@@ -122,20 +149,184 @@ async function api(path, opts = {}) {
 function text(el, s) { el.textContent = s; return el; }
 function td(content) { const c = document.createElement("td"); content instanceof Node ? c.append(content) : (c.textContent = content); return c; }
 
+let pendingOwner = null, isSharing = true, devicesVersion = "";
+let files = {room:null};
+const fileMessages = {
+  Cancelled:"Selection or transfer cancelled.", Denied:"This file grant is no longer available.",
+  DestinationExists:"That name already exists. Choose another folder or save a copy.",
+  NotFound:"That offer is no longer available.", NotReady:"That request is no longer awaiting approval.",
+  Busy:"A local file action or transfer is already in progress.",
+  InvalidManifest:"This item has an unsupported name or link.", TooLarge:"This item exceeds the transfer limits.",
+  SourceChanged:"The selected item changed. Offer it again.",
+  PickerUnavailable:"The desktop file picker is unavailable. Use the local streetlight-host files command."
+};
+function setFileRoom(room) {
+  if (room === files.room) return;
+  files = {room, snapshot:null, busy:false, polling:false, collision:null, rendered:""};
+  $("session-files").hidden = !room;
+  $("files-details").open = false;
+  $("file-actions").replaceChildren();
+  $("file-transfers").replaceChildren();
+  text($("file-note"), "");
+}
+function renderFiles() {
+  const s = files.snapshot;
+  if (!s) return;
+  // Unchanged polls must not replace buttons or take keyboard focus away.
+  const revision = JSON.stringify([s, files.busy, files.collision]);
+  if (files.rendered === revision) return;
+  files.rendered = revision;
+  const focusKey = document.activeElement?.dataset.fileAction;
+  const button = (label, action) => {
+    const b = text(document.createElement("button"), label);
+    b.dataset.fileAction = JSON.stringify(action);
+    b.disabled = files.busy;
+    b.onclick = () => void fileAction(action);
+    return b;
+  };
+  const actions = [];
+  const active = t => t && (t.phase === "Pending" || t.phase === "Ready");
+  if (s.send_allowed && !active(s.outgoing)) {
+    actions.push(button("Offer file…", {action:"offer-file"}), button("Offer folder…", {action:"offer-folder"}));
+  }
+  const transfers = [];
+  for (const [incoming, t] of [[true, s.incoming], [false, s.outgoing]]) {
+    if (!t) continue;
+    const row = document.createElement("p"); row.className = "row";
+    row.append(text(document.createElement("b"), `${incoming ? "Incoming" : "Offered"} · ${t.manifest.name}`));
+    const phase = t.phase === "Pending" ? "Waiting for approval" : t.phase === "Ready" ? "Approved" : t.phase === "Complete" ? "Complete" : (fileMessages[t.phase?.Failed] || "Transfer failed.");
+    row.append(text(document.createElement("span"), phase));
+    if (t.phase === "Ready" && t.total > 0) {
+      const progress = document.createElement("progress"); progress.max = t.total; progress.value = t.done;
+      progress.setAttribute("aria-label", incoming ? "Incoming transfer progress" : "Outgoing transfer progress");
+      row.append(progress);
+    }
+    if (incoming && t.phase === "Pending") {
+      row.append(button("Choose destination…", {action:"approve", id:t.id}));
+      if (files.collision === t.id) {
+        let name = "Copy of ";
+        for (const ch of t.manifest.name) { if (new TextEncoder().encode(name + ch).length > 255) break; name += ch; }
+        row.append(button("Save a copy…", {action:"approve", id:t.id, name:name.trimEnd().replace(/[. ]+$/, "")}));
+      }
+    }
+    if (active(t)) row.append(button(incoming && t.phase === "Pending" ? "Decline" : "Cancel", {action:"cancel", id:t.id, incoming}));
+    transfers.push(row);
+  }
+  if (s.receive_allowed && !s.incoming) transfers.push(text(document.createElement("p"), "No incoming request."));
+  $("file-actions").replaceChildren(...actions);
+  $("file-transfers").replaceChildren(...transfers);
+  if (focusKey) {
+    const replacement = [...$("session-files").querySelectorAll("[data-file-action]")]
+      .find(button => button.dataset.fileAction === focusKey && !button.disabled);
+    replacement?.focus({preventScroll:true});
+  }
+}
+async function fileAction(command) {
+  const current = files;
+  const poll = command.action === "status";
+  if (!current.room || current.busy || (poll && current.polling)) return;
+  if (poll) current.polling = true;
+  else {
+    current.busy = true;
+    text($("file-note"), command.action === "cancel" ? "" : "Choose on this desktop. Viewer input pauses while the picker is open.");
+    renderFiles();
+  }
+  try {
+    const result = await api("/api/files", {method:"POST", body:JSON.stringify({...command, room:current.room})});
+    if (files !== current) return;
+    if (result.status && (!poll || !current.busy)) current.snapshot = result.status;
+    if (!poll) {
+      current.collision = result.error === "DestinationExists" ? command.id : null;
+      text($("file-note"), result.error ? (fileMessages[result.error] || "The transfer did not complete.") : "");
+    }
+  } catch {
+    if (!poll && files === current) text($("file-note"), "File exchange is unavailable.");
+  } finally {
+    if (poll) current.polling = false;
+    else current.busy = false;
+    if (files === current) renderFiles();
+  }
+}
+let chatRoom = null, chatSince = 0, pollingChat = false, sendingChat = false;
+function setChatRoom(room) {
+  if (room === chatRoom) return;
+  chatRoom = room;
+  chatSince = 0;
+  $("session-chat").hidden = !room;
+  $("chat-details").open = false;
+  $("chat-log").replaceChildren();
+  $("chat-text").value = "";
+  text($("chat-note"), "");
+}
+async function chatAction(action) {
+  const room = chatRoom;
+  const polling = action.Since !== undefined;
+  if (!room || (polling ? pollingChat : sendingChat)) return;
+  if (polling) pollingChat = true;
+  else {
+    sendingChat = true;
+    $("chat-send").disabled = $("chat-end").disabled = true;
+  }
+  try {
+    const reply = await api("/api/chat", {method:"POST", body:JSON.stringify({room, action})});
+    if (chatRoom !== room) return;
+    if (reply.Page) {
+      const log = $("chat-log");
+      const atEnd = log.scrollHeight - log.scrollTop <= log.clientHeight + 16;
+      for (const message of reply.Page) {
+        if (message.id <= chatSince) continue;
+        chatSince = message.id;
+        const line = document.createElement("p");
+        line.append(text(document.createElement("strong"), message.author === "Host" ? "You " : "Viewer "),
+                    document.createTextNode(message.text));
+        log.append(line);
+      }
+      while (log.children.length > 48) log.firstChild.remove();
+      if (atEnd) log.scrollTop = log.scrollHeight;
+    } else if (reply.Posted) {
+      if ($("chat-text").value === action.Post) $("chat-text").value = "";
+      text($("chat-note"), "");
+    } else if (reply === "Closed" || reply === "Denied") {
+      setChatRoom(null);
+    } else {
+      text($("chat-note"), reply === "RateLimited" ? "Wait before sending another message." : "Use plain text of up to 2 KiB.");
+    }
+  } catch {
+    if (chatRoom === room) text($("chat-note"), "Chat is unavailable.");
+  } finally {
+    if (polling) pollingChat = false;
+    else {
+      sendingChat = false;
+      $("chat-send").disabled = $("chat-end").disabled = false;
+    }
+  }
+}
 async function refresh() {
   let s;
   try { s = await api("/api/status"); } catch { return; }
   text($("title"), s.host_name); text($("ver"), "v" + s.version); text($("fp"), s.host_fingerprint);
 
   const pending = s.pending;
-  if (pending && $("pairbox").hidden) { $("pin").value = ""; setTimeout(() => $("pin").focus(), 0); }
+  if (pending && pending.owner !== pendingOwner) {
+    $("pin").value = ""; $("remember").checked = true; $("guest-chat").checked = false;
+    $("guest-chat-label").hidden = true;
+    setTimeout(() => $("pin").focus(), 0);
+  }
+  pendingOwner = pending?.owner ?? null;
   $("pairbox").hidden = !pending;
   if (pending) text($("pairname"), pending.client_name);
 
   const st = s.status;
+  setFileRoom(st.files_room ?? null);
+  if (files.room && $("files-details").open) void fileAction({action:"status"});
+  setChatRoom(st.chat_room ?? null);
+  if (chatRoom && $("chat-details").open) void chatAction({Since:chatSince});
   $("state").innerHTML = "";
   const dot = document.createElement("span"); dot.className = "dot" + (st.streaming ? " on" : "");
-  $("state").append(dot, st.streaming ? `Streaming to ${st.client}` : "Idle — waiting for a client.");
+  isSharing = s.sharing !== false;
+  $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
+  $("sharing").textContent = isSharing ? "Pause sharing" : "Resume sharing";
+  $("disconnect").hidden = !st.streaming;
   $("stats").hidden = !st.streaming;
   if (st.streaming) {
     const fb = st.last_feedback || {};
@@ -150,22 +341,55 @@ async function refresh() {
   }
 
   $("noclients").hidden = s.clients.length > 0;
+  const nextVersion = JSON.stringify([s.clients, s.clipboard_available, s.files_available]);
+  if (devicesVersion === nextVersion) return;
+  devicesVersion = nextVersion;
   $("clients").replaceChildren(...s.clients.map(c => {
     const tr = document.createElement("tr");
     const b = document.createElement("button"); b.className = "danger"; b.textContent = "Unpair";
     b.onclick = async () => { if (confirm(`Unpair ${c.name}?`)) { await api("/api/clients/" + c.fingerprint, { method: "DELETE" }); refresh(); } };
     const code = document.createElement("code"); code.textContent = c.fingerprint.slice(0, 16) + "…";
-    tr.append(td(c.name), td(new Date(c.paired_at * 1000).toLocaleDateString()), td(code), td(b));
+    const rules = c.permissions || {view:true, control:true, audio:true};
+    const policy = document.createElement("div"); policy.className = "row";
+    const grants = [["view", "View"], ["control", "Control"], ["audio", "Audio"], ["chat", "Chat"]];
+    if (s.clipboard_available) grants.push(["clipboard_read", "Read host clipboard"], ["clipboard_write", "Write host clipboard"]);
+    if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
+    for (const [key, name] of grants) {
+      const label = document.createElement("label"), input = document.createElement("input");
+      input.type = "checkbox"; input.checked = !!rules[key]; input.disabled = key !== "view" && !rules.view;
+      input.onchange = async () => {
+        const next = {...rules, [key]:input.checked};
+        await api("/api/clients/" + c.fingerprint, { method: "PUT", body: JSON.stringify(next) });
+        refresh();
+      };
+      label.append(input, name); policy.append(label);
+    }
+    tr.append(td(c.name), td(new Date(c.paired_at * 1000).toLocaleDateString()), td(code), td(policy), td(b));
     return tr;
   }));
 }
 
 $("pairform").onsubmit = async e => {
   e.preventDefault();
-  const r = await api("/api/pair", { method: "POST", body: JSON.stringify({ pin: $("pin").value }) });
+  const r = await api("/api/pair", { method: "POST", body: JSON.stringify({
+    pin: $("pin").value, owner:pendingOwner, remember:$("remember").checked, guest_chat:$("guest-chat").checked
+  }) });
   text($("pairmsg"), r.ok ? "Sent — check the device." : "No pairing request waiting.");
   setTimeout(refresh, 600);
 };
+$("remember").onchange = () => { $("guest-chat-label").hidden = $("remember").checked; };
+$("chat-details").ontoggle = () => { if ($("chat-details").open) void chatAction({Since:chatSince}); };
+$("chat-form").onsubmit = e => {
+  e.preventDefault();
+  const value = $("chat-text").value;
+  if (value.trim() && new TextEncoder().encode(value).length <= 2048) void chatAction({Post:value});
+  else text($("chat-note"), "Use plain text of up to 2 KiB.");
+};
+$("chat-end").onclick = () => { void chatAction("End"); };
+$("files-details").ontoggle = () => { if ($("files-details").open) void fileAction({action:"status"}); };
+$("deny").onclick = async () => { if (pendingOwner !== null) await api("/api/pair", { method:"POST", body:JSON.stringify({owner:pendingOwner}) }); refresh(); };
+$("sharing").onclick = async () => { await api("/api/sharing", {method:"POST", body:JSON.stringify({enabled:!isSharing})}); refresh(); };
+$("disconnect").onclick = async () => { await api("/api/viewer/disconnect", {method:"POST"}); refresh(); };
 
 function renderApps() {
   $("apps").replaceChildren(...settings.apps.map((a, i) => {

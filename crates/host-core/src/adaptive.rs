@@ -24,6 +24,7 @@ const RTT_QUEUE_US: u32 = 15_000;
 
 pub struct Controller {
     ceiling: u32,
+    initial_ceiling: u32,
     current: u32,
     previous: Option<Feedback>,
     window_start: Instant,
@@ -47,6 +48,7 @@ impl Controller {
     pub fn new(ceiling: u32, now: Instant) -> Self {
         Self {
             ceiling,
+            initial_ceiling: ceiling,
             current: ceiling,
             previous: None,
             window_start: now,
@@ -66,7 +68,8 @@ impl Controller {
     }
 
     pub fn set(&mut self, kbps: u32, now: Instant) -> u32 {
-        self.current = kbps.clamp(self.floor(), self.ceiling);
+        self.ceiling = kbps.clamp(1_000, self.initial_ceiling.max(1_000));
+        self.current = self.ceiling;
         self.last_change = now;
         self.clean_since = now;
         self.current
@@ -204,7 +207,9 @@ mod tests {
         }
         assert_eq!(c.observe(fb(300, 6, 5000), secs(now, 5)), Some(28_050));
         assert_eq!(c.set(100_000, now), 30_000);
-        assert_eq!(c.set(1, now), 6000);
+        assert_eq!(c.set(4_000, now), 4_000);
+        assert_eq!(c.observe(fb(360, 6, 5000), secs(now, 6)), None);
+        assert_eq!(c.set(100_000, now), 30_000);
     }
 
     #[test]

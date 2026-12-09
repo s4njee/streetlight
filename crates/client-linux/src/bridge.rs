@@ -27,6 +27,7 @@ struct Ui {
     session: Option<Session>,
     starting: bool,
     start_generation: u64,
+    connect_generation: u64,
 }
 
 thread_local! {
@@ -67,7 +68,7 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
         let _ = &v2;
         end_stream(Some("returned to menu".into()));
     }));
-    UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0 }));
+    UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0 }));
 
     window.connect_close_request(|_| {
         end_stream(None);
@@ -137,7 +138,15 @@ fn handle(msg: Value) {
     let err = |e: anyhow::Error| format!("{e:#}");
     match cmd.as_str() {
         "discover" => background(id, || Ok(json!(core::discovery::browse(Duration::from_millis(1500))))),
+        "desktopFeatures" => resolve(id, Ok(json!(true))),
         "knownHosts" => resolve(id, Ok(json!(core::store::KnownHosts::load(&crate::data_dir()).hosts))),
+        "editHost" => {
+            let dir = crate::data_dir();
+            let mut k = core::store::KnownHosts::load(&dir);
+            if k.edit(args["fingerprint"].as_str().unwrap_or_default(), args["name"].as_str().unwrap_or_default(), args["address"].as_str().unwrap_or_default()) {
+                resolve(id, k.save(&dir).map(|_| Value::Null).map_err(|e| e.to_string()));
+            } else { resolve(id, Err("invalid saved name or address".into())); }
+        }
         "forgetHost" => {
             let mut k = core::store::KnownHosts::load(&crate::data_dir());
             k.remove(args["fingerprint"].as_str().unwrap_or(""));
@@ -145,20 +154,31 @@ fn handle(msg: Value) {
         }
         "connect" => {
             let host = args["host"].as_str().unwrap_or("").to_string();
+            let expected = args["expected"].as_str().map(str::to_owned);
+            let generation = UI.with(|u| { let mut u = u.borrow_mut(); let u = u.as_mut().unwrap(); u.connect_generation += 1; u.connect_generation });
             std::thread::spawn(move || {
-                let r = Client::connect(ConnectOptions { host, client_name: crate::hostname(), data_dir: crate::data_dir(), caps: crate::caps() });
-                glib::idle_add_once(move || match r {
-                    Ok((c, w)) => {
-                        UI.with(|u| u.borrow_mut().as_mut().unwrap().client = Some(Arc::new(c)));
-                        resolve(id, Ok(json!({ "host_name": w.host_name, "paired": w.paired, "host_fingerprint": w.host_fingerprint })));
+                let r = Client::connect_pinned(ConnectOptions { host, client_name: crate::hostname(), data_dir: crate::data_dir(), caps: crate::caps() }, expected.as_deref());
+                glib::idle_add_once(move || {
+                    if !UI.with(|u| u.borrow().as_ref().is_some_and(|u| u.connect_generation == generation)) {
+                        if let Ok((c, _)) = r { c.disconnect(); }
+                        return resolve(id, Err("connection cancelled".into()));
                     }
-                    Err(e) => resolve(id, Err(err(e))),
+                    match r {
+                        Ok((c, w)) => {
+                            UI.with(|u| u.borrow_mut().as_mut().unwrap().client = Some(Arc::new(c)));
+                            resolve(id, Ok(json!({ "host_name": w.host_name, "paired": w.paired, "host_fingerprint": w.host_fingerprint, "capabilities": w.capabilities })));
+                        }
+                        Err(e) => resolve(id, Err(err(e))),
+                    }
                 });
             });
         }
         "disconnect" => {
             end_stream(None);
-            UI.with(|u| u.borrow_mut().as_mut().unwrap().client = None);
+            UI.with(|u| {
+                let mut u = u.borrow_mut(); let u = u.as_mut().unwrap(); u.connect_generation += 1;
+                if let Some(c) = u.client.take() { c.disconnect(); }
+            });
             resolve(id, Ok(Value::Null));
         }
         "pair" => {
@@ -179,7 +199,22 @@ fn handle(msg: Value) {
             let r = serde_json::from_value::<Settings>(args).map_err(|e| e.to_string()).and_then(|s| s.save().map_err(|e| e.to_string()));
             resolve(id, r.map(|_| Value::Null));
         }
-        "start" => start_stream(id, args["app"].as_str().map(String::from)),
+        "displays" => {
+            let Some(client) = client() else { return resolve(id, Err("not connected".into())) };
+            std::thread::spawn(move || {
+                let result = client.displays().map(|d| json!(d)).map_err(|e| format!("{e:#}"));
+                glib::idle_add_once(move || resolve(id, result));
+            });
+        }
+        "start" => {
+            let target = if args["target"].is_null() { None } else {
+                match serde_json::from_value(args["target"].clone()) {
+                    Ok(target) => Some(target),
+                    Err(e) => return resolve(id, Err(format!("bad display target: {e}"))),
+                }
+            };
+            start_stream(id, args["app"].as_str().map(String::from), target, args["view_only"].as_bool().unwrap_or(false));
+        },
         "stop" => {
             end_stream(None);
             resolve(id, Ok(Value::Null));
@@ -193,7 +228,7 @@ fn handle(msg: Value) {
     }
 }
 
-fn start_stream(id: u64, app: Option<String>) {
+fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_core::DisplayTarget>, view_only: bool) {
     let state = UI.with(|u| {
         let mut u = u.borrow_mut();
         let u = u.as_mut().unwrap();
@@ -204,11 +239,15 @@ fn start_stream(id: u64, app: Option<String>) {
         Some((client, u.view.clone(), u.window.clone(), u.start_generation))
     });
     let Some((client, view, window, generation)) = state else { return resolve(id, Err("not connected or stream already starting".into())) };
-    let req = Settings::load().request(app, &Overrides::default(), crate::native_mode(&window));
+    let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() };
+    let app = if target.is_some() { None } else { app };
+    let req = client.compatible_request(Settings::load().request(app, &overrides, crate::native_mode(&window)), &crate::caps());
+    client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
     let (v, mb) = (view.clone(), mailbox.clone());
     let expected = client.clone();
-    session::start_async(client, req, mailbox, move || v.present(&mb), move |result| {
+    let relative = !matches!(target, Some(core::DisplayTarget::All));
+    session::start_async(client, req, target, mailbox, move || v.present(&mb), move |result| {
         let current = UI.with(|u| {
             let mut u = u.borrow_mut();
             let Some(u) = u.as_mut() else { return false };
@@ -220,10 +259,14 @@ fn start_stream(id: u64, app: Option<String>) {
             Ok(sess) => {
                 let color = UI.with(|u| u.borrow().as_ref().unwrap().view.set_stream_color(sess.info.color));
                 if let Err(e) = color { drop(sess); return resolve(id, Err(format!("{e:#}"))); }
-                let info = json!({ "width": sess.info.width, "height": sess.info.height, "fps": sess.info.fps, "codec": format!("{:?}", sess.info.codec) });
+                let permitted = !view_only && expected.permissions().is_none_or(|p| p.control);
+                let info = json!({ "width": sess.info.width, "height": sess.info.height, "fps": sess.info.fps, "codec": format!("{:?}", sess.info.codec),
+                    "permissions": expected.permissions(), "view_only": !permitted });
                 UI.with(|u| {
                     let mut u = u.borrow_mut();
                     let u = u.as_mut().unwrap();
+                    u.view.allow_relative_pointer(relative);
+                    u.view.set_input_enabled(permitted && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
                     u.view.attach(Some(expected), (sess.info.width, sess.info.height));
                     u.webview.set_visible(false);
                     u.session = Some(sess);
@@ -236,20 +279,22 @@ fn start_stream(id: u64, app: Option<String>) {
 }
 
 fn end_stream(reason: Option<String>) {
-    let had = UI.with(|u| {
+    let (had, can_reconnect) = UI.with(|u| {
         let mut u = u.borrow_mut();
         let u = u.as_mut().unwrap();
+        let can_reconnect = reason.is_some() && u.client.as_ref().is_some_and(|c| c.reconnectable());
         u.start_generation += 1;
         if u.starting { if let Some(c) = &u.client { c.request_stop(); } }
-        let had = u.session.take().is_some();
+        let had = u.session.is_some();
         if had {
             u.view.attach(None, (0, 0));
+            u.session.take();
             u.webview.set_visible(true);
             u.webview.grab_focus();
         }
-        had
+        (had, can_reconnect)
     });
     if had {
-        event("streamEnded", json!({ "reason": reason }));
+        event("streamEnded", json!({ "reason": reason, "reconnectable": can_reconnect }));
     }
 }

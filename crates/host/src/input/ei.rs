@@ -77,7 +77,7 @@ impl Translator {
                 // Other fingers: gamescope has no touch to give them to
                 _ => vec![],
             },
-            InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. } => vec![],
+            InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. } | InputEvent::Scoped { .. } => vec![],
         }
     }
 }

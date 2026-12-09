@@ -9,6 +9,29 @@ pub struct KnownHost {
     pub fingerprint: String,
     pub name: String,
     pub last_addr: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub preferred_addr: Option<String>,
+    #[serde(default)]
+    pub last_used: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editing_a_route_preserves_the_pin_and_signed_in_updates_keep_the_alias() {
+        let mut known: KnownHosts = serde_json::from_str(r#"{"hosts":[{"fingerprint":"fp","name":"Mac","last_addr":"10.0.0.1:47800"}]}"#).unwrap();
+        assert!(known.edit("fp", "Studio", "studio.local:48970"));
+        assert!(!known.edit("fp", "bad", "host name"));
+        known.insert("fp".into(), "Mac".into(), "10.0.0.8:48970".into());
+        let saved = known.get("fp").unwrap();
+        assert_eq!(saved.display_name.as_deref(), Some("Studio"));
+        assert_eq!(saved.preferred_addr.as_deref(), Some("studio.local:48970"));
+        assert_eq!(saved.last_addr, "10.0.0.8:48970");
+        assert!(saved.last_used > 0);
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -23,7 +46,20 @@ impl KnownHosts {
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("hosts.json"), serde_json::to_vec_pretty(self).unwrap())
+        use std::io::Write;
+        let temporary = dir.join(format!(".hosts-{:016x}.next", rand::random::<u64>()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let data = serde_json::to_vec_pretty(self)?;
+        let mut file = options.open(&temporary)?;
+        let result = file.write_all(&data).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&temporary, dir.join("hosts.json")));
+        if result.is_err() { let _ = std::fs::remove_file(temporary); }
+        result
     }
 
     pub fn get(&self, fp: &str) -> Option<&KnownHost> {
@@ -31,8 +67,21 @@ impl KnownHosts {
     }
 
     pub fn insert(&mut self, fingerprint: String, name: String, last_addr: String) {
+        let old = self.get(&fingerprint).cloned();
         self.hosts.retain(|h| h.fingerprint != fingerprint);
-        self.hosts.push(KnownHost { fingerprint, name, last_addr });
+        self.hosts.push(KnownHost { fingerprint, name, last_addr,
+            display_name: old.as_ref().and_then(|h| h.display_name.clone()), preferred_addr: old.and_then(|h| h.preferred_addr),
+            last_used: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() });
+    }
+
+    pub fn edit(&mut self, fp: &str, name: &str, endpoint: &str) -> bool {
+        let (name, endpoint) = (name.trim(), endpoint.trim());
+        if name.len() > 80 || endpoint.len() > 255 || name.chars().any(char::is_control)
+            || endpoint.chars().any(|c| c.is_control() || c.is_whitespace()) { return false; }
+        let Some(host) = self.hosts.iter_mut().find(|h| h.fingerprint == fp) else { return false; };
+        host.display_name = (!name.is_empty()).then(|| name.into());
+        host.preferred_addr = (!endpoint.is_empty()).then(|| endpoint.into());
+        true
     }
 
     pub fn remove(&mut self, fp: &str) {

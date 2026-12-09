@@ -21,6 +21,8 @@ pub struct OutputTarget {
     /// KWin output name, e.g. "Virtual-streetlight-ipad".
     pub name: String,
     pub map: Option<AbsMap>,
+    pub mirrored: bool,
+    pub regions: Vec<crate::capture::layout::Rect>,
     pub generation: u64,
     /// The stream's app is in gamescope, which can't see uinput keyboards and
     /// mice (they'd reach the desktop instead). Gamepads still use uinput.
@@ -273,6 +275,7 @@ impl Injector {
             }
             InputEvent::Touch { id, phase, x, y } => self.touch(id, phase, x, y)?,
             InputEvent::Gamepad(state) => self.gamepad(state)?,
+            InputEvent::Scoped { .. } => {},
             InputEvent::GamepadDisconnected { id } => {
                 self.pads.remove(&id);
             }

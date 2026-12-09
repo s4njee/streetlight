@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, c_void};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub mod ffi {
     #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
@@ -132,6 +132,75 @@ impl Display {
 
     pub fn sync(&self, s: VASurfaceID) -> Result<()> {
         check(unsafe { vaSyncSurface(self.0, s) }, "vaSyncSurface")
+    }
+}
+
+/// Portal-specific shared-memory upload into an owned RGB VA surface, which can
+/// also be re-encoded for a keyframe while the source desktop is static.
+pub struct RgbUpload {
+    dpy: Display,
+    pub surface: VASurfaceID,
+    image: VAImage,
+    width: u32,
+    height: u32,
+}
+
+impl RgbUpload {
+    pub fn new(dpy: Display, drm: u32, width: u32, height: u32) -> Result<Self> {
+        let (format, rt) = va_format(drm).context("unsupported portal pixel format")?;
+        anyhow::ensure!(rt == VA_RT_FORMAT_RGB32 && width > 0 && height > 0 && width <= 8192 && height <= 8192,
+            "portal frame is outside RGB capture limits");
+        let limit = unsafe { vaMaxNumImageFormats(dpy.0) };
+        anyhow::ensure!(limit > 0, "VA device does not offer image formats");
+        let mut formats = vec![VAImageFormat::default(); limit as usize];
+        let mut count = 0;
+        check(unsafe { vaQueryImageFormats(dpy.0, formats.as_mut_ptr(), &mut count) }, "vaQueryImageFormats")?;
+        let mut fmt = *formats.iter().take(count as usize).find(|f| f.fourcc == format)
+            .context("VA driver does not support the portal's RGB image format")?;
+        let mut image = VAImage::default();
+        check(unsafe { vaCreateImage(dpy.0, &mut fmt, width as i32, height as i32, &mut image) }, "vaCreateImage")?;
+        let mut pixel = VASurfaceAttrib {
+            type_: VASurfaceAttribType_VASurfaceAttribPixelFormat, flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VAGenericValue { type_: VAGenericValueType_VAGenericValueTypeInteger,
+                value: _VAGenericValue__bindgen_ty_1 { i: format as i32 } },
+        };
+        let mut surface = VA_INVALID_SURFACE;
+        if let Err(e) = check(unsafe { vaCreateSurfaces(dpy.0, rt, width, height, &mut surface, 1, &mut pixel, 1) },
+            "vaCreateSurfaces(portal RGB)") {
+            unsafe { vaDestroyImage(dpy.0, image.image_id) };
+            return Err(e);
+        }
+        Ok(Self { dpy, surface, image, width, height })
+    }
+
+    pub fn write(&self, bytes: &[u8], stride: usize) -> Result<()> {
+        let row = self.width as usize * 4;
+        let rows = self.height as usize;
+        let pitch = self.image.pitches[0] as usize;
+        let offset = self.image.offsets[0] as usize;
+        anyhow::ensure!(pitch >= row && stride >= row &&
+            (rows - 1) * stride + row <= bytes.len() &&
+            offset + (rows - 1) * pitch + row <= self.image.data_size as usize,
+            "bad shared-memory or VA image stride");
+        let mut data = std::ptr::null_mut();
+        check(unsafe { vaMapBuffer(self.dpy.0, self.image.buf, &mut data) }, "vaMapBuffer(portal RGB)")?;
+        if let Some(data) = std::ptr::NonNull::new(data.cast::<u8>()) {
+            for y in 0..rows {
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(y * stride), data.as_ptr().add(offset + y * pitch), row) };
+            }
+        }
+        check(unsafe { vaUnmapBuffer(self.dpy.0, self.image.buf) }, "vaUnmapBuffer(portal RGB)")?;
+        anyhow::ensure!(!data.is_null(), "VA returned a null mapped image");
+        check(unsafe { vaPutImage(self.dpy.0, self.surface, self.image.image_id, 0, 0,
+            self.width, self.height, 0, 0, self.width, self.height) }, "vaPutImage(portal RGB)")?;
+        self.dpy.sync(self.surface)
+    }
+}
+
+impl Drop for RgbUpload {
+    fn drop(&mut self) {
+        unsafe { vaDestroyImage(self.dpy.0, self.image.image_id); }
+        self.dpy.destroy_surface(self.surface);
     }
 }
 

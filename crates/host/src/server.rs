@@ -1,17 +1,22 @@
 //! QUIC control server: pairing, session lifecycle, input and feedback.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use streetlight_proto::control::{self, AppInfo, ClientMsg, Codec, ColorSpace, Feedback, HostMsg, InputEvent, StreamInfo, StreamRequest};
-use streetlight_proto::fec::FecConfig;
+use anyhow::{Context, Result};
+use streetlight_proto::control::{self, AppInfo, Codec, ColorSpace, DesktopCapabilities, DisplayList, DisplayTarget, DISPLAY_SELECTION, Feedback, InputEvent, Permissions, StreamInfo, StreamRequest};
 use streetlight_proto::net::{self, Identity};
-use streetlight_proto::pair::{self, PairSide};
-use tokio::sync::{oneshot, watch};
+use streetlight_proto::pair;
+use streetlight_proto::transfer::{self, Direction, FILE_TRANSFER};
+use streetlight_proto::control::{ChatAuthor, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest, SESSION_CHAT, TEXT_CLIPBOARD};
+use tokio::sync::watch;
+use streetlight_host_core::control::{self as hostwire, Host, Pairing, negotiate_codec};
+use streetlight_host_core::chat::{ChatRoom, LocalRequest as LocalChat};
+use streetlight_host_core::transfer::SessionFiles;
 
+use crate::capture::portal;
 use crate::capture::virtual_output::{CursorMode, Source};
 use crate::config::{Compositor, PairedClient, Settings, Trust};
 use crate::encode::EncoderConfig;
@@ -19,17 +24,14 @@ use crate::media::{MediaMsg, MediaServer, SessionKeys};
 use crate::video::{VideoConfig, VideoPipeline};
 use crate::{adaptive, audio, input};
 
-pub struct PendingPair {
-    pub client_name: String,
-    pub fingerprint: String,
-    pin_tx: Option<oneshot::Sender<String>>,
-    owner: u64,
-}
-
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Status {
     pub streaming: bool,
     pub client: Option<String>,
+    pub client_fingerprint: Option<String>,
+    pub permissions: Option<Permissions>,
+    pub chat_room: Option<String>,
+    pub files_room: Option<String>,
     /// Exact virtual-output name (without KWin’s Virtual- prefix), for diagnostics.
     pub output_name: Option<String>,
     pub width: u32,
@@ -62,18 +64,73 @@ pub struct AppState {
     pub identity: Identity,
     pub settings: Mutex<Settings>,
     pub trust: Mutex<Trust>,
-    pub pending: Mutex<Option<PendingPair>>,
+    pub pairing: Arc<Pairing>,
     pub status: Mutex<Status>,
     pub media: MediaServer,
     session: Mutex<Option<Session>>,
     session_gate: Mutex<()>,
-    pair_attempts: Mutex<HashMap<IpAddr, Instant>>,
     session_owner: Mutex<u64>,
     pub status_tx: watch::Sender<u64>,
     pub output_target: input::SharedTarget,
+    pub sharing: AtomicBool,
+    file_picker: AtomicBool,
+    input_delivery: tokio::sync::Mutex<InputDelivery>,
+    portal: Option<portal::Support>,
+    clipboard: Option<crate::clipboard::DesktopClipboard>,
+}
+
+#[derive(Default)]
+struct InputDelivery {
+    injector: Option<(u64, u64, input::Injector)>,
+    portal: Option<PortalHeld>,
+}
+
+struct PortalHeld {
+    owner: u64,
+    epoch: u64,
+    input: Arc<portal::RemoteInput>,
+    keys: BTreeSet<u16>,
+    buttons: Vec<control::MouseButton>,
+}
+
+impl PortalHeld {
+    fn record(&mut self, event: &InputEvent) {
+        match event {
+            InputEvent::Key { code, down: true } => { self.keys.insert(*code); }
+            InputEvent::Key { code, down: false } => { self.keys.remove(code); }
+            InputEvent::MouseButton { button, down: true } if !self.buttons.contains(button) => self.buttons.push(*button),
+            InputEvent::MouseButton { button, down: false } => self.buttons.retain(|b| b != button),
+            _ => {}
+        }
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        while let Some(code) = self.keys.first().copied() {
+            self.input.send(InputEvent::Key { code, down: false }).await?;
+            self.keys.remove(&code);
+        }
+        while let Some(button) = self.buttons.last().copied() {
+            self.input.send(InputEvent::MouseButton { button, down: false }).await?;
+            self.buttons.pop();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct LocalFilePicker(Arc<AppState>);
+
+impl Drop for LocalFilePicker {
+    fn drop(&mut self) {
+        self.0.file_picker.store(false, Ordering::Release);
+        self.0.notify();
+    }
 }
 
 struct Session {
+    control: bool,
+    chat: ChatRoom,
+    files: Arc<SessionFiles>,
+    fingerprint: String,
     app: Option<crate::app::RunningApp>,
     /// Moves the app's windows onto the stream's monitor; unloaded with
     /// the session
@@ -84,27 +141,39 @@ struct Session {
     adapt_enabled: bool,
     cursor_metadata: bool,
     cursor_epoch: u64,
+    scoped: bool,
+    _portal: Option<portal::Lease>,
 }
 
 impl AppState {
     pub fn new(identity: Identity, settings: Settings, media: MediaServer) -> Arc<Self> {
-        Self::with_trust(identity, settings, media, Trust::load())
+        Self::with_trust(identity, settings, media, Trust::load(), None)
     }
 
-    fn with_trust(identity: Identity, settings: Settings, media: MediaServer, trust: Trust) -> Arc<Self> {
+    pub fn new_portal(identity: Identity, settings: Settings, media: MediaServer, support: portal::Support) -> Arc<Self> {
+        Self::with_trust(identity, settings, media, Trust::load(), Some(support))
+    }
+
+    fn with_trust(identity: Identity, settings: Settings, media: MediaServer, trust: Trust, portal: Option<portal::Support>) -> Arc<Self> {
+        let status_tx = watch::channel(0).0;
+        let clipboard = if portal.is_none() { crate::clipboard::DesktopClipboard::probe() } else { None };
         Arc::new(Self {
             identity,
             settings: Mutex::new(settings),
             trust: Mutex::new(trust),
-            pending: Mutex::new(None),
+            pairing: Arc::new(Pairing::new(status_tx.clone())),
             status: Mutex::new(Status::default()),
             media,
             session: Mutex::new(None),
             session_gate: Mutex::new(()),
-            pair_attempts: Mutex::new(HashMap::new()),
             session_owner: Mutex::new(0),
-            status_tx: watch::channel(0).0,
+            status_tx,
             output_target: Default::default(),
+            portal,
+            clipboard,
+            sharing: AtomicBool::new(true), // The Linux host was explicitly started by the user.
+            file_picker: AtomicBool::new(false),
+            input_delivery: Default::default(),
         })
     }
 
@@ -112,13 +181,125 @@ impl AppState {
         self.status_tx.send_modify(|v| *v += 1);
     }
 
+    pub fn clipboard_available(&self) -> bool { self.clipboard.is_some() }
+
+    /// The desktop file picker is local consent, not a target for relayed input.
+    /// Drain any in-flight delivery and release held inputs before opening it.
+    pub(crate) async fn begin_file_picker(self: &Arc<Self>) -> std::result::Result<LocalFilePicker, transfer::Failure> {
+        use transfer::Failure;
+        self.file_picker.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Failure::Busy)?;
+        let picker = LocalFilePicker(self.clone());
+        let mut delivery = self.input_delivery.lock().await;
+        delivery.injector.take();
+        if let Some(portal) = delivery.portal.as_mut() {
+            let current_epoch = self.session.lock().unwrap().as_ref().map(|s| s.cursor_epoch);
+            // Stopping the capture also releases the portal's virtual inputs.
+            if current_epoch == Some(portal.epoch) {
+                tokio::time::timeout(Duration::from_secs(3), portal.release()).await
+                    .map_err(|_| Failure::Io)?.map_err(|_| Failure::Io)?;
+            }
+            delivery.portal = None;
+        }
+        Ok(picker)
+    }
+
+    pub fn host_chat(&self, request: LocalChat) -> ChatReply {
+        if !self.sharing_allowed() { return ChatReply::Denied; }
+        let mut session = self.session.lock().unwrap();
+        let Some(session) = session.as_mut() else { return ChatReply::Denied; };
+        let reply = session.chat.local(request);
+        if matches!(&reply, ChatReply::Closed) {
+            let mut status = self.status.lock().unwrap();
+            status.chat_room = None;
+            if let Some(permissions) = &mut status.permissions { permissions.chat = false; }
+        }
+        reply
+    }
+
+    /// Acquire a scoped handle, then release the session lock before a
+    /// picker or filesystem operation can wait.
+    pub fn host_files(&self, id: &str) -> Option<Arc<SessionFiles>> {
+        if !self.sharing_allowed() { return None; }
+        self.session.lock().unwrap().as_ref().and_then(|s| {
+            (s.files.id().as_deref() == Some(id)).then(|| s.files.clone())
+        })
+    }
+
+    pub fn host_file_room(&self) -> Option<String> {
+        if !self.sharing_allowed() { return None; }
+        self.session.lock().unwrap().as_ref().and_then(|s| s.files.id())
+    }
+
     /// Called by the web UI with the PIN the user typed.
     pub fn submit_pin(&self, pin: String) -> bool {
-        let mut p = self.pending.lock().unwrap();
-        match p.as_mut().and_then(|p| p.pin_tx.take()) {
-            Some(tx) => tx.send(pin).is_ok(),
-            None => false,
+        self.pairing.respond(None, Some(pin))
+    }
+
+    pub fn set_sharing(&self, enabled: bool) {
+        self.sharing.store(enabled, Ordering::Release);
+        if !enabled {
+            self.media.end();
+            self.pairing.disconnect_all(b"sharing paused on host");
+            self.stop_session(None);
         }
+        self.notify();
+    }
+
+    pub fn disconnect_viewer(&self) {
+        let fp = self.status.lock().unwrap().client_fingerprint.clone();
+        if let Some(fp) = fp { self.disconnect_peer(&fp, b"host disconnected this viewer"); }
+    }
+
+    fn disconnect_peer(&self, fp: &str, reason: &'static [u8]) {
+        if self.status.lock().unwrap().client_fingerprint.as_deref() == Some(fp) { self.media.end(); }
+        self.pairing.disconnect_peer(fp, reason);
+    }
+
+    pub fn set_device(&self, fp: &str, permissions: Option<Permissions>) -> Result<bool> {
+        let mut trust = self.trust.lock().unwrap();
+        let Some(index) = trust.clients.iter().position(|c| c.fingerprint == fp) else { return Ok(false); };
+        let mut next = trust.clone();
+        let previous = trust.clients[index].permissions;
+        let mut only_aux = None;
+        if let Some(p) = permissions {
+            let effective = p.supported().with_clipboard(p, self.clipboard_available());
+            if effective != previous && (Permissions {
+                chat: previous.chat, file_send: previous.file_send, file_receive: previous.file_receive, ..effective
+            }) == previous {
+                only_aux = Some(effective);
+            }
+            next.clients[index].permissions = effective;
+        } else { next.clients.remove(index); }
+        next.save()?;
+        *trust = next;
+        drop(trust);
+        {
+            let mut active = self.session.lock().unwrap();
+            if let Some(session) = active.as_mut().filter(|s| s.fingerprint == fp) {
+                if only_aux.is_none_or(|p| !p.chat) { session.chat.close(); }
+                if let Some(grants) = only_aux {
+                    for dir in [Direction::ToHost, Direction::ToViewer] {
+                        if !dir.allowed(grants) { session.files.revoke(dir); }
+                    }
+                } else { session.files.close(); }
+                let mut status = self.status.lock().unwrap();
+                if !session.chat.is_open() { status.chat_room = None; }
+                status.files_room = session.files.id();
+                if let Some(grants) = &mut status.permissions {
+                    grants.chat = session.chat.is_open();
+                    grants.file_send = session.files.allows(Direction::ToViewer);
+                    grants.file_receive = session.files.allows(Direction::ToHost);
+                }
+            }
+        }
+        // A chat-only revocation erases the room without affecting video.
+        // Enabling chat is negotiated on the next stream rather than silently
+        // opening a new room underneath an existing session.
+        if only_aux.is_none() {
+            self.disconnect_peer(fp, if permissions.is_some() { b"access changed" } else { b"access revoked" });
+        }
+        self.notify();
+        Ok(true)
     }
 
     fn stop_session(&self, owner: Option<u64>) {
@@ -132,8 +313,19 @@ impl AppState {
             return;
         }
         *o = 0;
-        let s = self.session.lock().unwrap().take();
+        let mut s = self.session.lock().unwrap().take();
+        if let Some(s) = &mut s { s.files.close(); s._portal.take(); }
         if s.is_some() {
+            // Mirrored physical outputs stay present after a stream ends. Invalidate
+            // the layout watcher along with the session instead of waiting for unplug.
+            let mut target = self.output_target.lock().unwrap();
+            target.generation += 1;
+            target.name.clear();
+            target.map = None;
+            target.mirrored = false;
+            target.gamescope = None;
+            target.regions.clear();
+            drop(target);
             self.media.end();
             drop(s);
             *self.status.lock().unwrap() = Status::default();
@@ -144,207 +336,136 @@ impl AppState {
 }
 
 pub async fn run(state: Arc<AppState>, port: u16) -> Result<()> {
-    let cfg = net::server_config(&state.identity)?;
-    let endpoint = match quinn::Endpoint::server(cfg.clone(), (std::net::Ipv6Addr::UNSPECIFIED, port).into()) {
-        Ok(e) => e,
-        Err(_) => quinn::Endpoint::server(cfg, (std::net::Ipv4Addr::UNSPECIFIED, port).into()).context("bind QUIC endpoint")?,
-    };
+    let endpoint = hostwire::bind(&state.identity, port)?;
     tracing::info!("control server on UDP {port}, host fingerprint {}", pair::fingerprint_hex(&state.identity.fingerprint()));
-    let mut next_id = 1u64;
-    while let Some(incoming) = endpoint.accept().await {
-        let state = state.clone();
-        let id = next_id;
-        next_id += 1;
-        tokio::spawn(async move {
-            let remote = incoming.remote_address();
-            match incoming.await {
-                Ok(conn) => {
-                    if let Err(e) = handle(state.clone(), conn, id).await {
-                        tracing::info!("{remote}: {e:#}");
-                    }
-                    state.stop_session(Some(id));
-                }
-                Err(e) => tracing::debug!("{remote}: handshake failed: {e}"),
-            }
-        });
-    }
+    hostwire::serve(state, endpoint).await;
     Ok(())
 }
 
-async fn handle(state: Arc<AppState>, conn: quinn::Connection, conn_id: u64) -> Result<()> {
-    let remote = conn.remote_address();
-    let fp = net::peer_fingerprint(&conn).context("client presented no certificate")?;
-    let fp_hex = pair::fingerprint_hex(&fp);
-    let (mut tx, mut rx) = conn.accept_bi().await?;
-
-    let Some(ClientMsg::Hello { name, caps }) = net::recv_msg(&mut rx).await? else { bail!("expected Hello") };
-    let mut paired = state.trust.lock().unwrap().is_trusted(&fp_hex);
-    tracing::info!("{remote}: '{name}' connected (paired: {paired}) caps {caps:?}");
-    let host_name = state.settings.lock().unwrap().host_name.clone();
-    net::send_msg(&mut tx, &HostMsg::Welcome { host_name, paired, host_version: env!("CARGO_PKG_VERSION").into() }).await?;
-
-    // Input + feedback run for the lifetime of the connection once paired.
-    let mut aux_started = false;
-
-    loop {
-        if paired && !aux_started {
-            aux_started = true;
-            tokio::spawn(input_task(conn.clone(), state.clone(), conn_id));
-            tokio::spawn(feedback_task(conn.clone(), state.clone(), conn_id));
-            tokio::spawn(cursor_task(conn.clone(),state.clone(),conn_id));
+impl Host for AppState {
+    fn identity(&self) -> &Identity { &self.identity }
+    fn name(&self) -> String { self.settings.lock().unwrap().host_name.clone() }
+    fn is_trusted(&self, fp: &str) -> bool { self.trust.lock().unwrap().is_trusted(fp) }
+    fn device_permissions(&self, fp: &str) -> Option<Permissions> {
+        self.trust.lock().unwrap().clients.iter().find(|client| client.fingerprint == fp).map(|c| c.permissions)
+    }
+    fn new_device_permissions(&self) -> Permissions { Permissions::legacy() }
+    fn sharing_allowed(&self) -> bool { self.sharing.load(Ordering::Acquire) }
+    fn capabilities(&self) -> DesktopCapabilities {
+        let node = self.settings.lock().unwrap().render_node.clone();
+        let codecs = crate::encode::Encoder::supported_codecs(&node, false).unwrap_or_default();
+        if let Some(portal) = self.portal {
+            DesktopCapabilities { codecs, mirror: true, keyboard_mouse: portal.keyboard_mouse, extensions: vec![SESSION_CHAT, FILE_TRANSFER], ..Default::default() }
+        } else {
+            let mut extensions = vec![DISPLAY_SELECTION, SESSION_CHAT, FILE_TRANSFER];
+            if self.clipboard_available() { extensions.push(TEXT_CLIPBOARD); }
+            DesktopCapabilities { codecs, mirror: true, virtual_display: true, keyboard_mouse: true,
+                touch: true, gamepad: true, audio: true, extensions }
         }
-        let Some(msg) = net::recv_msg::<ClientMsg>(&mut rx).await? else { return Ok(()) };
-        match msg {
-            ClientMsg::Ping { client_us } => {
-                net::send_msg(&mut tx, &HostMsg::Pong { client_us, host_us: streetlight_proto::now_us() }).await?;
-            }
-            ClientMsg::PairStart { client_name, spake } if !paired => {
-                paired = pair_flow(&state, &conn, &mut tx, &mut rx, PairRequest { owner: conn_id, client_name, spake, fingerprint: &fp, fingerprint_hex: &fp_hex }).await?;
-            }
-            _ if !paired => {
-                net::send_msg(&mut tx, &HostMsg::Error("not paired".into())).await?;
-            }
-            ClientMsg::ListApps => {
-                let apps = state.settings.lock().unwrap().apps.iter().map(|a| AppInfo { id: a.id.clone(), name: a.name.clone() }).collect();
-                net::send_msg(&mut tx, &HostMsg::Apps(apps)).await?;
-            }
-            ClientMsg::Start(req) => {
-                let st = state.clone();
-                let client = name.clone();
-                let fingerprint = fp_hex.clone();
-                let caps = caps.clone();
-                let r = tokio::task::spawn_blocking(move || start_session(&st, req, conn_id, client, &fingerprint, &caps)).await?;
-                match r {
-                    Ok(info) => net::send_msg(&mut tx, &HostMsg::StreamStarted(info)).await?,
-                    Err(e) => {
-                        tracing::error!("start failed: {e:#}");
-                        net::send_msg(&mut tx, &HostMsg::Error(format!("{e:#}"))).await?
-                    }
-                }
-            }
-            ClientMsg::Stop => {
-                let st = state.clone();
-                tokio::task::spawn_blocking(move || st.stop_session(Some(conn_id))).await?;
-                net::send_msg(&mut tx, &HostMsg::StreamStopped { reason: "client request".into() }).await?;
-            }
-            ClientMsg::RequestIdr => {
-                let owner = state.session_owner.lock().unwrap();
-                if *owner != conn_id { continue; }
-                if let Some(s) = state.session.lock().unwrap().as_ref() {
-                    state.media.record_idr_request();
-                    s.video.request_idr();
-                }
-            }
-            ClientMsg::SetBitrate { kbps } => {
-                let owner = state.session_owner.lock().unwrap();
-                if *owner == conn_id && let Some(s) = state.session.lock().unwrap().as_mut() {
-                    let target = s.adaptive.set(kbps, Instant::now());
-                    s.video.set_bitrate(target);
-                }
-            },
-            ClientMsg::Hello { .. } | ClientMsg::PairStart { .. } | ClientMsg::PairConfirm { .. } => {}
+    }
+    fn remember(&self, client: PairedClient) -> Result<()> {
+        let mut trust = self.trust.lock().unwrap();
+        let mut updated = trust.clone();
+        updated.clients.retain(|c| c.fingerprint != client.fingerprint);
+        updated.clients.push(client);
+        updated.save()?;
+        *trust = updated;
+        self.notify();
+        Ok(())
+    }
+    fn pairing(&self) -> &Pairing { &self.pairing }
+    fn clipboard(&self, owner: u64, fingerprint: &str, req: ClipboardRequest) -> ClipboardReply {
+        let Some(clipboard) = &self.clipboard else { return ClipboardReply::Unavailable };
+        // Keep the epoch and grant stable through the bounded local operation.
+        // Use the same lock ordering as teardown.
+        let active = self.session_owner.lock().unwrap();
+        if *active != owner || !self.sharing_allowed() { return ClipboardReply::Denied; }
+        let session = self.session.lock().unwrap();
+        if !session.as_ref().is_some_and(|s| s.cursor_epoch == req.epoch && s.fingerprint == fingerprint) {
+            return ClipboardReply::Denied;
+        }
+        let trust = self.trust.lock().unwrap();
+        if !trust.clients.iter().any(|c| c.fingerprint == fingerprint && req.action.allowed(c.permissions)) {
+            return ClipboardReply::Denied;
+        }
+        clipboard.exchange(req.action)
+    }
+    fn chat(&self, owner: u64, fingerprint: &str, guest_chat: bool, req: ChatRequest) -> ChatReply {
+        let active = self.session_owner.lock().unwrap();
+        if *active != owner || !self.sharing_allowed() { return ChatReply::Denied; }
+        let mut session = self.session.lock().unwrap();
+        let Some(session) = session.as_mut().filter(|s| s.cursor_epoch == req.epoch && s.fingerprint == fingerprint)
+            else { return ChatReply::Denied; };
+        let trust = self.trust.lock().unwrap();
+        if !guest_chat && !trust.clients.iter().any(|c| c.fingerprint == fingerprint && c.permissions.view && c.permissions.chat) {
+            return ChatReply::Denied;
+        }
+        session.chat.exchange(ChatAuthor::Viewer, req.action)
+    }
+    fn transfer(&self, owner: u64, fingerprint: &str, req: transfer::Request) -> transfer::Reply {
+        let dir = req.action.direction();
+        let room = {
+            let current = self.session_owner.lock().unwrap();
+            if *current != owner || !self.sharing_allowed() { return transfer::Reply::Failed(transfer::Failure::Denied); }
+            self.session.lock().unwrap().as_ref()
+                .filter(|s| s.cursor_epoch == req.epoch && s.fingerprint == fingerprint)
+                .map(|s| s.files.clone())
+        };
+        if !self.device_permissions(fingerprint).is_some_and(|p| dir.allowed(p)) {
+            return transfer::Reply::Failed(transfer::Failure::Denied);
+        }
+        room.map_or(transfer::Reply::Failed(transfer::Failure::Denied), |room| room.exchange(req.action))
+    }
+    fn active_access(&self, owner: u64) -> Option<Permissions> {
+        let current = self.session_owner.lock().unwrap();
+        if *current != owner || !self.sharing_allowed() { return None; }
+        self.status.lock().unwrap().permissions
+    }
+    fn apps(&self) -> Vec<AppInfo> {
+        if self.portal.is_some() { return vec![AppInfo { id: "desktop".into(), name: "Desktop · system display picker".into() }]; }
+        self.settings.lock().unwrap().apps.iter().map(|a| AppInfo { id: a.id.clone(), name: a.name.clone() }).collect()
+    }
+    fn start(&self, req: StreamRequest, owner: u64, client: String, fp: &str, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
+        let info = start_session(self, req, None, owner, client, fp, caps, access)?;
+        let granted = self.status.lock().unwrap().permissions.unwrap_or_default();
+        Ok((info, granted))
+    }
+    fn displays(&self) -> Result<DisplayList> { crate::capture::layout::inventory() }
+    fn start_display(&self, req: StreamRequest, target: DisplayTarget, owner: u64, client: String, fp: &str, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
+        anyhow::ensure!(!req.display.virtual_display && req.app.is_none(), "choose a mirrored display without app launch");
+        let info = start_session(self, req, Some(target), owner, client, fp, caps, access)?;
+        let granted = self.status.lock().unwrap().permissions.unwrap_or_default();
+        Ok((info, granted))
+    }
+    fn stop(&self, owner: u64) { self.stop_session(Some(owner)); }
+    fn request_idr(&self, id: u64) {
+        let owner = self.session_owner.lock().unwrap();
+        if *owner == id && let Some(s) = self.session.lock().unwrap().as_ref() {
+            self.media.record_idr_request();
+            s.video.request_idr();
+        }
+    }
+    fn set_bitrate(&self, id: u64, kbps: u32) {
+        let owner = self.session_owner.lock().unwrap();
+        if *owner == id && let Some(s) = self.session.lock().unwrap().as_mut() {
+            let target = s.adaptive.set(kbps, Instant::now());
+            s.video.set_bitrate(target);
+        }
+    }
+    fn feedback(&self, owner: u64, fb: Feedback) { on_feedback(self, owner, fb); }
+    fn spawn_platform_tasks(self: Arc<Self>, conn: quinn::Connection, owner: u64) {
+        if self.portal.is_some() {
+            tokio::spawn(portal_input_task(conn, self, owner));
+        } else {
+            tokio::spawn(input_task(conn.clone(), self.clone(), owner));
+            tokio::spawn(cursor_task(conn, self, owner));
         }
     }
 }
 
-fn reserve_pair(
-    pending: &mut Option<PendingPair>, recent: &mut HashMap<IpAddr, Instant>, now: Instant,
-    ip: IpAddr, owner: u64, client_name: String, fingerprint: String,
-) -> Result<oneshot::Receiver<String>, &'static str> {
-    if pending.is_some() { return Err("pairing in progress"); }
-    recent.retain(|_, last| now.saturating_duration_since(*last) < Duration::from_secs(5));
-    if recent.contains_key(&ip) { return Err("pairing rate limited; retry in 5 seconds"); }
-    recent.insert(ip, now);
-    let (pin_tx, pin_rx) = oneshot::channel();
-    *pending = Some(PendingPair { client_name, fingerprint, pin_tx: Some(pin_tx), owner });
-    Ok(pin_rx)
-}
-
-struct PendingGuard<'a> { state: &'a AppState, owner: u64 }
-impl Drop for PendingGuard<'_> {
-    fn drop(&mut self) {
-        let mut pending = self.state.pending.lock().unwrap();
-        if pending.as_ref().is_some_and(|p| p.owner == self.owner) {
-            *pending = None;
-            self.state.notify();
-        }
-    }
-}
-
-struct PairRequest<'a> {
-    owner: u64,
-    client_name: String,
-    spake: Vec<u8>,
-    fingerprint: &'a [u8; 32],
-    fingerprint_hex: &'a str,
-}
-
-async fn pair_flow(
-    state: &AppState,
-    conn: &quinn::Connection,
-    tx: &mut quinn::SendStream,
-    rx: &mut quinn::RecvStream,
-    request: PairRequest<'_>,
-) -> Result<bool> {
-    let PairRequest { owner, client_name, spake: spake_a, fingerprint: fp, fingerprint_hex: fp_hex } = request;
-    let reservation = {
-        let mut pending = state.pending.lock().unwrap();
-        let mut recent = state.pair_attempts.lock().unwrap();
-        reserve_pair(&mut pending, &mut recent, Instant::now(), conn.remote_address().ip().to_canonical(),
-            owner, client_name.clone(), fp_hex.into())
-    };
-    let pin_rx = match reservation {
-        Ok(rx) => rx,
-        Err(reason) => { net::send_msg(tx, &HostMsg::Error(reason.into())).await?; return Ok(false); }
-    };
-    let _pending_guard = PendingGuard { state, owner };
-    state.notify();
-    tracing::warn!("pairing request from '{client_name}': enter the PIN shown on the client at http://127.0.0.1:{}/ or run `streetlight-host pair <PIN>`", control::WEB_PORT);
-    net::send_msg(tx, &HostMsg::PairAwaitingPin).await?;
-
-    let pin = tokio::select! {
-        pin = tokio::time::timeout(Duration::from_secs(300), pin_rx) => pin,
-        _ = conn.closed() => return Ok(false),
-    };
-    let Ok(Ok(pin)) = pin else {
-        net::send_msg(tx, &HostMsg::PairResult { ok: false, mac: vec![] }).await?;
-        return Ok(false);
-    };
-    let (side, spake_b) = PairSide::host(&pin);
-    net::send_msg(tx, &HostMsg::PairSpake { spake: spake_b }).await?;
-    let key = side.finish(&spake_a);
-    let Some(ClientMsg::PairConfirm { mac }) = tokio::time::timeout(Duration::from_secs(10), net::recv_msg(rx)).await.context("pair confirmation timed out")?? else { bail!("expected PairConfirm") };
-    let host_fp = state.identity.fingerprint();
-    let ok = key.as_ref().is_some_and(|k| k.verify(pair::CLIENT_ID, fp, &host_fp, &mac));
-    let host_mac = match (&key, ok) {
-        (Some(k), true) => k.mac(pair::HOST_ID, fp, &host_fp),
-        _ => vec![],
-    };
-    if ok {
-        let mut t = state.trust.lock().unwrap();
-        t.clients.retain(|c| c.fingerprint != fp_hex);
-        t.clients.push(PairedClient {
-            name: client_name.clone(),
-            fingerprint: fp_hex.into(),
-            paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-        });
-        t.save()?;
-        tracing::info!("paired with '{client_name}'");
-    } else {
-        tracing::warn!("pairing with '{client_name}' failed (wrong PIN?)");
-    }
-    net::send_msg(tx, &HostMsg::PairResult { ok, mac: host_mac }).await?;
-    Ok(ok)
-}
-
-fn negotiate_codec(requested: Codec, client: &[Codec], host: &[Codec]) -> Result<Codec> {
-    let candidates = if requested == Codec::Auto { vec![Codec::Av1, Codec::Hevc, Codec::H264] } else { vec![requested] };
-    candidates.into_iter().find(|codec| client.contains(codec) && host.contains(codec))
-        .context("no shared hardware codec (requested codec must be supported by both peers)")
-}
-
-fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: String, fingerprint: &str, caps: &control::ClientCaps) -> Result<StreamInfo> {
+fn start_session(state: &AppState, req: StreamRequest, selection: Option<DisplayTarget>, owner: u64, client: String, fingerprint: &str, caps: &control::ClientCaps, access: Permissions) -> Result<StreamInfo> {
     let _gate = state.session_gate.lock().unwrap();
+    anyhow::ensure!(state.sharing_allowed(), "sharing is paused on the host");
     let active_owner = *state.session_owner.lock().unwrap();
     anyhow::ensure!(active_owner == 0 || active_owner == owner, "host busy");
     let settings = state.settings.lock().unwrap().clone();
@@ -356,29 +477,43 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     let supported = crate::encode::Encoder::supported_codecs(&settings.render_node, req.color == ColorSpace::Hdr10)?;
     req.codec = negotiate_codec(req.codec, &caps.codecs, &supported)?;
     anyhow::ensure!(req.app.as_ref().is_none_or(|id| settings.apps.iter().any(|a| &a.id == id)), "unknown app");
+    anyhow::ensure!(access.control || !settings.apps.iter().any(|a| req.app.as_ref() == Some(&a.id) && a.command.is_some()),
+        "view-only devices cannot launch applications");
     let d = &req.display;
     anyhow::ensure!(d.width >= 64 && d.height >= 64 && d.width <= 8192 && d.height <= 8192, "bad size");
     let (w, h) = (d.width & !1, d.height & !1);
-    let fps = d.fps.clamp(1, 240);
+    let fps = d.fps.clamp(1, if state.portal.is_some() { 30 } else { 240 });
     let bitrate = req.bitrate_kbps.clamp(1000, settings.max_bitrate_kbps.max(1000));
     let ten_bit = req.color == ColorSpace::Hdr10;
 
+    let portal = if let Some(support) = state.portal {
+        anyhow::ensure!(!d.virtual_display && req.app.as_deref().is_none_or(|a| a == "desktop"),
+            "portal hosting mirrors a locally chosen monitor; virtual displays and app launch are unavailable");
+        anyhow::ensure!(req.color != ColorSpace::Hdr10, "portal hosting is SDR only");
+        let capture = tokio::runtime::Handle::current().block_on(portal::open(
+            support.keyboard_mouse && access.control, settings.embed_cursor))?;
+        anyhow::ensure!(state.sharing_allowed(), "sharing was paused during portal approval");
+        anyhow::ensure!(capture.size.is_some(), "this portal omits monitor geometry; the host cannot guarantee aspect ratio and input mapping");
+        Some(capture)
+    } else { None };
+    let portal_mode = portal.is_some();
+    let granted_control = access.control && portal.as_ref().is_none_or(|p| p.lease.input.is_some());
+    let inventory = selection.as_ref().map(|_| crate::capture::layout::inventory()).transpose()?;
+    let selected = selection.as_ref().zip(inventory.as_ref()).map(|(target, list)| {
+        let map = crate::capture::layout::selection(list, target)?;
+        let name = match target { DisplayTarget::Display(id) => id.clone(), DisplayTarget::All => String::new() };
+        Ok::<_, anyhow::Error>((name, map))
+    }).transpose()?;
     state.stop_session_locked(Some(owner));
-    let key = streetlight_proto::crypto::MediaCipher::random_key();
-    let mut token = [0u8; 16];
-    rand::fill(&mut token);
-    let fec = FecConfig {
-        max_shard_bytes: req.max_shard_bytes.clamp(256, 1400) & !1,
-        percent: req.fec_percent.min(100),
-        min_parity: if req.fec_percent > 0 { 2 } else { 0 },
-    };
-    state.media.begin(SessionKeys { key, token, fec, pace_mbps: req.pace_mbps });
+    let keys = SessionKeys::new(&req);
+    let (key, token) = (keys.key, keys.token);
+    state.media.begin(keys);
     struct StartupMedia<'a>(&'a MediaServer,bool);
     impl Drop for StartupMedia<'_> {fn drop(&mut self){if !self.1 {self.0.end();}}}
     let mut startup_media=StartupMedia(&state.media,false);
 
     // An app in gamescope starts before the video: the video reads its stream
-    let app_cfg = req.app.as_ref().and_then(|id| settings.apps.iter().find(|a| &a.id == id));
+    let app_cfg = (!portal_mode).then(|| req.app.as_ref()).flatten().and_then(|id| settings.apps.iter().find(|a| &a.id == id));
     let gamescope = match app_cfg {
         Some(a) if a.command.is_some() && a.compositor == Compositor::Gamescope => Some(crate::capture::gamescope::launch(a, w, h, fps)?),
         _ => None,
@@ -391,6 +526,19 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     let vname = format!("streetlight-{}-{display_name}", &fingerprint[..12]);
     let on_kwin_output = d.virtual_display && gamescope.is_none();
     let kwin_output = if on_kwin_output { format!("Virtual-{vname}") } else { String::new() };
+    let mirror = if !portal_mode && !d.virtual_display && gamescope_node.is_none() {
+        match selected { Some(selected) => Some(selected), None => Some(crate::capture::layout::mirror_target()?) }
+    } else { None };
+    let size = if portal_mode { (w.min(1920), h.min(1080)) } else { (w, h) };
+    let rect = portal.as_ref().and_then(|p| p.size).map(|(w, h)| crate::capture::layout::Rect { x: 0, y: 0, w, h })
+        .or_else(|| mirror.as_ref().map(|(_, map)| map.output));
+    let native_size = mirror.as_ref().filter(|(name, _)| !name.is_empty()).and_then(|(name, _)| {
+        let layout = inventory.clone().or_else(|| crate::capture::layout::inventory().ok())?;
+        layout.displays.into_iter().find(|d| &d.id == name).map(|d| (d.pixel_width, d.pixel_height))
+    });
+    let size = native_size.map_or(size, |(nw, nh)| (size.0.min(nw) & !1, size.1.min(nh) & !1));
+    let (w, h) = rect.map_or(size, |r| crate::capture::layout::mirror_size(r, size));
+    let mut capture_size = native_size;
     let source = if let Some(id) = gamescope_node {
         Source::Node { id }
     } else if d.virtual_display {
@@ -400,11 +548,19 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
             height: (h as f64 / scale).round() as u32,
             scale,
         }
+    } else if matches!(selection, Some(DisplayTarget::All)) {
+        let map = mirror.as_ref().unwrap().1;
+        // Bound the compositor's intermediate image, including on mixed-DPI desktops.
+        let scale = (f64::from(w) / f64::from(map.output.w))
+            .max(f64::from(h) / f64::from(map.output.h)).min(2.0);
+        capture_size = Some(((f64::from(map.output.w) * scale).round() as u32,
+            (f64::from(map.output.h) * scale).round() as u32));
+        Source::Region { rect: map.output, scale }
     } else {
-        Source::Output { name: None }
+        Source::Output { name: mirror.as_ref().map(|(name, _)| name.clone()) }
     };
     // gamescope's stream carries no cursor metadata (G5 draws it from input)
-    let cursor_metadata = settings.embed_cursor && caps.cursor_metadata && gamescope.is_none();
+    let cursor_metadata = !portal_mode && settings.embed_cursor && caps.cursor_metadata && gamescope.is_none();
     let cfg = VideoConfig {
         source,
         cursor: if cursor_metadata { CursorMode::Metadata } else if settings.embed_cursor { CursorMode::Embedded } else { CursorMode::Hidden },
@@ -424,17 +580,22 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     };
     let media = state.media.clone();
     let idr = cfg.force_idr.clone();
-    let video = VideoPipeline::start(cfg, move |f| {
+    let sink = move |f: crate::video::EncodedFrame| {
         let ok = media.send(MediaMsg::Video { data: f.data, keyframe: f.keyframe, capture_us: f.capture_us as u32 });
         if !ok {
             // The client can't see this gap, so restart the reference chain ourselves.
             tracing::debug!("media queue full, dropped frame; forcing IDR");
             idr.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-    })?;
+    };
+    let (video, lease) = if let Some(portal) = portal {
+        (VideoPipeline::start_portal(cfg, portal.node, portal.fd, sink)?, Some(portal.lease))
+    } else if let Some(size) = capture_size {
+        (VideoPipeline::start_desktop(cfg, size, sink)?, None)
+    } else { (VideoPipeline::start(cfg, sink)?, None) };
 
     let media = state.media.clone();
-    let audio = match audio::AudioCapture::start(move |data, ts| {
+    let audio = if !portal_mode && access.audio && caps.audio_channels >= 2 { match audio::AudioCapture::start(move |data, ts| {
         media.send(MediaMsg::Audio { data, capture_us: ts as u32 });
     }) {
         Ok(a) => Some(a),
@@ -442,7 +603,7 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
             tracing::warn!("audio disabled: {e:#}");
             None
         }
-    };
+    } } else { None };
 
     let app = app_cfg;
     // Before the app starts, so its first window is caught
@@ -464,21 +625,47 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     let app_id = app.as_ref().map(|a| a.id.clone());
     let app_pid = app.as_ref().map(|a| a.pid);
 
+    let scoped = selection.is_some();
     // Absolute input needs the new output's place in the desktop layout; it appears asynchronously.
     {
         let target = state.output_target.clone();
         let gen_ = {
             let mut t = target.lock().unwrap();
             t.generation += 1;
-            t.name = kwin_output.clone();
-            t.map = None;
+            t.name = mirror.as_ref().map_or_else(|| kwin_output.clone(), |(name, _)| name.clone());
+            t.map = mirror.as_ref().map(|(_, map)| *map);
+            t.mirrored = mirror.is_some();
             // Keyboard and mouse go through gamescope's libei: uinput's would reach the desktop
             t.gamescope = gamescope_input;
+            t.regions = if matches!(selection, Some(DisplayTarget::All)) {
+                inventory.as_ref().unwrap().displays.iter().map(|d| crate::capture::layout::Rect {
+                    x: d.x, y: d.y, w: d.width as i32, h: d.height as i32,
+                }).collect()
+            } else { Vec::new() };
             t.generation
         };
         // Where the output should sit: its logical size at the client's scale
         let logical = ((w as f64 / scale).round() as i32, (h as f64 / scale).round() as i32);
+        let pairing = state.pairing.clone();
         std::thread::spawn(move || {
+            if let Some(inventory) = inventory {
+                loop {
+                    std::thread::sleep(Duration::from_millis(400));
+                    if target.lock().unwrap().generation != gen_ { return; }
+                    if crate::capture::layout::inventory().is_ok_and(|next| next == inventory) { continue; }
+                    let mut t = target.lock().unwrap();
+                    if t.generation == gen_ {
+                        t.map = None;
+                        pairing.disconnect_owner(owner, b"display layout changed; reconnect to select an available display");
+                    }
+                    return;
+                }
+            }
+            if let Some((name, map)) = mirror {
+                let mut mine = gen_;
+                follow_layout(&target, &name, None, Some(map), &mut mine);
+                return;
+            }
             if kwin_output.is_empty() {
                 return;
             }
@@ -495,14 +682,25 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
                 t.generation += 1;
                 t.generation
             };
-            follow_layout(&target, &kwin_output, logical, scale, map, &mut mine);
+            follow_layout(&target, &kwin_output, Some((logical, scale)), map, &mut mine);
         });
     }
-    *state.session.lock().unwrap() = Some(Session { app, _placement: placement, video, _audio: audio, adaptive: adaptive::Controller::new(bitrate, Instant::now()), adapt_enabled: settings.adaptive_bitrate, cursor_metadata, cursor_epoch:u64::from_le_bytes(token[..8].try_into().unwrap()) });
+    let audio_channels = if audio.is_some() { audio::CHANNELS as u8 } else { 0 };
+    let watch_portal = lease.as_ref().map(|l| (l.revoked.clone(), video.alive.clone(), l.stopping.clone()));
+    let chat = ChatRoom::new(access.view && access.chat);
+    let chat_room = chat.is_open().then(|| chat.id().to_string());
+    let files = Arc::new(SessionFiles::new(access));
+    let files_room = files.id();
+    *state.session.lock().unwrap() = Some(Session { control: granted_control, chat, files, fingerprint: fingerprint.into(), app, _placement: placement, video, _audio: audio, adaptive: adaptive::Controller::new(bitrate, Instant::now()), adapt_enabled: settings.adaptive_bitrate, cursor_metadata, scoped, _portal: lease, cursor_epoch:u64::from_le_bytes(token[..8].try_into().unwrap()) });
     *state.session_owner.lock().unwrap() = owner;
     *state.status.lock().unwrap() = Status {
         streaming: true,
         client: Some(client),
+        client_fingerprint: Some(fingerprint.into()),
+        permissions: Some(Permissions::basic(true, granted_control, audio_channels > 0)
+            .with_clipboard(access, state.clipboard_available()).with_chat(access, true).with_files(access, true)),
+        chat_room,
+        files_room,
         output_name: on_kwin_output.then_some(vname),
         width: w,
         height: h,
@@ -516,6 +714,22 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
     };
     startup_media.1=true;
     state.notify();
+    if let Some((mut revoked, alive, stopping)) = watch_portal {
+        let pairing = state.pairing.clone();
+        tokio::spawn(async move {
+            loop {
+                if stopping.load(Ordering::Acquire) { break; }
+                if *revoked.borrow() || !alive.load(Ordering::Acquire) {
+                    pairing.disconnect_owner(owner, b"display portal closed or capture changed");
+                    break;
+                }
+                tokio::select! {
+                    change = revoked.changed() => if change.is_err() { break; },
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        });
+    }
     tracing::info!("streaming {w}x{h}@{fps} {:?} {} kbps", req.codec, bitrate);
     Ok(StreamInfo {
         codec: req.codec,
@@ -527,37 +741,120 @@ fn start_session(state: &AppState, req: StreamRequest, owner: u64, client: Strin
         key,
         token,
         cursor_metadata,
-        audio_channels: audio::CHANNELS as u8,
+        audio_channels,
         audio_sample_rate: audio::SAMPLE_RATE,
     })
 }
 
+async fn portal_input_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
+    if let Ok(mut rx) = conn.accept_uni().await {
+        while let Ok(Some(event)) = net::recv_msg::<InputEvent>(&mut rx).await {
+            let mut delivery = state.input_delivery.lock().await;
+            if state.file_picker.load(Ordering::Acquire) { continue; }
+            let input = {
+                let current = state.session_owner.lock().unwrap();
+                state.session.lock().unwrap().as_ref().filter(|s| *current == owner &&
+                    s.control && state.sharing_allowed() && state.device_permissions(&s.fingerprint).is_some_and(|p| p.control))
+                    .and_then(|s| s._portal.as_ref().filter(|lease| !*lease.revoked.borrow())
+                        .and_then(|lease| lease.input.clone()).map(|input| (s.cursor_epoch, input)))
+            };
+            if let Some((epoch, input)) = input {
+                if delivery.portal.as_ref().is_none_or(|p| p.epoch != epoch || p.owner != owner) {
+                    delivery.portal = Some(PortalHeld { owner, epoch, input: input.clone(), keys: BTreeSet::new(), buttons: Vec::new() });
+                }
+                let held = delivery.portal.as_mut().unwrap();
+                // Track presses before delivery, but forget releases only after
+                // the portal confirms them. A timed-out press may have arrived.
+                let release = matches!(event, InputEvent::Key { down: false, .. } | InputEvent::MouseButton { down: false, .. });
+                if !release { held.record(&event); }
+                match tokio::time::timeout(Duration::from_secs(1), input.send(event.clone())).await {
+                    Ok(Ok(())) => if release { held.record(&event); },
+                    r => {
+                        tracing::warn!("desktop portal input failed: {r:?}");
+                        conn.close(0u32.into(), b"desktop portal control is unavailable");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut delivery = state.input_delivery.lock().await;
+    if let Some(held) = delivery.portal.as_mut().filter(|p| p.owner == owner) {
+        let current_epoch = state.session.lock().unwrap().as_ref().map(|s| s.cursor_epoch);
+        if current_epoch != Some(held.epoch) || matches!(
+            tokio::time::timeout(Duration::from_secs(3), held.release()).await, Ok(Ok(()))
+        ) {
+            delivery.portal = None;
+        } else {
+            conn.close(0u32.into(), b"desktop portal input release failed");
+        }
+    }
+}
+
 async fn input_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
-    let injector: Arc<Mutex<Option<input::Injector>>> = Arc::new(Mutex::new(None));
     let mut changes = state.status_tx.subscribe();
     loop {
         tokio::select! {
             _ = changes.changed() => {
-                if *state.session_owner.lock().unwrap() != owner { injector.lock().unwrap().take(); }
+                let mut delivery = state.input_delivery.lock().await;
+                if *state.session_owner.lock().unwrap() != owner && delivery.injector.as_ref().is_some_and(|(id, _, _)| *id == owner) {
+                    delivery.injector.take();
+                }
             }
             stream = conn.accept_uni() => {
                 let Ok(mut rx) = stream else { return };
-                let (inj, state) = (injector.clone(), state.clone());
+                let state = state.clone();
                 tokio::spawn(async move {
+                    let mut last_epoch = None;
+                    let mut valid_point = false;
                     while let Ok(Some(ev)) = net::recv_msg::<InputEvent>(&mut rx).await {
+                        let mut delivery = state.input_delivery.lock().await;
+                        if state.file_picker.load(Ordering::Acquire) { valid_point = false; continue; }
                         let current = state.session_owner.lock().unwrap();
-                        let mut inj = inj.lock().unwrap();
-                        if *current != owner { inj.take(); continue; }
-                        if inj.is_none() {
+                        let epoch = state.session.lock().unwrap().as_ref().filter(|s| *current == owner &&
+                            s.control && state.device_permissions(&s.fingerprint).is_some_and(|p| p.control))
+                            .map(|s| (s.cursor_epoch, s.scoped));
+                        let Some((epoch, scoped)) = epoch else {
+                            if delivery.injector.as_ref().is_some_and(|(id, _, _)| *id == owner) { delivery.injector.take(); }
+                            continue;
+                        };
+                        if last_epoch != Some(epoch) || delivery.injector.as_ref().is_none_or(|(id, previous, _)| *id != owner || *previous != epoch) {
+                            delivery.injector.take(); last_epoch = Some(epoch); valid_point = false;
+                        }
+                        let Some(ev) = ev.for_epoch(scoped.then_some(epoch)) else { continue };
+                        let target = state.output_target.lock().unwrap();
+                        let target_missing = target.mirrored && target.map.is_none();
+                        if !target_missing && !target.regions.is_empty() {
+                            let map = target.map.unwrap();
+                            match ev {
+                                InputEvent::MouseAbs { x, y } => {
+                                    valid_point = target.regions.iter().any(|r| map.contains(*r, x, y));
+                                    if !valid_point { continue; }
+                                }
+                                InputEvent::MouseButton { down: true, .. } | InputEvent::Scroll { .. } if !valid_point => continue,
+                                InputEvent::Touch { .. } | InputEvent::MouseMove { .. } => continue,
+                                _ => {}
+                            }
+                        }
+                        drop(target);
+                        if target_missing {
+                            // Drop the virtual devices to release all held input until
+                            // we can safely map the mirror again.
+                            delivery.injector.take();
+                            continue;
+                        }
+                        if delivery.injector.is_none() {
                             match input::Injector::new(state.output_target.clone()) {
-                                Ok(i) => *inj = Some(i),
+                                Ok(i) => delivery.injector = Some((owner, epoch, i)),
                                 Err(e) => { tracing::error!("input disabled: {e:#}"); return; }
                             }
                         }
-                        if let Err(e) = inj.as_mut().unwrap().inject(&ev) { tracing::debug!("inject {ev:?}: {e}"); }
+                        if let Err(e) = delivery.injector.as_mut().unwrap().2.inject(&ev) { tracing::debug!("inject {ev:?}: {e}"); }
                         // A press from the client means the stream's monitor should have the focus
                         if is_press(&ev) { crate::placement::focus(); }
                     }
+                    let mut delivery = state.input_delivery.lock().await;
+                    if delivery.injector.as_ref().is_some_and(|(id, _, _)| *id == owner) { delivery.injector.take(); }
                 });
             }
         }
@@ -605,32 +902,28 @@ async fn cursor_task(conn:quinn::Connection,state:Arc<AppState>,owner:u64) {
     }
 }
 
-async fn feedback_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
-    while let Ok(d) = conn.read_datagram().await {
-        if let Ok(fb) = control::decode::<Feedback>(&d) {
-            let current = state.session_owner.lock().unwrap();
-            if *current != owner { continue; }
-            let mut session = state.session.lock().unwrap();
-            if let Some(session) = session.as_mut() {
-                state.status.lock().unwrap().app_running = session.app.as_mut().is_some_and(|a| a.running());
-                if session.adapt_enabled && let Some(kbps) = session.adaptive.observe(fb.clone(), Instant::now()) {
-                    tracing::info!("adaptive bitrate target: {kbps} kbps");
-                    session.video.set_bitrate(kbps);
-                }
-                state.status.lock().unwrap().bitrate_kbps = session.video.bitrate.load(std::sync::atomic::Ordering::Relaxed);
-            }
-            let mut s = state.status.lock().unwrap();
-            s.last_feedback = Some(FeedbackView {
-                last_frame: fb.last_frame,
-                idr_requests: fb.idr_requests,
-                frames_lost: fb.frames_lost,
-                frames_recovered: fb.frames_recovered,
-                decode_us_avg: fb.decode_us_avg,
-                present_us_avg: fb.present_us_avg,
-                rtt_us: fb.rtt_us,
-            });
+fn on_feedback(state: &AppState, owner: u64, fb: Feedback) {
+    let current = state.session_owner.lock().unwrap();
+    if *current != owner { return; }
+    let mut session = state.session.lock().unwrap();
+    if let Some(session) = session.as_mut() {
+        state.status.lock().unwrap().app_running = session.app.as_mut().is_some_and(|a| a.running());
+        if session.adapt_enabled && let Some(kbps) = session.adaptive.observe(fb.clone(), Instant::now()) {
+            tracing::info!("adaptive bitrate target: {kbps} kbps");
+            session.video.set_bitrate(kbps);
         }
+        state.status.lock().unwrap().bitrate_kbps = session.video.bitrate.load(std::sync::atomic::Ordering::Relaxed);
     }
+    let mut s = state.status.lock().unwrap();
+    s.last_feedback = Some(FeedbackView {
+        last_frame: fb.last_frame,
+        idr_requests: fb.idr_requests,
+        frames_lost: fb.frames_lost,
+        frames_recovered: fb.frames_recovered,
+        decode_us_avg: fb.decode_us_avg,
+        present_us_avg: fb.present_us_avg,
+        rtt_us: fb.rtt_us,
+    });
 }
 
 #[allow(dead_code)]
@@ -646,15 +939,123 @@ fn _codec_names(c: Codec) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use streetlight_proto::control::{ClientMsg, HostMsg};
     fn identity() -> Identity {
         let cert = rcgen::generate_simple_self_signed(vec!["streetlight".into()]).unwrap();
         Identity { cert: cert.cert.der().clone(), key: cert.signing_key.serialize_der().into() }
     }
 
+    #[tokio::test]
+    async fn local_picker_excludes_concurrent_approval_until_closed() {
+        let state = AppState::with_trust(
+            identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default(), None,
+        );
+        let in_flight = state.input_delivery.lock().await;
+        let next = {
+            let state = state.clone();
+            tokio::spawn(async move { state.begin_file_picker().await.unwrap() })
+        };
+        while !state.file_picker.load(Ordering::Acquire) { tokio::task::yield_now().await; }
+        assert!(!next.is_finished(), "picker must wait for in-flight input");
+        assert!(matches!(state.begin_file_picker().await, Err(transfer::Failure::Busy)));
+        drop(in_flight);
+        let permit = next.await.unwrap();
+        assert!(state.file_picker.load(Ordering::Acquire));
+        drop(permit);
+        assert!(!state.file_picker.load(Ordering::Acquire));
+        assert!(state.begin_file_picker().await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "Needs an explicitly isolated KDE Wayland compositor, PipeWire and wl-clipboard"]
+    async fn isolated_clipboard_over_quic_enforces_live_epoch_and_grant() {
+        use streetlight_host_core::chat::LocalAction;
+        use streetlight_proto::control::{CHAT_TAG, ChatAction, ClipboardAction, ClientCaps, DisplayRequest, MAX_CHAT_REPLY, MAX_CLIPBOARD_MESSAGE};
+        assert_eq!(std::env::var("WAYLAND_DISPLAY").as_deref(), Ok("streetlight-clipboard-test"));
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+        assert!(runtime.starts_with("/dev/shm/streetlight-clipboard-") && runtime.ends_with("/run"));
+        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default(), None);
+        assert!(state.clipboard_available(), "expected clipboard tools on the virtual KDE display");
+        let client_id = identity();
+        let fingerprint = pair::fingerprint_hex(&client_id.fingerprint());
+        state.trust.lock().unwrap().clients.push(PairedClient {
+            name: "clipboard test".into(), fingerprint: fingerprint.clone(),
+            paired_at: 0, permissions: Permissions { clipboard_read: true, clipboard_write: true, chat: true,
+                ..Permissions::basic(true, false, false) },
+        });
+        let server = quinn::Endpoint::server(net::desktop_server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let server_state = state.clone();
+        tokio::spawn(hostwire::serve(server_state, server));
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(net::desktop_client_config(&client_id).unwrap());
+        let conn = client.connect(server_addr, "streetlight").unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        net::send_msg(&mut tx, &ClientMsg::Hello { name: "clipboard test".into(), caps: ClientCaps {
+            codecs: vec![Codec::H264], hdr: false, max_width: 640, max_height: 480, max_fps: 30, cursor_metadata: false, audio_channels: 0
+        }}).await.unwrap();
+        assert!(matches!(net::recv_msg::<HostMsg>(&mut rx).await.unwrap(), Some(HostMsg::Welcome { paired: true, .. })));
+        assert!(matches!(net::recv_msg::<HostMsg>(&mut rx).await.unwrap(),
+            Some(HostMsg::DesktopCapabilities(caps)) if caps.extensions.contains(&TEXT_CLIPBOARD)
+                && caps.extensions.contains(&SESSION_CHAT)));
+        net::send_msg(&mut tx, &ClientMsg::Start(StreamRequest {
+            display: DisplayRequest { width: 640, height: 480, fps: 30, scale: 1.0, virtual_display: false },
+            codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 3000, fec_percent: 15,
+            max_shard_bytes: 1200, pace_mbps: 30, app: None
+        })).await.unwrap();
+        assert!(matches!(net::recv_msg::<HostMsg>(&mut rx).await.unwrap(),
+            Some(HostMsg::SessionAccess(p)) if p.clipboard_read && p.clipboard_write && !p.control && p.chat));
+        let Some(HostMsg::StreamStarted(info)) = net::recv_msg::<HostMsg>(&mut rx).await.unwrap()
+            else { panic!("the isolated host did not start capture") };
+        let epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
+        async fn request(conn: &quinn::Connection, epoch: u64, action: ClipboardAction) -> ClipboardReply {
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            net::send_msg(&mut tx, &ClipboardRequest { epoch, action }).await.unwrap();
+            tx.finish().unwrap();
+            tokio::time::timeout(Duration::from_secs(4), net::recv_msg_bounded(&mut rx, MAX_CLIPBOARD_MESSAGE))
+                .await.unwrap().unwrap().unwrap()
+        }
+        async fn chat(conn: &quinn::Connection, epoch: u64, action: ChatAction) -> ChatReply {
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            net::send_tagged_msg(&mut tx, CHAT_TAG, &ChatRequest { epoch, action }).await.unwrap();
+            tx.finish().unwrap();
+            tokio::time::timeout(Duration::from_secs(4), net::recv_msg_bounded(&mut rx, MAX_CHAT_REPLY))
+                .await.unwrap().unwrap().unwrap()
+        }
+        let room = state.status.lock().unwrap().chat_room.clone().unwrap();
+        assert!(matches!(state.host_chat(LocalChat {
+            room: room.clone(), action: LocalAction::Post("Host fixture".into()),
+        }), ChatReply::Posted(1)));
+        assert!(matches!(chat(&conn, epoch ^ 1, ChatAction::Since(0)).await, ChatReply::Denied));
+        assert!(matches!(chat(&conn, epoch, ChatAction::Since(0)).await,
+            ChatReply::Page(lines) if lines.len() == 1 && lines[0].author == ChatAuthor::Host));
+        assert!(matches!(chat(&conn, epoch, ChatAction::Post("Viewer 🌏".into())).await, ChatReply::Posted(2)));
+        assert!(matches!(state.host_chat(LocalChat {
+            room: room.clone(), action: LocalAction::Since(1),
+        }), ChatReply::Page(lines) if lines.len() == 1 && lines[0].text == "Viewer 🌏"));
+        let grant = state.trust.lock().unwrap().clients[0].permissions;
+        assert!(state.set_device(&fingerprint, Some(Permissions { chat: false, ..grant })).unwrap());
+        assert!(conn.close_reason().is_none());
+        assert!(state.status.lock().unwrap().chat_room.is_none());
+        assert!(matches!(chat(&conn, epoch, ChatAction::Since(0)).await, ChatReply::Denied));
+        assert!(matches!(state.host_chat(LocalChat { room, action: LocalAction::Since(0) }), ChatReply::Denied));
+        let text = "isolated clipboard\n中文 🌏\n";
+        assert!(matches!(request(&conn, epoch, ClipboardAction::Write(text.into())).await, ClipboardReply::Written));
+        assert!(matches!(request(&conn, epoch ^ 1, ClipboardAction::Read).await, ClipboardReply::Denied));
+        assert!(matches!(request(&conn, epoch, ClipboardAction::Read).await, ClipboardReply::Text(Some(value)) if value == text));
+        state.trust.lock().unwrap().clients[0].permissions.clipboard_read = false;
+        assert!(matches!(request(&conn, epoch, ClipboardAction::Read).await, ClipboardReply::Denied));
+        assert!(matches!(request(&conn, epoch, ClipboardAction::Write("still permitted".into())).await, ClipboardReply::Written));
+        net::send_msg(&mut tx, &ClientMsg::Stop).await.unwrap();
+        assert!(matches!(net::recv_msg::<HostMsg>(&mut rx).await.unwrap(), Some(HostMsg::StreamStopped { .. })));
+        assert!(matches!(request(&conn, epoch, ClipboardAction::Write("stale".into())).await, ClipboardReply::Denied));
+        conn.close(0u32.into(), b"test complete");
+    }
+
     async fn connect(state: Arc<AppState>, id: u64, trusted: bool) -> (quinn::Endpoint, quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let client_id = identity();
         if trusted {
-            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), paired_at: 0 });
+            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), paired_at: 0, permissions: Permissions::legacy() });
         }
         let server = quinn::Endpoint::server(net::server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -662,7 +1063,7 @@ mod tests {
         let ep = server.clone();
         tokio::spawn(async move {
             let conn = ep.accept().await.unwrap().await.unwrap();
-            let _ = handle(state, conn, id).await;
+            let _ = hostwire::handle(state, conn, id).await;
         });
         let conn = client.connect(server.local_addr().unwrap(), "streetlight").unwrap().await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
@@ -683,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_pairing_rejection_disconnect_cleanup_and_ip_limit_over_quic() {
-        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default());
+        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default(), None);
         let (_s1, _e1, c1, mut tx1, mut rx1) = connect(state.clone(), 1, false).await;
         let (_s2, _e2, c2, mut tx2, mut rx2) = connect(state.clone(), 2, false).await;
         let message = ClientMsg::PairStart { client_name: "pair-test".into(), spake: vec![] };
@@ -691,10 +1092,10 @@ mod tests {
         assert!(matches!(net::recv_msg::<HostMsg>(&mut rx1).await.unwrap(), Some(HostMsg::PairAwaitingPin)));
         net::send_msg(&mut tx2, &message).await.unwrap();
         assert!(matches!(net::recv_msg::<HostMsg>(&mut rx2).await.unwrap(), Some(HostMsg::Error(e)) if e == "pairing in progress"));
-        assert_eq!(state.pending.lock().unwrap().as_ref().unwrap().owner, 1);
+        assert_eq!(state.pairing.pending().unwrap().owner, 1);
         c1.close(0u32.into(), b"test disconnect");
         tokio::time::timeout(Duration::from_secs(2), async {
-            while state.pending.lock().unwrap().is_some() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while state.pairing.pending().is_some() { tokio::time::sleep(Duration::from_millis(1)).await; }
         }).await.unwrap();
         net::send_msg(&mut tx2, &message).await.unwrap();
         assert!(matches!(net::recv_msg::<HostMsg>(&mut rx2).await.unwrap(), Some(HostMsg::Error(e)) if e.contains("rate limited")));
@@ -703,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn competing_start_is_refused_before_touching_capture_or_existing_owner() {
-        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default());
+        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default(), None);
         *state.session_owner.lock().unwrap() = 99;
         let (_s, _e, conn, mut tx, mut rx) = connect(state.clone(), 2, true).await;
         let request = StreamRequest { display: streetlight_proto::control::DisplayRequest { width: 1920, height: 1080, fps: 60, scale: 1.0, virtual_display: true },
@@ -714,22 +1115,7 @@ mod tests {
         conn.close(0u32.into(), b"done");
     }
 
-    #[test]
-    fn pending_pairing_is_not_overwritten_and_attempts_are_rate_limited() {
-        let mut pending = None;
-        let mut recent = HashMap::new();
-        let ip = "127.0.0.1".parse().unwrap();
-        let now = Instant::now();
-        let mut first = reserve_pair(&mut pending, &mut recent, now, ip, 1, "first".into(), "first-fp".into()).unwrap();
-        assert_eq!(reserve_pair(&mut pending, &mut recent, now, "127.0.0.2".parse().unwrap(), 2, "second".into(), "second-fp".into()).unwrap_err(), "pairing in progress");
-        let original = pending.take().unwrap();
-        assert_eq!(original.owner, 1);
-        original.pin_tx.unwrap().send("1234".into()).unwrap();
-        assert_eq!(first.try_recv().unwrap(), "1234");
-        assert!(reserve_pair(&mut pending, &mut recent, now + Duration::from_secs(1), ip, 3, "retry".into(), "fp".into()).is_err());
-        assert!(pending.is_none());
-        assert!(reserve_pair(&mut pending, &mut recent, now + Duration::from_secs(5), ip, 4, "retry".into(), "fp".into()).is_ok());
-    }
+
 }
 
 
@@ -745,8 +1131,7 @@ mod tests {
 fn follow_layout(
     target: &input::SharedTarget,
     output: &str,
-    logical: (i32, i32),
-    scale: f64,
+    arrange: Option<((i32, i32), f64)>,
     mut last: Option<crate::capture::layout::AbsMap>,
     mine: &mut u64,
 ) {
@@ -754,7 +1139,7 @@ fn follow_layout(
     // Arranging more than this means something else keeps undoing it
     let mut arrangements = 0;
     loop {
-        if arrangements < 5 {
+        if arrangements < 5 && let Some((logical, scale)) = arrange {
             match crate::capture::layout::arrange(output, logical, scale) {
                 Ok(true) => arrangements += 1,
                 Ok(false) => {}
@@ -771,21 +1156,23 @@ fn follow_layout(
         let map = match crate::capture::layout::query(output) {
             Ok(Some(m)) => {
                 missing = 0;
-                m
+                Some(m)
             }
             Ok(None) => {
-                missing += 1;
-                if missing >= 3 {
-                    return;
+                if arrange.is_some() {
+                    missing += 1;
+                    if missing >= 3 { return; }
+                    continue;
                 }
-                continue;
+                None
             }
             Err(e) => {
                 tracing::warn!("output layout: {e:#}");
-                return;
+                if arrange.is_some() { return; }
+                None
             }
         };
-        if last == Some(map) {
+        if last == map {
             continue;
         }
         let mut t = target.lock().unwrap();
@@ -793,9 +1180,9 @@ fn follow_layout(
             return;
         }
         tracing::info!(?map, "output {output} moved or resized; absolute input remapped");
-        t.map = Some(map);
+        t.map = map;
         t.generation += 1;
         *mine = t.generation;
-        last = Some(map);
+        last = map;
     }
 }

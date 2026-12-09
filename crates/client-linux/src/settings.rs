@@ -40,6 +40,7 @@ pub struct Overrides {
     pub bitrate_kbps: Option<u32>,
     pub codec: Option<Codec>,
     pub hdr: Option<bool>,
+    pub virtual_display: Option<bool>,
 }
 
 impl Settings {
@@ -62,7 +63,7 @@ impl Settings {
         });
         let fps = o.fps.unwrap_or(if self.fps == 0 { nhz.max(30) } else { self.fps });
         StreamRequest {
-            display: DisplayRequest { width: size.0, height: size.1, fps, scale: 1.0, virtual_display: self.virtual_display },
+            display: DisplayRequest { width: size.0, height: size.1, fps, scale: 1.0, virtual_display: o.virtual_display.unwrap_or(self.virtual_display) },
             codec: o.codec.unwrap_or(self.codec),
             color: if o.hdr.unwrap_or(self.hdr) { ColorSpace::Hdr10 } else if legacy_yuv() { ColorSpace::Sdr601Full } else { ColorSpace::Sdr709 },
             bitrate_kbps: o.bitrate_kbps.unwrap_or(self.bitrate_kbps),
