@@ -444,3 +444,24 @@ Against the earlier run above, losses, repairs and keyframes are within a few pe
   recovery.
 - **Reorder** delivered 855 frames instead of 892. A few seconds fell to 46–57 frames with nothing lost and no decode
   errors, so capture or delivery slowed rather than repair. One run can't tell which; repeat it in step 4.
+
+### The same tests against `serve --service` (step 3, 2026-12-17)
+
+Both scripts take the serve mode from `STREETLIGHT_SERVE`; empty runs plain `serve`, as before.
+
+`STREETLIGHT_SERVE=--service scripts/e2e.sh`: `PASS: video, gated input, gamepad, audio, webview UI`. 463 frames,
+none lost, decodes cleanly; the tone arrived at −31.0 dBFS. Its first two runs found what the service lacked:
+newly paired devices had no controller grant, and touch never reached the platform.
+
+`STREETLIGHT_SERVE=--service scripts/loss-matrix.sh` (artifacts `/tmp/streetlight-loss.57ZSSwLq`):
+
+| Impairment | Frames | Lost | FEC recovered | IDR requests | Keyframes | Dropped packets | Max gap ms | Max recovery ms | Decode errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| none | 884 | 0 | 0 | 1 | 1 | 0 | 231.58 | 0.00 | 0 |
+| random2 | 890 | 0 | 500 | 1 | 1 | 1043 | 168.76 | 0.00 | 0 |
+| random10 | 864 | 22 | 855 | 22 | 22 | 5402 | 234.08 | 15.10 | 0 |
+| burst | 523 | 379 | 49 | 234 | 110 | 9260 | 360.61 | 297.70 | 0 |
+| reorder | 891 | 0 | 9 | 1 | 1 | 0 | 169.94 | 0.00 | 0 |
+
+Within a few percent of the baseline. Reorder delivered 891 frames this time, so the baseline's 855 was the slow
+run. The longer max gaps are again in the first second.

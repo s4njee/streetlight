@@ -402,6 +402,7 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
     use streetlight_host_core::desktop::DesktopPlatform;
     let s = host.service.status();
     let format = s.format.as_ref();
+    let app = host.kde.app();
     let pending = s.pending.as_ref().map(|p| json!({ "client_name": p.client_name, "fingerprint": p.fingerprint, "owner": p.owner }));
     Json(json!({
         "host_name": host.settings.host_name,
@@ -422,6 +423,9 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
             "bitrate_kbps": s.bitrate_kbps.unwrap_or(0),
             "last_feedback": s.feedback,
             "capture_path": host.kde.capture_path(),
+            "app_id": app.as_ref().map(|a| a.0.clone()),
+            "app_pid": app.as_ref().map(|a| a.1),
+            "app_running": app.as_ref().is_some_and(|a| a.2),
         },
         "pending": pending,
         "clients": s.devices,

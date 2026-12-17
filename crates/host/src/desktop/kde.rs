@@ -12,9 +12,15 @@ use crate::capture::virtual_output::{self, CursorMode, ScreencastHandle, Source}
 use crate::config::{App, Compositor, Settings};
 use crate::encode::{Encoder, EncoderConfig};
 use crate::input::{GamescopeInput, Injector, OutputTarget, SharedTarget};
+use crate::app::RunningApp;
+use crate::clipboard::DesktopClipboard;
+use crate::placement::{self, Placement};
 use crate::video::{VideoConfig, VideoPipeline};
 use streetlight_host_core::desktop::{DesktopPlatform, Service, StreamFormat};
-use streetlight_proto::control::{AppDetails, Codec, CurtainMode, InputEvent};
+use streetlight_proto::control::{
+    AppDetails, ClipboardAction, ClipboardReply, Codec, CurtainMode, DisplayInfo, DisplayList,
+    DisplayTarget, InputEvent,
+};
 use streetlight_proto::display_layout::{DisplayLayout, MAX_LAYOUT_EDGE, VirtualMonitor};
 use streetlight_proto::video_caps::VideoProfile;
 
@@ -44,12 +50,15 @@ pub fn hardware_encode_profiles(render_node: &str) -> Result<Vec<VideoProfile>> 
 /// One mirrored KDE output.
 pub struct Kde {
     output: String,
-    map: AbsMap,
     /// The output's size in pixels.
     pub size: (u32, u32),
     render_node: String,
     can_arrange: bool,
     window: Option<Window>,
+    /// `settings.embed_cursor`: show the cursor, in the picture or apart from it. Off hides it.
+    embed_cursor: bool,
+    rc_mode: String,
+    clipboard: Option<DesktopClipboard>,
     service: OnceLock<Weak<Service>>,
     session: Mutex<Option<Session>>,
     input: Arc<Mutex<Input>>,
@@ -61,11 +70,35 @@ struct Session {
     _audio: Option<AudioCapture>,
     target: OutputTarget,
     // Restore the displays before destroying the virtual output that was keeping KWin active.
+    /// A KWin app the stream launched, stopped before its monitor goes if it asked to be, and
+    /// the script putting its windows on the stream's monitor
+    app: Option<RunningApp>,
+    _placement: Option<Placement>,
     _curtain: Option<Arc<Mutex<Curtain>>>,
     _virtual_outputs: Vec<ScreencastHandle>,
     game: Option<Arc<Mutex<Game>>>,
     running: Arc<AtomicBool>,
     controls: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Remote input is dropped while this lives: see [`Kde::hold_input`].
+pub struct InputHold(Arc<Mutex<Input>>);
+
+fn hold(input: &Arc<Mutex<Input>>) -> Option<InputHold> {
+    let mut held = input.lock().unwrap();
+    if held.held_by_picker {
+        return None;
+    }
+    held.held_by_picker = true;
+    held.release();
+    held.injector = None;
+    Some(InputHold(input.clone()))
+}
+
+impl Drop for InputHold {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().held_by_picker = false;
+    }
 }
 
 enum Game {
@@ -108,7 +141,9 @@ impl Game {
     }
 }
 
-fn configured_games() -> Vec<App> {
+/// The apps in `settings.json` with a command to run, read for each request so edits apply at
+/// once.
+fn configured_apps(compositor: Compositor) -> Vec<App> {
     let path = crate::config::config_dir().join("settings.json");
     std::fs::read(path)
         .ok()
@@ -120,9 +155,59 @@ fn configured_games() -> Vec<App> {
                 && app.id != "desktop"
                 && !app.id.starts_with("steam:")
                 && app.command.is_some()
-                && app.compositor == Compositor::Gamescope
+                && app.compositor == compositor
         })
         .collect()
+}
+
+fn configured_games() -> Vec<App> {
+    configured_apps(Compositor::Gamescope)
+}
+
+/// Apps that open windows on the KWin desktop. They run on the stream's own monitor when it
+/// has one, with their windows placed there.
+fn kwin_apps() -> Vec<App> {
+    configured_apps(Compositor::Kwin)
+}
+
+#[derive(Debug, PartialEq)]
+enum Admit {
+    Pass,
+    Drop,
+    /// Let go of everything held: the mirrored display is gone until it is mapped again.
+    Release,
+}
+
+/// Whether remote input reaches the desktop. For All, the gaps between screens are not part of
+/// it: a press or scroll counts only after the pointer last landed on a screen, and relative
+/// motion and touch, which can't be checked, are dropped.
+fn admit(target: &OutputTarget, on_screen: &mut bool, event: &InputEvent) -> Admit {
+    if target.mirrored && target.map.is_none() {
+        return Admit::Release;
+    }
+    let Some(map) = target.map.filter(|_| !target.regions.is_empty()) else {
+        return Admit::Pass;
+    };
+    match *event {
+        InputEvent::MouseAbs { x, y } => {
+            *on_screen = target.regions.iter().any(|r| map.contains(*r, x, y));
+            if *on_screen { Admit::Pass } else { Admit::Drop }
+        }
+        InputEvent::MouseButton { down: true, .. } | InputEvent::Scroll { .. } if !*on_screen => {
+            Admit::Drop
+        }
+        InputEvent::Touch { .. } | InputEvent::MouseMove { .. } => Admit::Drop,
+        _ => Admit::Pass,
+    }
+}
+
+fn is_press(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Key { down: true, .. }
+            | InputEvent::MouseButton { down: true, .. }
+            | InputEvent::Touch { phase: streetlight_proto::control::TouchPhase::Down, .. }
+    )
 }
 
 fn start_game(
@@ -184,10 +269,27 @@ struct Input {
     /// Why there is no injector, once it failed.
     failed: Option<String>,
     held: Held,
+    /// The person at the host has a file picker open.
+    held_by_picker: bool,
+    /// For All: the pointer is on a screen, not in a gap between screens.
+    on_screen: bool,
 }
 
 impl Input {
     fn deliver(&mut self, event: InputEvent) {
+        if self.held_by_picker {
+            return;
+        }
+        let admit = admit(&self.target.lock().unwrap(), &mut self.on_screen, &event);
+        match admit {
+            Admit::Pass => {}
+            Admit::Drop => return,
+            Admit::Release => {
+                self.release();
+                self.injector = None;
+                return;
+            }
+        }
         if self.injector.is_none() && self.failed.is_none() {
             match Injector::new(self.target.clone()) {
                 Ok(injector) => self.injector = Some(injector),
@@ -201,6 +303,10 @@ impl Input {
             self.held.record(&event);
             if let Err(error) = injector.inject(&event) {
                 tracing::warn!("input: {error:#}");
+            }
+            // A press means the stream's monitor should have the focus.
+            if is_press(&event) {
+                placement::focus();
             }
         }
     }
@@ -235,17 +341,41 @@ impl Kde {
         );
         Ok(Self {
             output,
-            map,
             size: (size.0 & !1, size.1 & !1),
             render_node: render_node.into(),
             can_arrange: std::env::var_os("PATH").is_some_and(|path| {
                 std::env::split_paths(&path).any(|dir| dir.join("kscreen-doctor").is_file())
             }),
             window: None,
+            embed_cursor: true,
+            rc_mode: "VBR".into(),
+            clipboard: None,
             service: OnceLock::new(),
             session: Mutex::new(None),
             input: Arc::new(Mutex::new(Input::default())),
         })
+    }
+
+    /// Applies the host's settings: the cursor, the rate control, and the clipboard.
+    pub fn configure(mut self, settings: &Settings) -> Self {
+        self.embed_cursor = settings.embed_cursor;
+        self.rc_mode = settings.rc_mode.clone();
+        self.clipboard = DesktopClipboard::probe();
+        self
+    }
+
+    /// For the person at the host using a file picker: lets go of all remote input held down and
+    /// drops remote input until the guard is dropped. Waits for input being delivered; `None`
+    /// while another picker holds it.
+    pub fn hold_input(&self) -> Option<InputHold> {
+        hold(&self.input)
+    }
+
+    /// The app this stream launched: its id, its process group and whether it still runs.
+    pub fn app(&self) -> Option<(String, u32, bool)> {
+        let mut session = self.session.lock().unwrap();
+        let app = session.as_mut()?.app.as_mut()?;
+        Some((app.id.clone(), app.pid, app.running()))
     }
 
     pub fn output(&self) -> &str {
@@ -290,6 +420,8 @@ impl Kde {
             .video_controls(epoch)
             .map_or(20_000, |c| c.bitrate_kbps);
         let force_idr = Arc::new(AtomicBool::new(true));
+        // For All: the layout the stream was set up for. A change ends it.
+        let mut watched = None;
         let (source, target, capture_size, virtual_outputs, curtain) = if let Some(game) = &game
         {
             let size = (format.width, format.height);
@@ -306,7 +438,7 @@ impl Kde {
                         scale_120: 120,
                     }],
                 };
-                let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode))?;
+                let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode), true)?;
                 (outputs, curtain)
             } else {
                 (Vec::new(), None)
@@ -323,7 +455,7 @@ impl Kde {
                 curtain,
             )
         } else if let Some(layout) = &format.layout {
-            virtual_capture(epoch, layout, format.curtain)
+            virtual_capture(epoch, layout, format.curtain, self.can_arrange)
                 .context("could not create the KDE virtual display capture")?
         } else if let Some(window) = &self.window {
             let current =
@@ -336,25 +468,15 @@ impl Kde {
                 None,
             )
         } else {
-            let name = self.output.clone();
-            let target = OutputTarget {
-                name: name.clone(),
-                map: layout::query(&name)?.or(Some(self.map)),
-                mirrored: true,
-                generation: epoch,
-                ..Default::default()
-            };
-            (
-                Source::Output { name: Some(name) },
-                target,
-                self.size,
-                Vec::new(),
-                None,
-            )
+            let (source, target, size, list) = mirror(epoch, format, &self.output)?;
+            watched = list;
+            (source, target, size, Vec::new(), None)
         };
         let cfg = VideoConfig {
             source,
-            cursor: if game.is_some() || self.window.is_some() {
+            cursor: if format.cursor_metadata {
+                CursorMode::Metadata
+            } else if game.is_some() || self.window.is_some() || !self.embed_cursor {
                 CursorMode::Hidden
             } else {
                 CursorMode::Embedded
@@ -369,7 +491,7 @@ impl Kde {
                 hdr_metadata: format.hdr_metadata.clone(),
                 color: format.color,
                 render_node: self.render_node.clone(),
-                rc_mode: "VBR".into(),
+                rc_mode: self.rc_mode.clone(),
             },
             force_idr: force_idr.clone(),
         };
@@ -421,11 +543,17 @@ impl Kde {
             let curtain = curtain.clone();
             let (running, video, service) =
                 (running.clone(), video.clone(), Arc::downgrade(&service));
+            let cursor_metadata = format.cursor_metadata;
+            // One KWin output, mirrored or ours: absolute input follows it when it moves.
+            let followed = (game.is_none() && !target.name.is_empty() && target.regions.is_empty())
+                .then(|| target.name.clone());
             std::thread::Builder::new()
                 .name("sl-controls".into())
                 .spawn(move || {
                     let mut last_curtain_check = Instant::now();
                     let mut last_window_check = Instant::now();
+                    let mut last_layout_check = Instant::now();
+                    let mut cursor_sent = None;
                     while running.load(Ordering::Relaxed) {
                         let Some(service) = service.upgrade() else {
                             break;
@@ -465,6 +593,30 @@ impl Kde {
                                 {
                                     break;
                                 }
+                            }
+                        }
+                        if cursor_metadata {
+                            let snapshot = video.cursor.lock().unwrap().clone();
+                            let sent = (snapshot.position.serial, snapshot.bitmap.as_ref().map(|b| b.id));
+                            if cursor_sent != Some(sent) {
+                                cursor_sent = Some(sent);
+                                service.cursor(epoch, snapshot);
+                            }
+                        }
+                        if last_layout_check.elapsed() >= Duration::from_secs(1) {
+                            last_layout_check = Instant::now();
+                            let changed = watched.as_ref().is_some_and(|list| {
+                                layout::inventory().is_ok_and(|now| now != *list)
+                            });
+                            let gone = !changed
+                                && followed.as_ref().is_some_and(|name| !follow(&input, name));
+                            if (changed || gone)
+                                && service.disconnect_viewer_epoch(
+                                    epoch,
+                                    b"display layout changed; reconnect to select an available display",
+                                )
+                            {
+                                break;
                             }
                         }
                         video.set_bitrate(c.bitrate_kbps);
@@ -507,6 +659,8 @@ impl Kde {
             _curtain: curtain,
             _virtual_outputs: virtual_outputs,
             game,
+            app: None,
+            _placement: None,
             running,
             controls: Some(controls),
         })
@@ -538,9 +692,108 @@ impl Kde {
         session.as_ref()?.target.name.strip_prefix("Virtual-").map(str::to_owned)
     }
 
+    /// Runs a KWin app for the stream `epoch`, on the stream's own monitor when it has one (with
+    /// its windows placed there) and wherever KWin puts it when mirroring.
+    fn launch(&self, epoch: u64, format: &StreamFormat, app: &App) -> Result<()> {
+        let mut session = self.session.lock().unwrap();
+        let session = session
+            .as_mut()
+            .filter(|s| s.epoch == epoch)
+            .context("the stream ended")?;
+        let ours = !session.target.mirrored && !session.target.name.is_empty();
+        let output = if ours { session.target.name.clone() } else { String::new() };
+        if ours {
+            // Before the app starts, so its first window is caught
+            match Placement::start(&output) {
+                Ok(placement) => session._placement = Some(placement),
+                Err(e) => tracing::warn!("app windows won't follow the stream: {e:#}"),
+            }
+        }
+        session.app = RunningApp::launch(app, &output, format.width, format.height)?;
+        Ok(())
+    }
+
     fn release_input(&self) {
         self.input.lock().unwrap().release();
     }
+}
+
+/// Mirrors the selected displays (the first output when none is named): one monitor at its
+/// pixel size, or All as a region of the desktop. Returns the layout to watch for All.
+#[allow(clippy::type_complexity)]
+fn mirror(
+    epoch: u64,
+    format: &StreamFormat,
+    default: &str,
+) -> Result<(Source, OutputTarget, (u32, u32), Option<DisplayList>)> {
+    let list = layout::inventory().context("cannot read the output layout")?;
+    let ids: Vec<&str> = if format.displays.is_empty() {
+        vec![default]
+    } else {
+        format.displays.iter().map(String::as_str).collect()
+    };
+    let selected = ids
+        .iter()
+        .map(|id| {
+            list.displays.iter().find(|d| d.id == *id).with_context(|| {
+                format!("display {id} is no longer available; reload the display list")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let [display] = selected[..] {
+        let map = layout::selection(&list, &DisplayTarget::Display(display.id.clone()))?;
+        let target = OutputTarget {
+            name: display.id.clone(),
+            map: Some(map),
+            mirrored: true,
+            generation: epoch,
+            ..Default::default()
+        };
+        let size = (display.pixel_width & !1, display.pixel_height & !1);
+        return Ok((Source::Output { name: Some(display.id.clone()) }, target, size, None));
+    }
+    let map = layout::selection(&list, &DisplayTarget::All)?;
+    // Bound the compositor's intermediate image, including on mixed-DPI desktops.
+    let scale = (f64::from(format.width) / f64::from(map.output.w))
+        .max(f64::from(format.height) / f64::from(map.output.h))
+        .min(2.0);
+    let size = (
+        (f64::from(map.output.w) * scale).round() as u32,
+        (f64::from(map.output.h) * scale).round() as u32,
+    );
+    let target = OutputTarget {
+        map: Some(map),
+        mirrored: true,
+        regions: selected.iter().map(|d| display_rect(d)).collect(),
+        generation: epoch,
+        ..Default::default()
+    };
+    Ok((Source::Region { rect: map.output, scale }, target, size, Some(list)))
+}
+
+fn display_rect(d: &DisplayInfo) -> Rect {
+    Rect { x: d.x, y: d.y, w: d.width as i32, h: d.height as i32 }
+}
+
+/// Keeps absolute input on output `name` when it moves or changes size. False once the output
+/// is gone, when input is let go.
+fn follow(input: &Mutex<Input>, name: &str) -> bool {
+    let map = match layout::query(name) {
+        Ok(map) => map,
+        Err(error) => {
+            tracing::warn!("output layout: {error:#}");
+            return true;
+        }
+    };
+    let target = input.lock().unwrap().target.clone();
+    let mut target = target.lock().unwrap();
+    if target.name != name || target.map == map {
+        return true;
+    }
+    tracing::info!(?map, "output {name} moved or resized; absolute input remapped");
+    target.map = map;
+    target.generation = target.generation.wrapping_add(1);
+    map.is_some()
 }
 
 #[allow(clippy::type_complexity)]
@@ -548,6 +801,7 @@ fn virtual_capture(
     epoch: u64,
     requested: &DisplayLayout,
     mode: Option<CurtainMode>,
+    can_arrange: bool,
 ) -> Result<(
     Source,
     OutputTarget,
@@ -558,6 +812,11 @@ fn virtual_capture(
     let bounds = requested
         .bounds()
         .context("invalid virtual monitor geometry")?;
+    // Without kscreen-doctor, KWin places one monitor where it likes, at the scale it remembers.
+    anyhow::ensure!(
+        can_arrange || (requested.monitors.len() == 1 && mode.is_none()),
+        "matching a layout of several monitors, or curtain mode, needs kscreen-doctor"
+    );
     let existing = layout::inventory()?;
     let neighbor = existing
         .displays
@@ -600,46 +859,53 @@ fn virtual_capture(
     let curtain = if let Some(mode) = mode {
         let keep = expected.iter().map(|(id, ..)| id.clone()).collect();
         Some(Curtain::begin(mode, keep, &mut arrange)?)
-    } else {
+    } else if can_arrange {
         curtain::command(&mut arrange)?;
+        None
+    } else {
         None
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let actual = layout::inventory()?;
-        if expected
-            .iter()
-            .zip(&requested.monitors)
-            .all(|((id, x, y, rect), monitor)| {
-                actual.displays.iter().any(|d| {
-                    d.id == *id
-                        && d.x == *x
-                        && d.y == *y
-                        && d.width == rect.width
-                        && d.height == rect.height
-                        && d.pixel_width == monitor.pixel_width
-                        && d.pixel_height == monitor.pixel_height
+    if can_arrange {
+        loop {
+            let actual = layout::inventory()?;
+            if expected
+                .iter()
+                .zip(&requested.monitors)
+                .all(|((id, x, y, rect), monitor)| {
+                    actual.displays.iter().any(|d| {
+                        d.id == *id
+                            && d.x == *x
+                            && d.y == *y
+                            && d.width == rect.width
+                            && d.height == rect.height
+                            && d.pixel_width == monitor.pixel_width
+                            && d.pixel_height == monitor.pixel_height
+                    })
                 })
-            })
-        {
-            break;
+            {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "KWin did not apply the requested virtual monitor sizes, scales, and positions"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "KWin did not apply the requested virtual monitor sizes, scales, and positions"
-        );
-        std::thread::sleep(Duration::from_millis(50));
     }
     let first = &expected[0].0;
-    let desktop = layout::query(first)?
-        .context("virtual outputs disappeared")?
-        .desktop;
-    let output = Rect {
-        x: i32::try_from(x)?,
-        y: i32::try_from(y)?,
-        w: i32::try_from(bounds.width)?,
-        h: i32::try_from(bounds.height)?,
+    let placed = layout::query(first)?.context("virtual outputs disappeared")?;
+    let output = if can_arrange {
+        Rect {
+            x: i32::try_from(x)?,
+            y: i32::try_from(y)?,
+            w: i32::try_from(bounds.width)?,
+            h: i32::try_from(bounds.height)?,
+        }
+    } else {
+        placed.output
     };
+    let desktop = placed.desktop;
     let scale = f64::from(requested.scale_120().context("no virtual displays")?) / 120.0;
     let source = if expected.len() == 1 {
         Source::Output {
@@ -722,12 +988,63 @@ impl DesktopPlatform for Kde {
         self.window.is_none()
     }
 
+    fn supports_display_selection(&self) -> bool {
+        self.window.is_none()
+    }
+
+    fn display_list(&self) -> Result<DisplayList, String> {
+        layout::inventory().map_err(|e| format!("{e:#}"))
+    }
+
+    /// One monitor captures at its pixel size; All at the densest monitor's scale, up to 2×.
+    fn source_size(&self, selected: &[&DisplayInfo]) -> Option<(u32, u32)> {
+        if let [display] = selected {
+            return Some((display.pixel_width, display.pixel_height));
+        }
+        let rects: Vec<Rect> = selected.iter().map(|d| display_rect(d)).collect();
+        let left = rects.iter().map(|r| r.x).min()?;
+        let top = rects.iter().map(|r| r.y).min()?;
+        let right = rects.iter().map(|r| r.x + r.w).max()?;
+        let bottom = rects.iter().map(|r| r.y + r.h).max()?;
+        let scale = selected
+            .iter()
+            .map(|d| f64::from(d.pixel_width) / f64::from(d.width.max(1)))
+            .fold(1.0, f64::max)
+            .min(2.0);
+        Some((
+            (f64::from(right - left) * scale).round() as u32,
+            (f64::from(bottom - top) * scale).round() as u32,
+        ))
+    }
+
+    fn supports_cursor_metadata(&self) -> bool {
+        self.embed_cursor && self.window.is_none()
+    }
+
+    fn clipboard_available(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    fn clipboard(&self, epoch: u64, action: ClipboardAction) -> ClipboardReply {
+        let live = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch);
+        match &self.clipboard {
+            Some(clipboard) if live => clipboard.exchange(action),
+            Some(_) => ClipboardReply::Denied,
+            None => ClipboardReply::Unavailable,
+        }
+    }
+
     fn app_details(&self) -> Vec<AppDetails> {
         if self.window.is_some() {
             return Vec::new();
         }
         let mut apps = super::steam::apps();
-        apps.extend(configured_games().into_iter().map(|app| AppDetails {
+        apps.extend(configured_games().into_iter().chain(kwin_apps()).map(|app| AppDetails {
             id: app.id,
             name: app.name,
             launch_uri: None,
@@ -736,8 +1053,9 @@ impl DesktopPlatform for Kde {
         apps
     }
 
-    fn app_capture_limits(&self, _: &AppDetails) -> Option<(u32, u32)> {
-        Some((3840, 2160))
+    /// Games have their own display; KWin apps use the stream's.
+    fn app_capture_limits(&self, app: &AppDetails) -> Option<(u32, u32)> {
+        (!kwin_apps().iter().any(|kwin| kwin.id == app.id)).then_some((3840, 2160))
     }
 
     fn capture_path(&self) -> Option<&'static str> {
@@ -759,6 +1077,16 @@ impl DesktopPlatform for Kde {
     ) -> Result<(), String> {
         if self.window.is_some() {
             return Err("this server shares one window".into());
+        }
+        if let Some(kwin) = kwin_apps().into_iter().find(|kwin| kwin.id == app.id) {
+            if !allowed() {
+                return Err("this device is not allowed to launch apps".into());
+            }
+            self.begin(epoch, format, None)?;
+            return self.launch(epoch, format, &kwin).map_err(|e| {
+                self.stop(epoch);
+                format!("{e:#}")
+            });
         }
         let game = start_game(app, format, allowed).map_err(|e| format!("{e:#}"))?;
         self.begin(epoch, format, Some(game))
@@ -788,6 +1116,10 @@ impl DesktopPlatform for Kde {
         true
     }
 
+    fn supports_touch(&self) -> bool {
+        self.window.is_none()
+    }
+
     fn audio_channels(&self) -> u8 {
         AudioCapture::default_channels()
     }
@@ -797,7 +1129,8 @@ impl DesktopPlatform for Kde {
     }
 
     fn virtual_display_limit(&self) -> Option<(u32, u32)> {
-        (self.can_arrange && self.window.is_none())
+        self.window
+            .is_none()
             .then_some((MAX_LAYOUT_EDGE, MAX_LAYOUT_EDGE))
     }
 
@@ -817,5 +1150,60 @@ impl Drop for Kde {
     fn drop(&mut self) {
         self.session.lock().unwrap().take();
         self.release_input();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use streetlight_proto::control::MouseButton;
+
+    /// Two 1000×1000 screens with a gap between them: x 0..1000 and 2000..3000.
+    fn all_displays() -> OutputTarget {
+        let regions = vec![Rect { x: 0, y: 0, w: 1000, h: 1000 }, Rect { x: 2000, y: 0, w: 1000, h: 1000 }];
+        let desktop = Rect { x: 0, y: 0, w: 3000, h: 1000 };
+        OutputTarget { map: Some(AbsMap { output: desktop, desktop }), mirrored: true, regions, ..Default::default() }
+    }
+
+    #[test]
+    fn all_displays_drops_presses_in_the_gaps_and_input_it_cannot_place() {
+        let target = all_displays();
+        let mut on_screen = false;
+        let press = InputEvent::MouseButton { button: MouseButton::Left, down: true };
+        let at = |x: u32| InputEvent::MouseAbs { x: (x * 65535 / 3000) as u16, y: 30000 };
+        assert_eq!(admit(&target, &mut on_screen, &press), Admit::Drop, "no position yet");
+        assert_eq!(admit(&target, &mut on_screen, &at(500)), Admit::Pass);
+        assert_eq!(admit(&target, &mut on_screen, &press), Admit::Pass);
+        assert_eq!(admit(&target, &mut on_screen, &at(1500)), Admit::Drop, "between the screens");
+        assert_eq!(admit(&target, &mut on_screen, &press), Admit::Drop);
+        let release = InputEvent::MouseButton { button: MouseButton::Left, down: false };
+        assert_eq!(admit(&target, &mut on_screen, &release), Admit::Pass, "a release is never held back");
+        assert_eq!(admit(&target, &mut on_screen, &at(2500)), Admit::Pass);
+        assert_eq!(admit(&target, &mut on_screen, &InputEvent::MouseMove { dx: 1, dy: 1 }), Admit::Drop);
+
+        let one = OutputTarget { map: Some(AbsMap { output: target.regions[0], desktop: target.regions[0] }), mirrored: true, ..Default::default() };
+        assert_eq!(admit(&one, &mut on_screen, &InputEvent::MouseMove { dx: 1, dy: 1 }), Admit::Pass);
+        let gone = OutputTarget { map: None, ..one };
+        assert_eq!(admit(&gone, &mut on_screen, &press), Admit::Release, "the mirrored display is gone");
+    }
+
+    /// The file picker holds input after input being delivered, one picker at a time.
+    #[test]
+    fn a_file_picker_holds_remote_input_until_it_closes() {
+        let input = Arc::new(Mutex::new(Input { failed: Some("no input devices in tests".into()), ..Default::default() }));
+        let delivering = input.lock().unwrap();
+        let picker = {
+            let input = input.clone();
+            std::thread::spawn(move || hold(&input))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!picker.is_finished(), "the picker must wait for input being delivered");
+        drop(delivering);
+        let held = picker.join().unwrap().expect("the first picker holds input");
+        assert!(hold(&input).is_none(), "one picker at a time");
+        assert!(input.lock().unwrap().held_by_picker);
+        drop(held);
+        assert!(!input.lock().unwrap().held_by_picker);
+        assert!(hold(&input).is_some());
     }
 }

@@ -7,7 +7,7 @@ use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{
 
 use streetlight_client_core::{Client, ClientCaps, Codec, ColorSpace, ConnectOptions, DisplayRequest, MediaSink, StreamRequest, VideoFrame};
 use streetlight_host_core::desktop::{Config, DesktopPlatform, Service, StreamFormat};
-use streetlight_proto::control::{AppDetails, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, DisplayInfo, DisplayList, DisplayTarget, InputEvent, Permissions, WakeRelayReply, WakeTarget};
+use streetlight_proto::control::{AppDetails, ChatAction, ChatReply, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, DisplayInfo, DisplayList, DisplayTarget, InputEvent, Permissions, WakeRelayReply, WakeTarget};
 
 #[derive(Default)]
 struct Fake {
@@ -31,6 +31,7 @@ struct Fake {
     gamepads: AtomicBool,
     displays: Mutex<Option<DisplayList>>,
     cursor: AtomicBool,
+    touch: AtomicBool,
 }
 
 impl DesktopPlatform for Fake {
@@ -77,6 +78,11 @@ impl DesktopPlatform for Fake {
     fn supports_display_selection(&self) -> bool { self.displays.lock().unwrap().is_some() }
     fn display_list(&self) -> Result<DisplayList, String> { self.displays.lock().unwrap().clone().ok_or("none".into()) }
     fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
+    fn supports_touch(&self) -> bool { self.touch.load(Ordering::Relaxed) }
+    fn source_size(&self, selected: &[&DisplayInfo]) -> Option<(u32, u32)> {
+        let [display] = selected else { return None };
+        Some((display.pixel_width, display.pixel_height))
+    }
     fn supports_dragged_file(&self) -> bool { true }
     fn supports_h264_444(&self) -> bool { self.h264_444.load(Ordering::Relaxed) }
     fn clipboard_available(&self) -> bool { self.text_clipboard.load(Ordering::Relaxed) }
@@ -535,7 +541,8 @@ fn paired(fake: &Arc<Fake>, configure: impl FnOnce(&mut Config)) -> (Service, te
     wait("pairing prompt", || service.status().pending.is_some());
     assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
     assert!(pairing.join().unwrap());
-    let fingerprint = service.status().devices.remove(0).fingerprint;
+    let fingerprint = streetlight_proto::pair::fingerprint_hex(
+        &streetlight_proto::net::Identity::load_or_create(viewer.path(), "client").unwrap().fingerprint());
     service.set_device_policy(&fingerprint, Some(Permissions::basic(true, true, true))).unwrap();
     (service, host, viewer, fingerprint)
 }
@@ -625,6 +632,18 @@ fn the_platform_display_list_is_read_for_every_request() {
     assert_eq!(client.displays().unwrap().displays.len(), 2, "a monitor plugged in since");
     client.start_display(small_request(), Some(DisplayTarget::Display("HDMI-A-1".into())), Count(Default::default())).unwrap();
     assert_eq!(fake.started.lock().unwrap().last().unwrap().1.displays, ["HDMI-A-1"]);
+
+    // A 4K monitor at 200% is 1920×1080 logical, but captures at its pixel size.
+    let mut scaled = display("DP-1", 0);
+    (scaled.pixel_width, scaled.pixel_height) = (3840, 2160);
+    *fake.displays.lock().unwrap() = Some(list(vec![scaled]));
+    let mut request = small_request();
+    (request.display.width, request.display.height) = (2560, 1440);
+    let caps = ClientCaps { max_width: 3840, max_height: 2160, ..client_caps() };
+    let client = Client::connect(ConnectOptions { host: format!("127.0.0.1:{}", service.port()), client_name: "4k".into(),
+        data_dir: viewer.path().into(), caps }).unwrap().0;
+    let info = client.start_display(request, None, Count(Default::default())).unwrap();
+    assert_eq!((info.width, info.height), (2560, 1440), "not held to the logical 1920×1080");
 }
 
 #[test]
@@ -678,6 +697,81 @@ impl MediaSink for Count {
         if frame.data.starts_with(b"frame") { self.0.fetch_add(1, Ordering::Relaxed); }
     }
     fn audio(&mut self, _: &[u8]) {}
+}
+
+#[test]
+fn viewers_send_touch_only_to_a_platform_that_takes_it() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let touch = || connect_with_welcome(service.port(), viewer.path()).1.capabilities.unwrap().touch;
+    let stream_touch = || {
+        let client = connect(service.port(), viewer.path());
+        client.start(small_request(), Count(Default::default())).unwrap();
+        client.send_input(InputEvent::Touch { id: 1, phase: streetlight_proto::control::TouchPhase::Down, x: 9, y: 9 });
+        client.send_input(InputEvent::Key { code: 30, down: true });
+        wait("input", || fake.input.lock().unwrap().iter().any(|(_, e)| matches!(e, InputEvent::Key { .. })));
+        let touched = fake.input.lock().unwrap().drain(..).any(|(_, e)| matches!(e, InputEvent::Touch { .. }));
+        client.stop();
+        touched
+    };
+    assert!(!touch());
+    assert!(!stream_touch(), "the platform takes no touch");
+    fake.touch.store(true, Ordering::Relaxed);
+    assert!(touch());
+    assert!(stream_touch());
+}
+
+#[test]
+fn new_devices_with_control_can_get_controllers_and_apps() {
+    let fake = Arc::new(Fake::default());
+    fake.has_apps.store(true, Ordering::Relaxed);
+    let grants = |configure: fn(&mut Config)| {
+        let (service, ..) = paired(&fake, configure);
+        let device = service.status().devices.remove(0);
+        (device.gamepad, device.apps)
+    };
+    assert_eq!(grants(|_| {}), (false, false));
+    assert_eq!(grants(|config| config.new_device_controllers_and_apps = true), (false, false), "view only");
+    assert_eq!(grants(|config| (config.new_device_permissions, config.new_device_controllers_and_apps) = (Permissions::legacy(), true)), (true, true));
+}
+
+/// From the KDE host's tests: another viewer's start is refused before it touches the running
+/// capture, and chat answers only the current stream.
+#[test]
+fn a_competing_start_leaves_the_stream_alone_and_chat_needs_the_current_epoch() {
+    let fake = Arc::new(Fake::default());
+    // A second device the host already trusts: pairing again from this address is rate limited.
+    let other = tempfile::tempdir().unwrap();
+    let second = streetlight_proto::pair::fingerprint_hex(
+        &streetlight_proto::net::Identity::load_or_create(other.path(), "client").unwrap().fingerprint());
+    let (service, _host, viewer, fingerprint) = paired(&fake, |config| {
+        std::fs::write(config.data_dir.join("clients.json"), serde_json::to_vec(&[device(&second, true)]).unwrap()).unwrap();
+    });
+    assert_ne!(fingerprint, second);
+    for entry in std::fs::read_dir(viewer.path()).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with("client.") {
+            std::fs::copy(entry.path(), other.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let mut permissions = Permissions::basic(true, true, true);
+    permissions.chat = true;
+    service.set_device_policy(&fingerprint, Some(permissions)).unwrap();
+    let client = connect(service.port(), viewer.path());
+    let info = client.start(small_request(), Count(Default::default())).unwrap();
+    let epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
+    assert!(matches!(client.chat_at(epoch, ChatAction::Post("hello".into())).unwrap(), ChatReply::Posted(_)));
+    assert!(client.chat_at(epoch ^ 1, ChatAction::Since(0)).is_err_and(|e| e.to_string().contains("session changed")));
+
+    let started = fake.started.lock().unwrap().len();
+    let Err(error) = connect(service.port(), other.path()).start(small_request(), Count(Default::default())) else {
+        panic!("a second viewer must not start while the first streams");
+    };
+    assert!(format!("{error:#}").contains("host busy"), "{error:#}");
+    assert_eq!(fake.started.lock().unwrap().len(), started);
+    assert!(fake.stopped.lock().unwrap().is_empty(), "the running capture was stopped");
+    assert_eq!(service.status().client_fingerprint.as_deref(), Some(fingerprint.as_str()));
+    assert!(matches!(client.chat_at(epoch, ChatAction::Since(0)).unwrap(), ChatReply::Page(page) if page.len() == 1));
 }
 
 fn wait(what: &str, mut done: impl FnMut() -> bool) {

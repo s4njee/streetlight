@@ -37,7 +37,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 printf 'Artifacts: %s\n' "$S"
-timeout 150 ./target/release/streetlight-host serve > "$S/host.log" 2>&1 & HP=$!
+timeout 150 ./target/release/streetlight-host serve ${STREETLIGHT_SERVE:-} > "$S/host.log" 2>&1 & HP=$!
 for _ in {1..100}; do [[ -f "$XDG_RUNTIME_DIR/streetlight/token" ]] && break; kill -0 "$HP"; sleep .1; done
 output_name() {
     python3 -c 'import json,urllib.request; s=json.load(urllib.request.urlopen("http://127.0.0.1:47990/api/status"))["status"]; print(s["output_name"] if s["streaming"] else "")'

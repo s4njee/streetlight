@@ -135,20 +135,35 @@ it knows, and its config keeps adaptive bitrate on. xv builds `StreamFormat` by 
   with the stream and the viewer's report. The virtual monitor was gone afterwards. The step 0
   run had 464.
 
-**Step 3 · KDE features in the platform (L).**
-- KWin apps with window placement and `stop_on_disconnect`
-- display selection, All, and the layout watcher
-- cursor metadata
-- clipboard
-- focus on press
-- the file-picker gate
-- plain virtual displays without `kscreen-doctor`
-- the remaining settings
-
-Port the KDE-specific tests from `server.rs`:
-- the clipboard and chat epoch checks over QUIC
-- rumble reaching the viewer
-- a competing start that must not touch the current capture
+**Step 3 · KDE features in the platform (L). Done.**
+- **KWin apps.** Apps in `settings.json` with a command run on the stream's own monitor, with a
+  script placing their windows there. When mirroring, they run wherever KWin puts them.
+  `stop_on_disconnect` applies when the stream ends. Games still use gamescope at their own size.
+- **Display selection.** One monitor captures at its pixel size. All captures the desktop at the
+  densest monitor's scale, up to 2×; input in the gaps between screens is dropped.
+  - A single display (or our own virtual one) that moves keeps input mapped to it.
+  - The stream ends if that display goes, or if anything in the layout changes during All. The
+    old host also ended a chosen single display's stream on any change.
+- **Cursor and clipboard.** Cursor metadata goes to viewers that ask for it, unless
+  `embed_cursor` is off. The desktop's text clipboard is answered for the current stream only.
+- **Focus and the file picker.** A press focuses the stream's monitor when a placement script is
+  loaded. `Kde::hold_input` lets go of held input and drops remote input while a file picker is
+  open; the web page uses it in step 4.
+- **Without `kscreen-doctor`**, one virtual display still works where KWin places it. Several
+  monitors and curtain mode still need it.
+- **Settings.** `rc_mode` and `embed_cursor` are read, and streams may be up to 8192 on a side as
+  before.
+- **What the e2e found in the service.** Both fixes are in host-core with tests; the Mac host is
+  unchanged.
+  - `Config.new_device_controllers_and_apps`: a newly paired device that may control also gets
+    the controller and app grants. Without it, gamepads didn't work for new devices.
+  - `DesktopPlatform::supports_touch`: the service advertised no touch and dropped it.
+- **Tests.**
+  - The old host's competing-start and chat-epoch checks are service tests now. Its clipboard
+    and rumble checks were already covered there.
+  - The All input gate and the picker hold are unit tests in `desktop/kde.rs`.
+- **Checked on the live desktop (2026-12-17):** `e2e.sh` passed in full against
+  `serve --service`, and the loss matrix matched the baseline (docs/TESTING.md).
 
 **Step 4 · Web page and scripts on the service (M).**
 - Point `web.rs` at the service: status, PIN, devices, sharing, chat, files and settings.

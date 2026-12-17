@@ -68,6 +68,9 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// The displays a viewer may select now, when `supports_display_selection`. The service caps
     /// the list's maximum size at the configured one.
     fn display_list(&self) -> Result<DisplayList, String> { Err("display selection is not supported".into()) }
+    /// The size the selected displays are captured at, when that isn't their logical size: a
+    /// scaled monitor captures at its pixel size. Streams fit within it.
+    fn source_size(&self, _selected: &[&DisplayInfo]) -> Option<(u32, u32)> { None }
     fn supports_wake_relay(&self) -> bool { false }
     fn supports_curtain(&self) -> bool { false }
     fn supports_input_only(&self) -> bool { false }
@@ -101,6 +104,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn input(&self, epoch: u64, event: InputEvent);
     /// Receive controller snapshots and disconnects through `input` on this platform.
     fn accepts_gamepads(&self) -> bool { false }
+    /// Viewers may send touch (`InputEvent::Touch`), for a touchscreen on the host.
+    fn supports_touch(&self) -> bool { false }
     /// Channel count of the current audio source, bounded by supported layouts.
     fn audio_channels(&self) -> u8 { 2 }
     /// The maximum size of the captured region for a virtual-monitor session.
@@ -190,6 +195,10 @@ pub struct Config {
     /// What a newly paired device may do. Default: view and audio, no control.
     #[serde(default = "default_new_device")]
     pub new_device_permissions: Permissions,
+    /// Newly paired devices that may control also get the controller and app grants, as on
+    /// the KDE host, where control has always included both.
+    #[serde(default)]
+    pub new_device_controllers_and_apps: bool,
 }
 
 /// Session file transfer needs `file-io` (Linux, macOS and Windows). Elsewhere every session's room is
@@ -230,7 +239,7 @@ impl Config {
             control_port: streetlight_proto::control::CONTROL_PORT, media_port: streetlight_proto::control::MEDIA_PORT,
             max_width: default_max_width(), max_height: default_max_height(), max_fps: default_max_fps(),
             max_bitrate_kbps: default_max_bitrate(), live_video_quality: false, adaptive_bitrate: true, advertise: true, mdns_service: default_mdns_service(),
-            mdns_txt: BTreeMap::new(), new_device_permissions: default_new_device() }
+            mdns_txt: BTreeMap::new(), new_device_permissions: default_new_device(), new_device_controllers_and_apps: false }
     }
 }
 
@@ -468,6 +477,7 @@ impl State {
         if input_only {
             if keyboard_or_mouse { self.platform.input_only(epoch, event); }
         } else if keyboard_or_mouse
+            || (matches!(event, InputEvent::Touch { .. }) && self.platform.supports_touch())
             || (gamepad && self.platform.accepts_gamepads()
                 && matches!(event, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. })) {
             self.platform.input(epoch, event);
@@ -518,7 +528,7 @@ impl Host for State {
         if virtual_display { extensions.push(MATCH_DISPLAY_LAYOUT); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
-            keyboard_mouse: true, touch: false, gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
+            keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
     }
     fn hardware_video_profiles(&self) -> Option<&[streetlight_proto::video_caps::VideoProfile]> {
         self.config.hardware_video.as_deref()
@@ -551,7 +561,10 @@ impl Host for State {
             }
         }
     }
-    fn remember(&self, client: PairedClient) -> Result<()> {
+    fn remember(&self, mut client: PairedClient) -> Result<()> {
+        if self.config.new_device_controllers_and_apps && client.permissions.control {
+            (client.gamepad, client.apps) = (true, true);
+        }
         let mut guard = self.trust.lock().unwrap();
         let mut trust = guard.clone();
         trust.retain(|p| p.fingerprint != client.fingerprint);
@@ -953,7 +966,8 @@ impl State {
         let list = self.displays()?;
         let selected = if app_limits.is_some() || layout.is_some() || (list.displays.is_empty() && target.is_none()) { Vec::new() }
             else { list.selection(target.as_ref()).context("selected display is not shared by the host")? };
-        let (source_w, source_h) = if selected.is_empty() { (self.config.width, self.config.height) } else {
+        let (source_w, source_h) = if selected.is_empty() { (self.config.width, self.config.height) }
+            else if let Some(size) = self.platform.source_size(&selected) { size } else {
             let left = selected.iter().map(|d| i64::from(d.x)).min().unwrap();
             let top = selected.iter().map(|d| i64::from(d.y)).min().unwrap();
             let right = selected.iter().map(|d| i64::from(d.x) + i64::from(d.width)).max().unwrap();

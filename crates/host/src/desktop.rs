@@ -30,7 +30,7 @@ impl Host {
     /// Opens the service on the KDE host's ports, identity and trusted devices
     /// (`~/.config/streetlight`). Must not run inside a Tokio runtime: the service has its own.
     pub fn open(settings: Settings) -> Result<Self> {
-        let kde = Arc::new(Kde::probe(&settings.render_node)?);
+        let kde = Arc::new(Kde::probe(&settings.render_node).map(|kde| kde.configure(&settings))?);
         let config = config(&settings, &kde)?;
         let service = Arc::new(Service::open(config, kde.clone())?);
         kde.attach(&service);
@@ -53,13 +53,15 @@ fn config(settings: &Settings, kde: &Kde) -> Result<Config> {
     }
     config.hardware_video = Some(profiles);
     config.max_fps = 240;
-    config.max_width = kde.size.0.min(3840);
-    config.max_height = kde.size.1.min(2160);
+    // A stream fits the selected displays; the old host allowed up to 8192 on a side.
+    config.max_width = 8192;
+    config.max_height = 8192;
     config.max_bitrate_kbps = settings.max_bitrate_kbps;
     config.adaptive_bitrate = settings.adaptive_bitrate;
     config.live_video_quality = true;
     // Devices paired here have always been able to control (TRUST-1 decides whether that changes).
     config.new_device_permissions = Permissions::legacy();
+    config.new_device_controllers_and_apps = true;
     config.mdns_txt.insert("v".into(), env!("CARGO_PKG_VERSION").into());
     Ok(config)
 }

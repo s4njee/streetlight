@@ -39,7 +39,7 @@ export RUST_LOG=info
 export NO_COLOR=1
 mkdir -p "$XDG_CONFIG_HOME/streetlight"
 printf '%s\n' '{"adaptive_bitrate":false}' > "$XDG_CONFIG_HOME/streetlight/settings.json"
-timeout 180 ./target/release/streetlight-host serve > "$S/host.log" 2>&1 & HP=$!
+timeout 180 ./target/release/streetlight-host serve ${STREETLIGHT_SERVE:-} > "$S/host.log" 2>&1 & HP=$!
 for _ in {1..100}; do
     [[ -f "$XDG_RUNTIME_DIR/streetlight/token" ]] && break
     kill -0 "$HP" 2>/dev/null || { cat "$S/host.log"; exit 1; }
