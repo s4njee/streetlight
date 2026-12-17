@@ -1,0 +1,358 @@
+# Streetlight backlog
+
+Ideas for turning Streetlight into a full remote desktop and game-streaming app.
+Checked against the working tree on 2026-12-15, including uncommitted changes.
+
+This file holds the product-wide list. Detailed stories that already exist stay where
+they are, and items here link to them:
+
+- [backlog-windows.md](backlog-windows.md): the Windows viewer and the Steam work it needs (WIN-*)
+- [plan-desktop.md](plan-desktop.md): the desktop roadmap (DT-*)
+- [docs/GAMESCOPE.md](docs/GAMESCOPE.md): games in their own compositor (G0–G5)
+- [streetlight-android.md](streetlight-android.md) and [streelight-ios.md](streelight-ios.md): the mobile viewers
+
+**Size** is scope, not time. **S**: one crate or one screen. **M**: host and one client, or
+a protocol change. **L**: several platforms, or a new subsystem. **XL**: a project with
+its own plan.
+
+## Where things stand
+
+The streaming engine is strong: zero-copy capture, low latency, loss recovery, pairing
+and per-device permissions all work. The main gap is that **the shared protocol and cores
+are well ahead of the apps**. `host-core` and `client-core` already implement features that
+`streetlight-host` doesn't offer and no viewer in this repo shows.
+
+| Feature | Protocol and cores | `streetlight-host` (KDE) | Viewers with it |
+|---|---|---|---|
+| Plain-text clipboard | Yes | Yes | iOS, Android. **Not Linux/Pi or Mac** |
+| Session chat | Yes | Yes | iOS, Android. **Not Linux/Pi or Mac** |
+| File transfer | Yes | Yes | **iOS only** |
+| App and game launch | Yes | Yes | **Linux/Pi only** |
+| Game controllers | Yes | Yes | Linux/Pi, iOS. Not Mac or Android |
+| Controller rumble | Yes | Yes | Linux/Pi, iOS. Not tried on real pads (NOW-1) |
+| App details and artwork | Yes | No | None |
+| Images and HTML on the clipboard | Yes | No | None |
+| Wake-on-LAN, and wake through another host | Yes | No | None |
+| Live frame-rate change, resize without restarting | Yes | Bitrate only | Bitrate only |
+| Curtain mode (privacy screen) | Yes | No | None |
+| Input-only sessions | Yes | No | None |
+| Virtual monitors matching the viewer's layout | Yes | No | None |
+| H.264 4:4:4 for sharp text | Yes | Encoder exists, not offered | None |
+| HDR10 | Yes | Guarded; capture blocked | None verified |
+| 5.1 and 7.1 audio | Yes | Capture supports it; streams are stereo | Stereo only |
+
+## Suggested order
+
+1. **Fix and connect what exists:** NOW-1 to NOW-6.
+2. **Make it good for games:** GAME-1 to GAME-5.
+3. **Make it a daily remote desktop:** DESK-1 to DESK-5.
+4. **Make it installable by someone else:** SHIP-1 to SHIP-4.
+5. **Reach more places:** the Windows viewer, NVIDIA and Intel hosts, then access from outside the LAN.
+
+---
+
+## NOW: finish what's started
+
+**NOW-1 · Feel controller rumble on real hardware (S).**
+The host now answers games' rumble requests and sends them to the viewer, and the Linux/Pi
+and iOS viewers play them. Before this, a game's request froze for 30 seconds. It's tested
+with virtual controllers only.
+*Done when:* an Xbox pad and a DualSense rumble in a real game from the Pi and an iPad, and
+stop promptly when the stream ends. Windows still needs playback (WIN-504).
+
+**NOW-2 · Move `streetlight-host` onto the shared desktop service (L).**
+The KDE host has its own session code in [server.rs](crates/host/src/server.rs). The Mac
+host uses `host-core`'s `desktop::Service`, where most new features land. Until the two
+meet, every feature is built twice or is missing on KDE.
+*Done when:* KDE implements `DesktopPlatform`, the old session code is gone, and
+`scripts/e2e.sh` and the loss matrix match their earlier results.
+*Plan:* [plan-kde-host.md](plan-kde-host.md). xv already has most of the KDE platform.
+
+**NOW-3 · Finish Steam games with Steam already open (M).**
+`capture/gamescope/steam.rs` has the launch handshake, but nothing calls it and there's no
+`streetlight-run` command.
+*Done when:* GAMESCOPE.md G3 passes with two real games. Same as WIN-501.
+
+**NOW-4 · Clipboard and chat in the Linux/Pi and Mac viewers (M).**
+The Mac app has both when it's the host, but not when it's the viewer. On Linux, add them
+to `web/client` and its bridge; the planned Windows viewer reuses that UI, so it benefits too.
+*Done when:* both work from each viewer against KDE and Mac hosts. Files are DESK-4.
+
+**NOW-5 · App launcher in the native viewers (M).**
+Mac, Android and the SwiftUI iOS app can show a desktop but can't pick a game.
+*Done when:* each shows the host's app list and can start an entry.
+
+**NOW-6 · Automated checks on every push (M).**
+There's no CI. Build and test Linux, macOS, Windows (shared crates) and Android, plus
+protocol compatibility fixtures for v3 and v4.
+*Done when:* a broken build or wire change is caught before merge.
+
+---
+
+## GAME: playing games
+
+**GAME-1 · Steam library with artwork (M).** Import installed games automatically, with box
+art, using the existing `AppDetails` message. Add Lutris, Heroic and emulators through the
+same importer. Steam part: WIN-502.
+*Done when:* a fresh host lists installed games with no hand editing.
+
+**GAME-2 · Resume, quit and switch games (M).** Show what's running and offer **Resume**,
+**Quit** and **Switch**. Keep the game alive for a set time after a dropout. gamescope apps
+currently stop with the stream, so a network blip can end a game.
+*Done when:* a dropped viewer returns to the same game, including in gamescope.
+
+**GAME-3 · Verified 120, 144 and 165 Hz (M).** The host accepts up to 240 fps, but high
+refresh has never been measured. Same as WIN-503.
+*Done when:* 1440p120 runs for 30 minutes with the actual rate reported to the viewer.
+
+**GAME-4 · Better controllers (L).** Everything appears as an Xbox 360 pad today. Add a
+DualSense-style pad with gyro, touchpad, light bar and battery level, then back paddles.
+Needs a new protocol pad type.
+*Done when:* Steam Input sees gyro from a DualSense connected to a viewer.
+
+**GAME-5 · Controller support on Mac and Android (S each).** The protocol and host are ready.
+*Done when:* an Xbox pad and a DualSense work on both.
+
+**GAME-6 · On-screen controls for touch (M).** Virtual sticks and buttons with editable
+layouts saved per game, plus gyro aiming from the phone.
+
+**GAME-7 · Automatic mouse capture (M).** Detect when a game grabs the pointer and lock it
+on the viewer. Also draw the missing pointer in gamescope (G5). Same as WIN-505.
+
+**GAME-8 · Frame pacing choices (M).** Offer **Lowest latency** and **Smoothest**, and use
+variable refresh on viewers that support it.
+*Done when:* frame-time jitter is measured in both modes.
+
+**GAME-9 · Surround sound (M).** Capture and protocol support 5.1 and 7.1. Connect them in
+the KDE session and add multichannel output to the viewers.
+
+**GAME-10 · Microphone to the host (M).** Voice chat in games and calls. Needs a virtual
+microphone on the host, a separate permission and a visible indicator.
+
+**GAME-11 · HDR (L, blocked).** The encoder path exists, but KWin rejected 10-bit capture
+when last tested and gamescope's stream is 8-bit. Recheck on each KWin release.
+
+**GAME-12 · Per-game profiles (S).** Remember resolution, frame rate, bitrate, codec and
+controller layout for each game.
+
+**GAME-13 · Couch co-op over the network (L).** Several viewers in one game, each with their
+own controller and no keyboard or mouse access. Depends on DESK-6.
+
+---
+
+## DESK: everyday remote desktop
+
+**DESK-1 · Reconnect without losing your place (M).** Keep the virtual monitor and its
+windows for a grace period after a dropout, and follow a viewer that moves from Wi-Fi to
+cellular.
+*Done when:* a 20-second outage returns to the same window layout, still view-only until
+the user takes control.
+
+**DESK-2 · Resize the desktop with the window (M).** A new size currently needs a new
+stream. The resize message exists in the shared core.
+*Done when:* resizing the viewer or rotating a tablet gives a sharp picture without
+reconnecting. Physical monitors never change.
+
+**DESK-3 · Images and formatted text on the clipboard (M).** Implemented in the shared
+protocol. Add it to the KDE host and each viewer.
+
+**DESK-4 · File transfer everywhere (M).** Add it to the Mac, Android and Linux viewers,
+then drag and drop and resuming interrupted transfers.
+
+**DESK-5 · Sharp text mode (M).** Normal video blurs coloured text. Offer the existing H.264
+4:4:4 path as **Sharp text** where the viewer can decode it. It encodes on the CPU, so
+measure the cost and limit size or frame rate if needed.
+
+**DESK-6 · More than one viewer (L).** The host refuses a second viewer. Allow one person in
+control and others watching, with handoff. Same as DT-801.
+
+**DESK-7 · Multiple monitors in separate windows (L).** Virtual monitors that match the
+viewer's own arrangement. The layout message exists; KDE needs several streams at once.
+
+**DESK-8 · Privacy screen (M).** Blank the host's monitors and block its local keyboard
+during a session. The protocol calls this curtain mode. There must be a local way out that
+always works.
+
+**DESK-9 · Private audio (S).** The host captures its normal output, so sound also plays in
+the room. Offer a virtual output for the length of the stream.
+*Done when:* the old default output always comes back, even after a crash.
+
+**DESK-10 · Keep the host awake (S).** I found no sleep or screen-lock inhibition. Hold it
+only while streaming.
+
+**DESK-11 · Type any text (M).** Only key positions are sent, so emoji, autocorrect,
+dictation and some languages don't work from phones. Add a text input message.
+
+**DESK-12 · Pen and stylus (M).** Pressure, tilt, hover and eraser for Apple Pencil and
+S Pen, as a virtual drawing tablet.
+
+**DESK-13 · Locked and signed-out computers (XL).** Streaming covers only a signed-in,
+unlocked session. This is the biggest gap for unattended use and needs a security design
+first. Currently outside plan-desktop.md.
+
+**DESK-14 · Phone as trackpad and keyboard (S).** Input-only sessions exist in the shared
+core. Add KDE support and a mobile screen. Useful for a TV PC.
+
+**DESK-15 · Session recording (M).** Save the received video on the viewer, with a visible
+indicator. Off by default.
+
+---
+
+## REACH: connecting from anywhere
+
+**REACH-1 · Wake a sleeping PC (M).** Store the host's network address when paired and offer
+**Wake**. The messages exist, including relaying through another host that's awake.
+Related: WIN-702.
+
+**REACH-2 · Guided VPN setup (S).** Streaming over Tailscale or WireGuard is the supported
+route today. Detect those addresses, try every known route, and set packet size and bitrate
+to suit.
+
+**REACH-3 · Direct internet connections (XL).** Connect through home routers without a VPN,
+with an optional self-hosted relay that can't read the stream. The current plans rule this
+out, so it needs a decision first.
+
+**REACH-4 · Connection test (S).** Measure speed, loss and delay before streaming, then
+recommend settings.
+
+---
+
+## VIDEO: quality and latency
+
+**VIDEO-1 · Recover without full keyframes (L).** Unrecoverable loss costs a large IDR frame,
+which can cause more loss on weak Wi-Fi. Try intra refresh or reference invalidation where
+the VA-API driver allows it.
+*Done when:* recovery traffic and stall length beat the current loss matrix.
+
+**VIDEO-2 · Adaptive error correction (M).** The repair percentage is fixed for a stream.
+Raise it on lossy links and lower it on clean ones, within the same bitrate budget.
+
+**VIDEO-3 · Automatic pacing (S).** Users must currently know to set pacing for Wi-Fi. Derive
+it from bitrate and measured link behaviour.
+
+**VIDEO-4 · Skip a conversion for games (S).** Take NV12 straight from gamescope. Same as G4.
+
+**VIDEO-5 · Idle desktop savings (S).** Measure bitrate, GPU and battery use on a still
+desktop, then lower the frame rate when nothing changes.
+
+**VIDEO-6 · Quality benchmarks (M).** Compare codecs and rate control with a repeatable test.
+Covers the unfinished QVBR and VMAF work in plan.md.
+
+**VIDEO-7 · Faster 4K decode on the Pi (M).** p95 is 10.5–11 ms against an 8 ms target. It
+already sustains 4K60, so this is an improvement rather than a blocker.
+
+---
+
+## HOSTS: more computers can share
+
+**HOST-1 · NVIDIA and Intel GPUs (L).** Encoding is VA-API and tested only on AMD. Verify
+Intel first, since it also uses VA-API, then add NVENC.
+
+**HOST-2 · Choose the GPU automatically (S).** The default is fixed to `renderD128`, which
+can be the wrong GPU on a laptop or multi-GPU PC.
+
+**HOST-3 · GNOME, Hyprland and other desktops (L).** The portal mode is limited to 1080p30
+with no audio, gamepads or app launch. Lift those limits one at a time. gamescope streams
+shouldn't need KDE and could come first.
+
+**HOST-4 · Windows host (XL).** Opens Streetlight to most gaming PCs. Deferred as DT-402. The
+shared desktop service already gives it a starting point.
+
+**HOST-5 · Headless Linux host (L).** Stream from a PC with no monitor or signed-in desktop,
+starting with games in gamescope.
+
+**HOST-6 · Better Mac host (M).** Verify several monitors and real input, then add virtual
+displays if macOS allows it.
+
+## VIEWERS: more screens to watch on
+
+**VIEW-1 · Windows viewer (XL).** Already planned in full in
+[backlog-windows.md](backlog-windows.md).
+
+**VIEW-2 · Steam Deck (M).** Package the Linux viewer, make it fully usable with a controller,
+and launch it from Gaming Mode.
+
+**VIEW-3 · Android TV and Google TV (M).** Adapt the Android app for a remote and controller.
+
+**VIEW-4 · Apple TV (M).** Reuse the iOS core and renderer with a focus-based interface.
+
+**VIEW-5 · Browser viewer (XL).** Useful for quick help sessions. It needs a WebRTC or
+WebTransport gateway and will have higher latency.
+
+**VIEW-6 · Several hosts at once (M).** Tabs or windows with separate connections. Same as
+DT-802.
+
+---
+
+## UX: easy to use and understand
+
+**UX-1 · First-run setup (M).** Check the GPU, input permission, audio, firewall and desktop
+support, and explain how to fix each problem.
+*Done when:* a new user reaches a first stream without editing a file.
+
+**UX-2 · Host tray app (M).** Show who's connected, approve pairing from a notification, and
+pause or disconnect. Today that needs a browser page or terminal.
+
+**UX-3 · One stats overlay (S).** Show the same numbers on every viewer, plus a plain
+explanation such as "Wi-Fi is dropping packets" or "this device can't decode fast enough".
+
+**UX-4 · Support bundle (S).** Export logs and stats from both ends without PINs, keys,
+addresses or screen contents.
+
+**UX-5 · Customizable shortcuts (S).** Including one to release control that always works.
+
+**UX-6 · Accessibility and translation (M).** Full keyboard, controller and screen-reader use.
+Move text into translation files before there's much more of it.
+
+## TRUST: security
+
+**TRUST-1 · Safer permissions for new devices (S).** A device paired with the KDE host gets
+view, **control** and audio at once. The shared service defaults to view and audio only.
+Ask during pairing instead.
+
+**TRUST-2 · QR pairing (S).** Faster than typing a PIN, and it can carry a much stronger
+secret than four digits. Keep the PIN as a fallback.
+
+**TRUST-3 · Connection history and alerts (S).** Record who connected, when and with what
+access. Notify the host when a session starts.
+
+**TRUST-4 · Expiring access (S).** Allow a device for an hour, a day or until revoked.
+
+**TRUST-5 · Fuzzing and outside review (M).** Fuzz every parser that sees network data. Get a
+review before REACH-3 or DESK-13 ships.
+
+## SHIP: install and update
+
+**SHIP-1 · Linux packages (M).** Arch/AUR first, then Flatpak for the viewer and packages for
+Fedora, Debian and Raspberry Pi OS. Today every install builds from source.
+
+**SHIP-2 · Signed mobile and Mac apps (M).** TestFlight, a Play testing track and a notarized
+Mac app. Signing accounts and keys are yours to provide.
+
+**SHIP-3 · Versions and updates (S).** Publish releases with notes, show both versions in the
+app, and explain which side needs updating when they don't match.
+
+**SHIP-4 · Tested hardware list (S).** Combine the device matrices into one public page that
+separates tested, expected and unsupported.
+
+**SHIP-5 · Update the README (S).** It's behind the code. For example, it says the iOS app
+hasn't been built, but the device matrix records it running on an iPad.
+
+---
+
+## Decisions to make
+
+1. **What comes first: games or remote desktop?** I'd do games first. That's where low latency
+   sets Streetlight apart.
+2. **Who is it for?** If it's only for your devices, SHIP and much of UX can wait. If it's for
+   other people, they move ahead of most new features.
+3. **Should it work over the internet without a VPN?** REACH-3 brings relay costs, abuse
+   handling and a larger attack surface. I'd improve the VPN route first.
+4. **How does Streetlight relate to xv?** Code comments say xv uses these crates for its own
+   host. Decide which features belong in the shared crates and which app ships them, or the
+   gap in the table above will keep growing.
+
+## Left out for now
+
+Cloud accounts, hosted game servers, remote printing, VNC/RDP compatibility and hosting from
+a phone. Each adds a lot of work without making the core experience better.

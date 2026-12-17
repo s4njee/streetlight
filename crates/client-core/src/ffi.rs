@@ -533,3 +533,31 @@ pub unsafe extern "C" fn sl_input_gamepad(c: *const Client, id: u8, buttons: u32
 pub unsafe extern "C" fn sl_input_gamepad_disconnected(c: *const Client, id: u8) {
     unsafe { &*c }.send_input(InputEvent::GamepadDisconnected { id });
 }
+
+/// `SLRumble` in StreetlightCore.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SlRumble {
+    pub id: u8,
+    pub low: u16,
+    pub high: u16,
+    pub duration_ms: u16,
+}
+
+/// Writes the rumble commands received since the last call, at most one per controller, and
+/// returns how many. Poll it every few frames while controllers are in use: unread commands
+/// expire after 100 ms.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, and `out` must have room for
+/// `capacity` commands; both valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_take_rumble(c: *const Client, out: *mut SlRumble, capacity: usize) -> usize {
+    if out.is_null() { return 0; }
+    let commands = unsafe { &*c }.take_gamepad_rumble();
+    let count = commands.len().min(capacity);
+    for (i, r) in commands.into_iter().take(count).enumerate() {
+        unsafe { out.add(i).write(SlRumble { id: r.id, low: r.low, high: r.high, duration_ms: r.duration_ms }) };
+    }
+    count
+}

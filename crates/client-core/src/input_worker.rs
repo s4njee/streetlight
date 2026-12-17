@@ -44,7 +44,7 @@ pub(crate) enum Command {
 }
 
 fn stream_accepts_input(shared: &Shared) -> bool {
-    shared.streaming.load(Ordering::Acquire)
+    shared.active_session()
         && shared.permissions.lock().unwrap().is_none_or(|p| p.view && p.control)
 }
 
@@ -122,8 +122,13 @@ pub(crate) async fn run(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver
                 while let Ok(next) = rx.try_recv() {
                     match next {
                         Command::Send(next_stamp, InputEvent::MouseMove { dx: x, dy: y }) if next_stamp == stamp => {
-                            dx = dx.saturating_add(x);
-                            dy = dy.saturating_add(y);
+                            if let (Some(sum_x), Some(sum_y)) = (dx.checked_add(x), dy.checked_add(y)) {
+                                dx = sum_x;
+                                dy = sum_y;
+                            } else {
+                                pending = Some(Command::Send(next_stamp, InputEvent::MouseMove { dx: x, dy: y }));
+                                break;
+                            }
                         }
                         other => { pending = Some(other); break; }
                     }

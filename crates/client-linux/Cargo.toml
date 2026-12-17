@@ -23,6 +23,9 @@ cpal = "0.16"
 gilrs = "0.11"
 webkit6 = { version = "0.6", optional = true }
 
+[dev-dependencies]
+evdev = "0.13"
+
 [features]
 default = []
 webview = ["dep:webkit6"]

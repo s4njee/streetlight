@@ -178,6 +178,81 @@ pub(super) async fn connect_transport(
     .context("connection timed out")?
 }
 
+/// One route to a host, learned from a transport handshake alone.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub addr: SocketAddr,
+    /// The host certificate's fingerprint, as hex.
+    pub fingerprint: String,
+    /// Round trip measured by the handshake.
+    pub rtt: Duration,
+}
+
+/// The reason a probe closes its connection; hosts log it quietly.
+pub const PROBE_CLOSE: &[u8] = b"probe";
+
+/// Handshakes with every address at once and closes each connection without saying Hello, so
+/// the host starts no session. Returns when every address has answered or failed, `settle`
+/// after the first answer, or at `timeout`. Addresses still pending then are left out.
+pub fn probe(
+    addresses: &[String],
+    data_dir: &std::path::Path,
+    settle: Duration,
+    timeout: Duration,
+) -> Result<Vec<(String, std::result::Result<Probe, String>)>> {
+    use streetlight_proto::net::{self, Identity};
+    let identity = Identity::load_or_create(data_dir, "client")?;
+    let config = net::desktop_client_config(&identity)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(async move {
+        let mut attempts = JoinSet::new();
+        for text in addresses.iter().cloned() {
+            let config = config.clone();
+            attempts.spawn(async move {
+                let query = text.clone();
+                let result = async {
+                    let address = tokio::task::spawn_blocking(move || {
+                        resolve_candidates(&query)?.into_iter().next().context("no address")
+                    }).await??;
+                    let bind = if address.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                    let mut endpoint = quinn::Endpoint::client(bind.parse()?)?;
+                    endpoint.set_default_client_config(config);
+                    let conn = endpoint.connect(address, "streetlight")?.await?;
+                    let fingerprint = net::peer_fingerprint(&conn)
+                        .map(|fp| streetlight_proto::pair::fingerprint_hex(&fp))
+                        .context("host sent no certificate")?;
+                    let rtt = conn.rtt();
+                    conn.close(0u32.into(), PROBE_CLOSE);
+                    // Let the close go out before the endpoint is dropped.
+                    let _ = tokio::time::timeout(Duration::from_millis(20), endpoint.wait_idle()).await;
+                    Ok::<_, anyhow::Error>(Probe { addr: address, fingerprint, rtt })
+                }
+                .await;
+                (text, result.map_err(|e| format!("{e:#}")))
+            });
+        }
+        let mut out = Vec::new();
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let next = tokio::time::timeout_at(deadline, attempts.join_next()).await;
+            let Ok(Some(joined)) = next else { break };
+            let Ok((text, result)) = joined else { continue };
+            if result.is_ok() {
+                deadline = deadline.min(tokio::time::Instant::now() + settle);
+            }
+            out.push((text, result));
+        }
+        attempts.abort_all();
+        Ok(out)
+    });
+    // An OS name lookup may outlast the probe. It must not keep the caller waiting after
+    // the deadline or hold up the handshake with another numeric address.
+    rt.shutdown_background();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

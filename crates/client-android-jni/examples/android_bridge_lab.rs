@@ -205,6 +205,7 @@ impl Host for Lab {
         if self.clipboard.is_some() {
             extensions.push(TEXT_CLIPBOARD);
         }
+        extensions.push(streetlight_proto::control::SEALED_PROBE);
         if self.chat { extensions.push(SESSION_CHAT); }
         if self.files.is_some() { extensions.push(transfer::FILE_TRANSFER); }
         DesktopCapabilities {
@@ -260,6 +261,8 @@ impl Host for Lab {
                 ClipboardReply::Written
             }
             ClipboardAction::Write(_) => ClipboardReply::InvalidText,
+            // This fixture only advertises plain text.
+            ClipboardAction::ReadRich { .. } | ClipboardAction::WriteRich(_) => ClipboardReply::Unavailable,
         }
     }
     fn chat(&self, owner: u64, _: &str, _: bool, request: ChatRequest) -> ChatReply {
@@ -311,6 +314,7 @@ impl Host for Lab {
         owner: u64,
         client: String,
         fingerprint: &str,
+        peer: std::net::SocketAddr,
         caps: &ClientCaps,
         access: Permissions,
     ) -> Result<(StreamInfo, Permissions)> {
@@ -319,7 +323,7 @@ impl Host for Lab {
             "unknown fixture display"
         );
         println!("Fixture display {target:?}");
-        self.start(req, owner, client, fingerprint, caps, access)
+        self.start(req, owner, client, fingerprint, peer, caps, access)
     }
     fn start(
         &self,
@@ -327,6 +331,7 @@ impl Host for Lab {
         owner: u64,
         _: String,
         _: &str,
+        peer: std::net::SocketAddr,
         _: &ClientCaps,
         access: Permissions,
     ) -> Result<(StreamInfo, Permissions)> {
@@ -364,7 +369,7 @@ impl Host for Lab {
         let keys = SessionKeys::new(&req);
         let (key, token) = (keys.key, keys.token);
         let epoch = u64::from_le_bytes(token[..8].try_into().unwrap()).max(1);
-        self.media.begin(keys);
+        self.media.begin(keys, peer.ip());
         let live = Arc::new(AtomicBool::new(true));
         let idr = Arc::new(AtomicBool::new(false));
         let mut chat = ChatRoom::new(self.chat && access.chat);

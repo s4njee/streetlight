@@ -18,6 +18,8 @@ use anyhow::{Context, Result, bail};
 use crate::app::RunningApp;
 use crate::config::App;
 
+pub mod steam;
+
 /// What `STREETLIGHT_OUTPUT` says for an app in gamescope
 pub const OUTPUT: &str = "gamescope";
 
@@ -51,7 +53,7 @@ pub fn launch(app: &App, width: u32, height: u32, fps: u32) -> Result<Launched> 
     }
     let line = command_line(command, width, height, fps, &app.gamescope_args);
     let mut running = RunningApp::spawn(app, &line, true, OUTPUT, width, height)?;
-    let node_id = wait_for_node(&mut running)?;
+    let node_id = wait_for_node(running.pid, || running.running())?;
     let ei_socket = wait_for_ei_socket(running.pid);
     match &ei_socket {
         Some(p) => tracing::info!("app '{}' in gamescope {} ({width}x{height}@{fps}), node {node_id}, input {}", app.id, running.pid, p.display()),
@@ -142,7 +144,7 @@ pub fn uses_steam(command: &str) -> bool {
 }
 
 /// A process of ours named `steam`
-fn steam_running() -> bool {
+pub fn steam_running() -> bool {
     let uid = unsafe { libc::getuid() };
     let Ok(dir) = std::fs::read_dir("/proc") else { return false };
     dir.flatten().any(|e| {
@@ -160,20 +162,20 @@ fn is_executable(p: &Path) -> bool {
     p.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
 }
 
-fn wait_for_node(app: &mut RunningApp) -> Result<u32> {
+fn wait_for_node(pid: u32, mut running: impl FnMut() -> bool) -> Result<u32> {
     let deadline = Instant::now() + NODE_TIMEOUT;
     loop {
-        if !app.running() {
+        if !running() {
             bail!("gamescope exited before it started streaming (is the command right?)");
         }
         let out = Command::new("pw-dump").output().context("pw-dump (PipeWire's tools)")?;
         if let Ok(dump) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            && let Some(id) = find_node(&dump, app.pid)
+            && let Some(id) = find_node(&dump, pid)
         {
             return Ok(id);
         }
         if Instant::now() >= deadline {
-            bail!("gamescope {} published no video stream within {}s", app.pid, NODE_TIMEOUT.as_secs());
+            bail!("gamescope {pid} published no video stream within {}s", NODE_TIMEOUT.as_secs());
         }
         std::thread::sleep(Duration::from_millis(200));
     }

@@ -159,6 +159,7 @@ pub fn run<F>(
     size: (u32, u32),
     repeat_static: bool,
     max_fps: u32,
+    ten_bit: bool,
     hdr: bool,
     ctl: pw::channel::Receiver<Control>,
     on_event: F,
@@ -166,10 +167,26 @@ pub fn run<F>(
 where
     F: for<'a> FnMut(Event<'a>) + 'static,
 {
+    let shm = remote.is_some();
+    run_with_memory(node_id, remote, formats, shm, size, repeat_static, max_fps, ten_bit, hdr, ctl, on_event)
+}
+
+pub(crate) fn run_shared<F>(node_id: u32, size: (u32, u32), fps: u32, ctl: pw::channel::Receiver<Control>, on_event: F) -> Result<()>
+where
+    F: for<'a> FnMut(Event<'a>) + 'static,
+{
+    run_with_memory(node_id, None, &[], true, size, true, fps, false, false, ctl, on_event)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_memory<F>(node_id: u32, remote: Option<std::os::fd::OwnedFd>, formats: &[(u32, Vec<u64>)], shm: bool,
+    size: (u32, u32), repeat_static: bool, max_fps: u32, ten_bit: bool, hdr: bool, ctl: pw::channel::Receiver<Control>, on_event: F) -> Result<()>
+where
+    F: for<'a> FnMut(Event<'a>) + 'static,
+{
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let shm = remote.is_some();
     let core = match remote { Some(fd) => context.connect_fd_rc(fd, None), None => context.connect_rc(None) }
         .context("connect to PipeWire")?;
     let on_event = Rc::new(RefCell::new(on_event));
@@ -347,7 +364,7 @@ where
         })
         .register()?;
 
-    let preferred = if hdr {vec![VideoFormat::xRGB_210LE,VideoFormat::xBGR_210LE]}
+    let preferred = if ten_bit {vec![VideoFormat::xRGB_210LE,VideoFormat::xBGR_210LE]}
         else {vec![VideoFormat::BGRx,VideoFormat::BGRA,VideoFormat::RGBx,VideoFormat::RGBA]};
     let pods: Vec<Vec<u8>> = preferred.into_iter()
         .filter_map(|f| {

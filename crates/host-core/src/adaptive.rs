@@ -75,6 +75,18 @@ impl Controller {
         self.current
     }
 
+    /// Apply a live ceiling. A lower ceiling takes effect immediately; a higher one
+    /// leaves the current rate in place so clean feedback can prove the extra capacity.
+    pub fn set_ceiling(&mut self, kbps: u32, now: Instant) -> u32 {
+        self.ceiling = kbps;
+        if self.current > kbps {
+            self.current = kbps;
+            self.last_change = now;
+            self.clean_since = now;
+        }
+        self.current
+    }
+
     /// The lowest rate loss can take it to
     fn floor(&self) -> u32 {
         (self.ceiling / 5).max(1000).min(self.ceiling)
@@ -176,6 +188,35 @@ impl Controller {
     }
 }
 
+/// Gates raw pictures before encoding. The native capture cadence is left intact
+/// when the negotiated rate is in use.
+#[derive(Default)]
+pub struct FramePacer {
+    next: Option<Instant>,
+    limit: u32,
+}
+
+impl FramePacer {
+    pub fn allow(&mut self, now: Instant, fps: u32, native: u32) -> bool {
+        if self.limit != fps {
+            self.next = None;
+            self.limit = fps;
+        }
+        if fps >= native {
+            return true;
+        }
+        let period = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+        // Source callbacks can land slightly before the evenly spaced deadline.
+        let tolerance = Duration::from_secs_f64(0.25 / f64::from(native.max(1)));
+        let due = self.next.unwrap_or(now);
+        if now + tolerance < due {
+            return false;
+        }
+        self.next = Some((due + period).max(now + period - tolerance));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +294,28 @@ mod tests {
         for t in 2..12 {
             assert_eq!(c.observe(fb(0, 0, 1000), secs(now, t)), None);
         }
+    }
+
+    #[test]
+    fn raising_the_ceiling_keeps_probing_from_the_current_rate() {
+        let now = Instant::now();
+        let mut controller = Controller::new(6_000, now);
+        assert_eq!(controller.set_ceiling(3_000, now), 3_000);
+        assert_eq!(controller.set_ceiling(8_000, now), 3_000);
+        controller.observe(fb(0, 0, 1000), now);
+        controller.observe(fb(60, 0, 1000), secs(now, 1));
+        controller.observe(fb(120, 0, 1000), secs(now, 2));
+        assert_eq!(controller.observe(fb(180, 0, 1000), secs(now, 3)), Some(3_300));
+    }
+
+    #[test]
+    fn a_thirty_fps_limit_keeps_every_second_sixty_fps_capture() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::default();
+        for frame in 0..12 {
+            let next = now + Duration::from_secs_f64(f64::from(frame) / 60.0);
+            assert_eq!(pacer.allow(next, 30, 60), frame % 2 == 0);
+        }
+        assert!(pacer.allow(now + Duration::from_millis(200), 60, 60));
     }
 }

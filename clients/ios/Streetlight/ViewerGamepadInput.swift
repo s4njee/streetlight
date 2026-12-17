@@ -1,3 +1,4 @@
+import CoreHaptics
 import Foundation
 import GameController
 
@@ -29,6 +30,86 @@ struct ViewerGamepadState: Equatable, Sendable {
     }
 }
 
+/// What one controller's motors should do now, replacing its last command.
+struct ViewerRumble: Equatable, Sendable {
+    let id: UInt8
+    /// The strong and weak motors, at full strength at 65535.
+    let low, high: UInt16
+    let durationMs: UInt16
+
+    var lowIntensity: Float { Float(low) / 65535 }
+    var highIntensity: Float { Float(high) / 65535 }
+    var duration: TimeInterval { Double(durationMs) / 1000 }
+}
+
+/// Plays rumble on one controller. The host renews a command while a game keeps the motors
+/// running, so after any haptics failure the next command simply starts over.
+@MainActor
+final class ViewerRumbleMotors {
+    private final class Motor {
+        private let engine: CHHapticEngine
+        private let sharpness: Float
+        private var player: CHHapticPatternPlayer?
+
+        init?(_ haptics: GCDeviceHaptics, _ locality: GCHapticsLocality, sharpness: Float) {
+            guard let engine = haptics.createEngine(withLocality: locality) else { return nil }
+            engine.playsHapticsOnly = true
+            do { try engine.start() } catch { return nil }
+            self.engine = engine
+            self.sharpness = sharpness
+        }
+
+        deinit { engine.stop() }
+
+        func set(_ intensity: Float, for duration: TimeInterval) throws {
+            let previous = player
+            player = nil
+            // Start the new level before ending the old one, so a renewal has no gap.
+            defer { try? previous?.stop(atTime: CHHapticTimeImmediate) }
+            guard intensity > 0, duration > 0 else { return }
+            let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+                .init(parameterID: .hapticIntensity, value: intensity),
+                .init(parameterID: .hapticSharpness, value: sharpness)
+            ], relativeTime: 0, duration: duration)
+            let next = try engine.makePlayer(with: CHHapticPattern(events: [event], parameters: []))
+            try next.start(atTime: CHHapticTimeImmediate)
+            player = next
+        }
+    }
+
+    private weak var controller: GCController?
+    private var strong: Motor?
+    private var weakMotor: Motor?
+
+    init(_ controller: GCController?) { self.controller = controller }
+
+    func play(_ rumble: ViewerRumble) {
+        let stopping = rumble.low == 0 && rumble.high == 0
+        if strong == nil {
+            guard !stopping, let haptics = controller?.haptics else { return }
+            if haptics.supportedLocalities.isSuperset(of: [.leftHandle, .rightHandle]) {
+                strong = Motor(haptics, .leftHandle, sharpness: 0.1)
+                weakMotor = Motor(haptics, .rightHandle, sharpness: 0.7)
+            } else {
+                strong = Motor(haptics, .default, sharpness: 0.3)
+            }
+        }
+        do {
+            if let weakMotor {
+                try strong?.set(rumble.lowIntensity, for: rumble.duration)
+                try weakMotor.set(rumble.highIntensity, for: rumble.duration)
+            } else {
+                try strong?.set(max(rumble.lowIntensity, rumble.highIntensity), for: rumble.duration)
+            }
+        } catch { stop() }
+    }
+
+    func stop() {
+        strong = nil
+        weakMotor = nil
+    }
+}
+
 /// One binding per armed session. Old callbacks cannot attach to a new session
 /// or a new controller that reused the same numeric ID.
 @MainActor
@@ -39,13 +120,19 @@ final class ViewerGamepadInput {
         let pad: GCExtendedGamepad
         var waitForNeutral: Bool
         var last: ViewerGamepadState?
+        let motors: ViewerRumbleMotors
     }
 
     private let emit: (ViewerInputEvent) -> Void
+    private let rumble: () -> [ViewerRumble]
+    private var rumblePoll: Task<Void, Never>?
     private var attachments: [ObjectIdentifier: Attachment] = [:]
     private var observers: [NSObjectProtocol] = []
 
-    init(emit: @escaping (ViewerInputEvent) -> Void) { self.emit = emit }
+    init(emit: @escaping (ViewerInputEvent) -> Void, rumble: @escaping () -> [ViewerRumble] = { [] }) {
+        self.emit = emit
+        self.rumble = rumble
+    }
 
     func start() {
         guard observers.isEmpty else { return }
@@ -63,16 +150,37 @@ final class ViewerGamepadInput {
             }
         ]
         GCController.controllers().forEach(attach)
+        rumblePoll = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.playRumble()
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+        }
+    }
+
+    private func playRumble() {
+        guard !attachments.isEmpty else { return }
+        for command in rumble() {
+            attachments.values.first { $0.id == command.id }?.motors.play(command)
+        }
     }
 
     func stop() {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
-        for attachment in attachments.values { attachment.pad.valueChangedHandler = nil }
+        rumblePoll?.cancel()
+        rumblePoll = nil
+        for attachment in attachments.values {
+            attachment.pad.valueChangedHandler = nil
+            attachment.motors.stop()
+        }
         attachments.removeAll()
     }
 
-    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+    deinit {
+        rumblePoll?.cancel()
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
 
     private func attach(_ controller: GCController) {
         let key = ObjectIdentifier(controller)
@@ -80,7 +188,8 @@ final class ViewerGamepadInput {
               let id = (UInt8(0)..<UInt8(4)).first(where: { id in !attachments.values.contains { $0.id == id } }) else { return }
         let token = UUID()
         controller.handlerQueue = .main
-        attachments[key] = .init(id: id, token: token, pad: pad, waitForNeutral: !ViewerGamepadState.read(pad).neutral)
+        attachments[key] = .init(id: id, token: token, pad: pad, waitForNeutral: !ViewerGamepadState.read(pad).neutral,
+                                  motors: .init(controller))
         pad.valueChangedHandler = { [weak self] pad, _ in
             MainActor.assumeIsolated { self?.forward(ViewerGamepadState.read(pad), key: key, token: token) }
         }
@@ -89,6 +198,7 @@ final class ViewerGamepadInput {
     private func detach(_ controller: GCController) {
         guard let attachment = attachments.removeValue(forKey: ObjectIdentifier(controller)) else { return }
         attachment.pad.valueChangedHandler = nil
+        attachment.motors.stop()
         if attachment.last != nil { emit(.gamepadDisconnected(attachment.id)) }
     }
 

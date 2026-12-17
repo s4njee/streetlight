@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::Permissions;
 
 pub const FILE_TRANSFER: u16 = 4;
+pub const DRAGGED_FILE: u16 = 7;
 // Cannot parse as an untagged clipboard request or as the chat tag.
 pub const FILE_TAG: &[u8] = b"\x00\x7fSL\x02";
 pub const CHUNK_BYTES: usize = 64 * 1024;
@@ -149,13 +150,15 @@ pub enum Action {
     Pull { id: u64, index: u16, offset: u64, limit: u32 },
     Finish { direction: Direction, id: u64 },
     Cancel { direction: Direction, id: u64 },
+    /// Claim the file in the remote desktop's active drag. No OS path crosses the wire.
+    ClaimDrag,
 }
 
 impl Action {
     pub fn direction(&self) -> Direction {
         match self {
             Self::Offer(_) | Self::Push { .. } => Direction::ToHost,
-            Self::Offered | Self::Pull { .. } => Direction::ToViewer,
+            Self::Offered | Self::Pull { .. } | Self::ClaimDrag => Direction::ToViewer,
             Self::Status { direction, .. } | Self::Finish { direction, .. } | Self::Cancel { direction, .. } => *direction,
         }
     }

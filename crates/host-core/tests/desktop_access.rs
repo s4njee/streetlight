@@ -22,7 +22,7 @@ impl Host for Lab {
     }
     fn pairing(&self) -> &Pairing { &self.pairing }
     fn apps(&self) -> Vec<AppInfo> { vec![] }
-    fn start(&self, _: StreamRequest, _: u64, _: String, _: &str, _: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
+    fn start(&self, _: StreamRequest, _: u64, _: String, _: &str, _: std::net::SocketAddr, _: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
         self.starts.lock().unwrap().push(access);
         Ok((StreamInfo { codec: Codec::H264, color: ColorSpace::Sdr709, width: 1280, height: 720, fps: 60,
             media_port: 47801, key: [7; 16], token: [6; 16], cursor_metadata: false,

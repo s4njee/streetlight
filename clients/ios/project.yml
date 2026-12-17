@@ -23,6 +23,7 @@ targets:
       - sdk: VideoToolbox.framework
       - sdk: AVFoundation.framework
       - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
       - sdk: Network.framework
       - sdk: WebKit.framework
       - sdk: libresolv.tbd

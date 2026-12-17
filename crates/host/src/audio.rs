@@ -1,5 +1,5 @@
 //! Desktop audio: the PipeWire default-sink monitor, as Opus (5 ms frames, low delay) or as
-//! interleaved stereo 48 kHz PCM for hosts that encode it themselves (host-core's desktop service).
+//! interleaved 48 kHz PCM for hosts that encode it themselves (host-core's desktop service).
 
 use std::thread;
 
@@ -7,6 +7,10 @@ use anyhow::{Context, Result};
 use pipewire as pw;
 use pw::spa;
 use pw::spa::pod::Pod;
+use streetlight_proto::audio::{Layout, Speaker};
+
+#[path = "audio/layout.rs"]
+mod layout;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -22,27 +26,35 @@ pub struct AudioCapture {
 enum Output {
     /// One Opus packet and the host monotonic µs it was encoded.
     Opus(Box<dyn FnMut(Vec<u8>, u64) + Send>),
-    /// Interleaved stereo samples as PipeWire delivered them, and the host monotonic µs.
+    /// Interleaved PCM and the host monotonic µs.
     Pcm(Box<dyn FnMut(&[f32], u64) + Send>),
 }
 
 impl AudioCapture {
     /// Captures the default sink's monitor as 5 ms Opus packets.
     pub fn start(sink: impl FnMut(Vec<u8>, u64) + Send + 'static) -> Result<Self> {
-        Self::start_with(Output::Opus(Box::new(sink)))
+        Self::start_with(Output::Opus(Box::new(sink)), Layout::Stereo)
     }
 
     /// Captures the default sink's monitor as interleaved stereo 48 kHz `f32` PCM, in chunks of at
     /// most 8192 samples (4096 frames).
     pub fn start_pcm(sink: impl FnMut(&[f32], u64) + Send + 'static) -> Result<Self> {
-        Self::start_with(Output::Pcm(Box::new(sink)))
+        Self::start_pcm_layout(Layout::Stereo, sink)
     }
 
-    fn start_with(output: Output) -> Result<Self> {
+    pub fn start_pcm_layout(layout: Layout, sink: impl FnMut(&[f32], u64) + Send + 'static) -> Result<Self> {
+        Self::start_with(Output::Pcm(Box::new(sink)), layout)
+    }
+
+    pub fn default_channels() -> u8 {
+        layout::default_sink().map_or(2, |sink| sink.layout.channels())
+    }
+
+    fn start_with(output: Output, layout: Layout) -> Result<Self> {
         let (stop_tx, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread = thread::Builder::new().name("audio".into()).spawn(move || {
-            if let Err(e) = run(stop_rx, output, &ready_tx) {
+            if let Err(e) = run(stop_rx, output, layout, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
@@ -69,7 +81,9 @@ struct Ud {
     out: Vec<u8>,
 }
 
-fn run(stop: pw::channel::Receiver<()>, output: Output, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+fn run(stop: pw::channel::Receiver<()>, output: Output, layout: Layout, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+    let channels = usize::from(layout.channels());
+    let side_surround = layout == Layout::Surround51 && layout::default_sink().is_some_and(|sink| sink.side_surround);
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -90,26 +104,28 @@ fn run(stop: pw::channel::Receiver<()>, output: Output, ready: &std::sync::mpsc:
 
     let mut enc = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)?;
     enc.set_bitrate(opus::Bitrate::Bits(256_000))?;
-    let ud = Ud { output, enc, pcm: Vec::with_capacity(FRAME_SAMPLES * CHANNELS * 4), out: vec![0; 4000] };
+    let ud = Ud { output, enc, pcm: Vec::with_capacity(FRAME_SAMPLES * channels * 4), out: vec![0; 4000] };
 
     let _listener = stream
         .add_local_listener_with_user_data(ud)
-        .process(|stream, ud| {
+        .process(move |stream, ud| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 return;
             }
             let d = &mut datas[0];
+            let offset = d.chunk().offset() as usize;
             let size = d.chunk().size() as usize;
             let Some(bytes) = d.data() else { return };
-            let bytes = &bytes[..size.min(bytes.len())];
+            let Some(bytes) = bytes.get(offset..offset.saturating_add(size).min(bytes.len())) else { return };
+            let bytes = &bytes[..bytes.len() / (4 * channels) * (4 * channels)];
             ud.pcm.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             match &mut ud.output {
                 Output::Pcm(sink) => {
                     let now = streetlight_proto::now_us();
-                    let whole = ud.pcm.len() / CHANNELS * CHANNELS;
-                    for chunk in ud.pcm[..whole].chunks(8192) { sink(chunk, now); }
+                    let whole = ud.pcm.len() / channels * channels;
+                    for chunk in ud.pcm[..whole].chunks(4096 * channels) { sink(chunk, now); }
                     ud.pcm.drain(..whole);
                 }
                 Output::Opus(sink) => {
@@ -131,10 +147,23 @@ fn run(stop: pw::channel::Receiver<()>, output: Output, ready: &std::sync::mpsc:
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.set_format(spa::param::audio::AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE);
-    info.set_channels(CHANNELS as u32);
+    info.set_channels(channels as u32);
     let mut pos = [0; spa::param::audio::MAX_CHANNELS];
-    pos[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
-    pos[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+    for (pos, &speaker) in pos.iter_mut().zip(layout.speakers()) {
+        use spa::sys::*;
+        *pos = match speaker {
+            Speaker::FrontLeft => SPA_AUDIO_CHANNEL_FL,
+            Speaker::FrontRight => SPA_AUDIO_CHANNEL_FR,
+            Speaker::Center => SPA_AUDIO_CHANNEL_FC,
+            Speaker::Lfe => SPA_AUDIO_CHANNEL_LFE,
+            Speaker::RearLeft if side_surround => SPA_AUDIO_CHANNEL_SL,
+            Speaker::RearRight if side_surround => SPA_AUDIO_CHANNEL_SR,
+            Speaker::RearLeft => SPA_AUDIO_CHANNEL_RL,
+            Speaker::RearRight => SPA_AUDIO_CHANNEL_RR,
+            Speaker::SideLeft => SPA_AUDIO_CHANNEL_SL,
+            Speaker::SideRight => SPA_AUDIO_CHANNEL_SR,
+        };
+    }
     info.set_position(pos);
     let obj = pw::spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),

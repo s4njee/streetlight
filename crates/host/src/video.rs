@@ -11,10 +11,14 @@ use pipewire as pw;
 use crate::capture::{pipewire as pwcap, virtual_output};
 use crate::encode::{Encoder, EncoderConfig};
 use crate::gpu::{modifiers, va};
+use streetlight_proto::control::{Codec, ColorSpace};
+
+mod software;
 
 pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    pub origin: streetlight_proto::media::FrameOrigin,
     /// Host monotonic µs when the encoder delivered the frame.
     pub encoded_us: u64,
     /// PipeWire source timestamp on host CLOCK_MONOTONIC, before encoding.
@@ -35,6 +39,7 @@ pub struct VideoConfig {
 pub struct VideoPipeline {
     pub force_idr: Arc<AtomicBool>,
     desired_bitrate: Arc<AtomicU32>,
+    fps_limit: Arc<AtomicU32>,
     pub bitrate: Arc<AtomicU32>,
     pub cursor: Arc<Mutex<streetlight_proto::cursor::Snapshot>>,
     pub alive: Arc<AtomicBool>,
@@ -68,6 +73,10 @@ fn test_cursor(frame:u32,size:(u32,u32))->crate::capture::cursor::Update {
 }
 
 impl VideoPipeline {
+    pub fn supports_h264_444() -> bool {
+        software::available()
+    }
+
     /// Starts capture+encode; `sink` runs on the capture thread for every access unit.
     pub fn start(cfg: VideoConfig, sink: impl FnMut(EncodedFrame) + Send + 'static) -> Result<Self> {
         let screencast = virtual_output::start(cfg.source.clone(), cfg.cursor)?;
@@ -77,6 +86,9 @@ impl VideoPipeline {
     pub fn start_desktop(cfg: VideoConfig, capture_size: (u32, u32),
                          sink: impl FnMut(EncodedFrame) + Send + 'static) -> Result<Self> {
         let screencast = virtual_output::start(cfg.source.clone(), cfg.cursor)?;
+        if cfg.encoder.codec == Codec::H264444 {
+            return software::start(cfg, capture_size, screencast, sink);
+        }
         Self::start_inner(cfg, screencast.node_id, Some(screencast), None, Some(capture_size), sink)
     }
 
@@ -103,6 +115,8 @@ impl VideoPipeline {
         let idr = force_idr.clone();
         let desired_bitrate = Arc::new(AtomicU32::new(cfg.encoder.bitrate_kbps));
         let desired = desired_bitrate.clone();
+        let fps_limit = Arc::new(AtomicU32::new(cfg.encoder.fps));
+        let fps = fps_limit.clone();
         let bitrate = desired_bitrate.as_ref().load(Ordering::Relaxed);
         let bitrate = Arc::new(AtomicU32::new(bitrate));
         let applied = bitrate.clone();
@@ -112,6 +126,11 @@ impl VideoPipeline {
         let format_abort=stop_tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
+        let startup_error = match cfg.encoder.color {
+            ColorSpace::Sdr70910 => "PipeWire could not negotiate a 10-bit SDR capture format",
+            ColorSpace::Hdr10 => "PipeWire could not negotiate a 10-bit BT.2020/PQ capture format",
+            _ => "capture format startup timed out or video thread died",
+        };
         let thread = thread::Builder::new().name("video".into()).spawn(move || -> Result<()> {
             struct OnExit(Arc<AtomicBool>);
             impl Drop for OnExit { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
@@ -140,21 +159,25 @@ impl VideoPipeline {
             let mut fixture_frame=0u32;
             let mut upload: Option<va::RgbUpload> = None;
             let mut last_encoded = std::time::Instant::now();
-            pwcap::run(node, remote, &formats, capture_size.unwrap_or(size), desktop, cfg.encoder.fps, cfg.encoder.ten_bit, stop_rx, move |ev| match ev {
+            let mut pacer = streetlight_host_core::adaptive::FramePacer::default();
+            let hdr_capture = cfg.encoder.color == ColorSpace::Hdr10;
+            pwcap::run(node, remote, &formats, capture_size.unwrap_or(size), desktop, cfg.encoder.fps, cfg.encoder.ten_bit, hdr_capture, stop_rx, move |ev| match ev {
                 pwcap::Event::Cursor(update) => {
                     if !synthetic_cursor {update_cursor(&mut cursor_update.lock().unwrap(),update,cursor_size);}
                 }
-                pwcap::Event::FormatChanged { width, height, hdr, .. } => {
-                    if cfg.encoder.ten_bit && !hdr {
+                pwcap::Event::FormatChanged { width, height, hdr, drm_format, .. } => {
+                    let ten_bit_rgb = matches!(drm_format, va::drm_fourcc::XRGB2101010 | va::drm_fourcc::XBGR2101010);
+                    if cfg.encoder.ten_bit && !(ten_bit_rgb && hdr == hdr_capture) {
+                        let expected = if hdr_capture { "10-bit BT.2020/PQ" } else { "10-bit SDR RGB" };
                         if let Some(ready)=format_ready.take() {
-                            let _=ready.send(Err(anyhow::anyhow!("HDR capture did not negotiate 10-bit BT.2020/PQ; refusing to mislabel SDR")));
+                            let _=ready.send(Err(anyhow::anyhow!("PipeWire capture did not negotiate {expected}")));
                         }
-                        tracing::error!("HDR capture lost required 10-bit BT.2020/PQ format; stopping video");
+                        tracing::error!(expected, "PipeWire capture lost the required 10-bit format");
                         let _=abort_format.send(pwcap::Control::Stop);return;
                     }
                     if !portal && let Some(ready)=format_ready.take() {
                         let _=ready.send(Ok(()));
-                        tracing::info!("HDR capture verified: 10-bit RGB BT.2020/PQ");
+                        tracing::info!(hdr, "10-bit RGB capture verified");
                     }
                     cursor_size=(width,height);
                     for (_, s) in cache.drain() {
@@ -177,11 +200,14 @@ impl VideoPipeline {
                 }
                 frame @ (pwcap::Event::Frame(_) | pwcap::Event::Idle) => {
                     let t0 = streetlight_proto::now_us();
+                    if matches!(&frame, pwcap::Event::Idle)
+                        && last_encoded.elapsed() < std::time::Duration::from_millis(200)
+                        && !idr.load(Ordering::Relaxed) { return; }
+                    if !pacer.allow(std::time::Instant::now(), fps.load(Ordering::Relaxed), cfg.encoder.fps) {
+                        return;
+                    }
                     let (surface, capture_us) = match frame {
-                        pwcap::Event::Idle => {
-                            if last_encoded.elapsed() < std::time::Duration::from_millis(200) && !idr.load(Ordering::Relaxed) { return; }
-                            (None, t0)
-                        }
+                        pwcap::Event::Idle => (None, t0),
                         pwcap::Event::Frame(f) => {
                             if synthetic_cursor {fixture_frame=fixture_frame.wrapping_add(1);update_cursor(&mut cursor_update.lock().unwrap(),test_cursor(fixture_frame,cursor_size),cursor_size);}
                             let surf = if let Some((data, stride)) = f.shm {
@@ -234,9 +260,14 @@ impl VideoPipeline {
                         }
                     }
                     let force = idr.swap(false, Ordering::Relaxed);
+                    let origin = if surface.is_some() {
+                        streetlight_proto::media::FrameOrigin::Capture
+                    } else {
+                        streetlight_proto::media::FrameOrigin::Refresh
+                    };
                     let deliver = |data: &[u8], key| {
                         let now = streetlight_proto::now_us();
-                        sink(EncodedFrame { data: data.to_vec(), keyframe: key, encoded_us: now, capture_us, encode_us: (now - t0) as u32 });
+                        sink(EncodedFrame { data: data.to_vec(), keyframe: key, origin, encoded_us: now, capture_us, encode_us: (now - t0) as u32 });
                     };
                     let r = if let Some(surface) = surface {
                         enc.encode_surface(surface, src_size, force, || {}, desktop, deliver)
@@ -259,12 +290,13 @@ impl VideoPipeline {
             })
         })?;
         let ready=ready_rx.recv_timeout(std::time::Duration::from_secs(5))
-            .context("capture format startup timed out or video thread died").and_then(|r|r);
+            .context(startup_error).and_then(|r|r);
         if let Err(e)=ready {let _=stop_tx.send(pwcap::Control::Stop);let _=thread.join();return Err(e);}
-        Ok(Self { force_idr, desired_bitrate, bitrate, cursor, alive, stop: Some(stop_tx), thread: Some(thread), _screencast: screencast })
+        Ok(Self { force_idr, desired_bitrate, fps_limit, bitrate, cursor, alive, stop: Some(stop_tx), thread: Some(thread), _screencast: screencast })
     }
 
     pub fn set_bitrate(&self, kbps: u32) { self.desired_bitrate.store(kbps, Ordering::Relaxed); }
+    pub fn set_fps_limit(&self, fps: u32) { self.fps_limit.store(fps.max(1), Ordering::Relaxed); }
 
     pub fn request_idr(&self) {
         self.force_idr.store(true, Ordering::Relaxed);

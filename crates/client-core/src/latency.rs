@@ -41,9 +41,9 @@ fn drain(samples: &mut VecDeque<u64>) -> Percentiles {
 impl Window {
     pub(crate) fn received(&mut self, us: u64) { push(&mut self.capture_to_complete, us); }
     pub(crate) fn decoded(&mut self, us: u64) { push(&mut self.decode, us); }
-    pub(crate) fn presented(&mut self, queue_us: u64, total_us: u64) {
+    pub(crate) fn presented(&mut self, queue_us: u64, total_us: Option<u64>) {
         push(&mut self.queue_to_present, queue_us);
-        push(&mut self.capture_to_present, total_us);
+        if let Some(us) = total_us { push(&mut self.capture_to_present, us); }
     }
     pub(crate) fn drain(&mut self) -> Report {
         Report { capture_to_complete: drain(&mut self.capture_to_complete), decode: drain(&mut self.decode),

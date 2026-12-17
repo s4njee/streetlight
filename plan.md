@@ -4,7 +4,7 @@ This is the brief for an agent continuing work on Streetlight, a low-latency gam
 streaming system: a Linux host streams to a Raspberry Pi 5 or an iPad. It covers what exists,
 what is verified, what's left, the order to do it in, and how to prove each piece works.
 
-Read first: [README.md](README.md) (setup and status) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+Read first: [README.md](README.md) (setup and status) and [ARCHITECTURE.md](ARCHITECTURE.md)
 (design, wire format, ports). Baseline commit: `fd962b4`.
 
 ## P0 checkpoint (2026-11-08; P1 updates below)

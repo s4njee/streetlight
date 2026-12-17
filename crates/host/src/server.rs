@@ -10,7 +10,7 @@ use streetlight_proto::control::{self, AppInfo, Codec, ColorSpace, DesktopCapabi
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::pair;
 use streetlight_proto::transfer::{self, Direction, FILE_TRANSFER};
-use streetlight_proto::control::{ChatAuthor, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest, SESSION_CHAT, TEXT_CLIPBOARD};
+use streetlight_proto::control::{ChatAuthor, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest, SEALED_PROBE, SESSION_CHAT, TEXT_CLIPBOARD};
 use tokio::sync::watch;
 use streetlight_host_core::control::{self as hostwire, Host, Pairing, negotiate_codec};
 use streetlight_host_core::chat::{ChatRoom, LocalRequest as LocalChat};
@@ -355,9 +355,9 @@ impl Host for AppState {
         let node = self.settings.lock().unwrap().render_node.clone();
         let codecs = crate::encode::Encoder::supported_codecs(&node, false).unwrap_or_default();
         if let Some(portal) = self.portal {
-            DesktopCapabilities { codecs, mirror: true, keyboard_mouse: portal.keyboard_mouse, extensions: vec![SESSION_CHAT, FILE_TRANSFER], ..Default::default() }
+            DesktopCapabilities { codecs, mirror: true, keyboard_mouse: portal.keyboard_mouse, extensions: vec![SESSION_CHAT, FILE_TRANSFER, SEALED_PROBE], ..Default::default() }
         } else {
-            let mut extensions = vec![DISPLAY_SELECTION, SESSION_CHAT, FILE_TRANSFER];
+            let mut extensions = vec![DISPLAY_SELECTION, SESSION_CHAT, FILE_TRANSFER, SEALED_PROBE];
             if self.clipboard_available() { extensions.push(TEXT_CLIPBOARD); }
             DesktopCapabilities { codecs, mirror: true, virtual_display: true, keyboard_mouse: true,
                 touch: true, gamepad: true, audio: true, extensions }
@@ -425,15 +425,15 @@ impl Host for AppState {
         if self.portal.is_some() { return vec![AppInfo { id: "desktop".into(), name: "Desktop · system display picker".into() }]; }
         self.settings.lock().unwrap().apps.iter().map(|a| AppInfo { id: a.id.clone(), name: a.name.clone() }).collect()
     }
-    fn start(&self, req: StreamRequest, owner: u64, client: String, fp: &str, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
-        let info = start_session(self, req, None, owner, client, fp, caps, access)?;
+    fn start(&self, req: StreamRequest, owner: u64, client: String, fp: &str, peer: std::net::SocketAddr, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
+        let info = start_session(self, req, None, owner, client, fp, peer, caps, access)?;
         let granted = self.status.lock().unwrap().permissions.unwrap_or_default();
         Ok((info, granted))
     }
     fn displays(&self) -> Result<DisplayList> { crate::capture::layout::inventory() }
-    fn start_display(&self, req: StreamRequest, target: DisplayTarget, owner: u64, client: String, fp: &str, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
+    fn start_display(&self, req: StreamRequest, target: DisplayTarget, owner: u64, client: String, fp: &str, peer: std::net::SocketAddr, caps: &control::ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
         anyhow::ensure!(!req.display.virtual_display && req.app.is_none(), "choose a mirrored display without app launch");
-        let info = start_session(self, req, Some(target), owner, client, fp, caps, access)?;
+        let info = start_session(self, req, Some(target), owner, client, fp, peer, caps, access)?;
         let granted = self.status.lock().unwrap().permissions.unwrap_or_default();
         Ok((info, granted))
     }
@@ -458,18 +458,20 @@ impl Host for AppState {
             tokio::spawn(portal_input_task(conn, self, owner));
         } else {
             tokio::spawn(input_task(conn.clone(), self.clone(), owner));
+            tokio::spawn(rumble_task(conn.clone(), self.clone(), owner));
             tokio::spawn(cursor_task(conn, self, owner));
         }
     }
 }
 
-fn start_session(state: &AppState, req: StreamRequest, selection: Option<DisplayTarget>, owner: u64, client: String, fingerprint: &str, caps: &control::ClientCaps, access: Permissions) -> Result<StreamInfo> {
+fn start_session(state: &AppState, req: StreamRequest, selection: Option<DisplayTarget>, owner: u64, client: String, fingerprint: &str, peer: std::net::SocketAddr, caps: &control::ClientCaps, access: Permissions) -> Result<StreamInfo> {
     let _gate = state.session_gate.lock().unwrap();
     anyhow::ensure!(state.sharing_allowed(), "sharing is paused on the host");
     let active_owner = *state.session_owner.lock().unwrap();
     anyhow::ensure!(active_owner == 0 || active_owner == owner, "host busy");
     let settings = state.settings.lock().unwrap().clone();
     let mut req = req;
+    anyhow::ensure!(req.color != ColorSpace::Sdr70910, "10-bit SDR requires the xv desktop service");
     anyhow::ensure!(req.color != ColorSpace::Hdr10 || caps.hdr, "client does not support HDR");
     if req.color==ColorSpace::Hdr10 {
         settings.hdr_metadata.as_ref().context("HDR requires configured mastering metadata")?.validate()?;
@@ -501,13 +503,17 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
     let inventory = selection.as_ref().map(|_| crate::capture::layout::inventory()).transpose()?;
     let selected = selection.as_ref().zip(inventory.as_ref()).map(|(target, list)| {
         let map = crate::capture::layout::selection(list, target)?;
-        let name = match target { DisplayTarget::Display(id) => id.clone(), DisplayTarget::All => String::new() };
+        let name = match target {
+            DisplayTarget::Display(id) => id.clone(),
+            DisplayTarget::All => String::new(),
+            DisplayTarget::Match(_) => anyhow::bail!("this server does not match viewer display layouts"),
+        };
         Ok::<_, anyhow::Error>((name, map))
     }).transpose()?;
     state.stop_session_locked(Some(owner));
     let keys = SessionKeys::new(&req);
     let (key, token) = (keys.key, keys.token);
-    state.media.begin(keys);
+    state.media.begin(keys, peer.ip());
     struct StartupMedia<'a>(&'a MediaServer,bool);
     impl Drop for StartupMedia<'_> {fn drop(&mut self){if !self.1 {self.0.end();}}}
     let mut startup_media=StartupMedia(&state.media,false);
@@ -581,7 +587,7 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
     let media = state.media.clone();
     let idr = cfg.force_idr.clone();
     let sink = move |f: crate::video::EncodedFrame| {
-        let ok = media.send(MediaMsg::Video { data: f.data, keyframe: f.keyframe, capture_us: f.capture_us as u32 });
+        let ok = media.send(MediaMsg::TaggedVideo { data: f.data, keyframe: f.keyframe, capture_us: f.capture_us as u32, origin: f.origin });
         if !ok {
             // The client can't see this gap, so restart the reference chain ourselves.
             tracing::debug!("media queue full, dropped frame; forcing IDR");
@@ -861,6 +867,31 @@ async fn input_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
     }
 }
 
+/// Answers games' rumble requests for as long as this owner has virtual pads, and passes the
+/// result to the viewer. It can't depend on input arriving: a game waits on the reply.
+async fn rumble_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
+    use streetlight_proto::cursor::{Datagram, GamepadRumble};
+    let mut tick = tokio::time::interval(Duration::from_millis(4));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut serial = 0u32;
+    loop {
+        tokio::select! { _ = conn.closed() => return, _ = tick.tick() => {} }
+        let (epoch, commands) = {
+            let mut delivery = state.input_delivery.lock().await;
+            match delivery.injector.as_mut() {
+                Some((id, epoch, injector)) if *id == owner && injector.has_pads() => (*epoch, injector.take_rumble()),
+                _ => continue,
+            }
+        };
+        for c in commands {
+            serial = serial.wrapping_add(1);
+            let message = Datagram::GamepadRumble(GamepadRumble { epoch, serial, id: c.id, low: c.low, high: c.high, duration_ms: c.duration_ms });
+            // Viewers without rumble ignore this, and a lost one is renewed.
+            let _ = conn.send_datagram(control::encode(&message)[4..].to_vec().into());
+        }
+    }
+}
+
 /// A button, key, tap or click going down (not movement)
 fn is_press(ev: &InputEvent) -> bool {
     match ev {
@@ -930,6 +961,7 @@ fn on_feedback(state: &AppState, owner: u64, fb: Feedback) {
 fn _codec_names(c: Codec) -> &'static str {
     match c {
         Codec::H264 => "H.264",
+        Codec::H264444 => "H.264 4:4:4",
         Codec::Hevc => "HEVC",
         Codec::Av1 => "AV1",
         Codec::Auto => "Auto",
@@ -980,8 +1012,13 @@ mod tests {
         let fingerprint = pair::fingerprint_hex(&client_id.fingerprint());
         state.trust.lock().unwrap().clients.push(PairedClient {
             name: "clipboard test".into(), fingerprint: fingerprint.clone(),
+            certificate_der: Vec::new(),
             paired_at: 0, permissions: Permissions { clipboard_read: true, clipboard_write: true, chat: true,
                 ..Permissions::basic(true, false, false) },
+            gamepad: false,
+            apps: false,
+            wake: false,
+            curtain: false,
         });
         let server = quinn::Endpoint::server(net::desktop_server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = server.local_addr().unwrap();
@@ -1055,7 +1092,7 @@ mod tests {
     async fn connect(state: Arc<AppState>, id: u64, trusted: bool) -> (quinn::Endpoint, quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let client_id = identity();
         if trusted {
-            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), paired_at: 0, permissions: Permissions::legacy() });
+            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), certificate_der: Vec::new(), paired_at: 0, permissions: Permissions::legacy(), gamepad: false, apps: false, wake: false, curtain: false });
         }
         let server = quinn::Endpoint::server(net::server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1072,6 +1109,53 @@ mod tests {
         }}).await.unwrap();
         assert!(matches!(net::recv_msg::<HostMsg>(&mut rx).await.unwrap(), Some(HostMsg::Welcome { paired, .. }) if paired == trusted));
         (server, client, conn, tx, rx)
+    }
+
+    /// Creates virtual input devices on this computer, but sends no input through them.
+    #[tokio::test]
+    #[ignore = "Needs /dev/uinput"]
+    async fn games_never_wait_for_rumble_and_the_viewer_receives_it() {
+        use evdev::{FFEffectData, FFEffectKind, FFReplay, FFTrigger};
+        use streetlight_proto::cursor::{Datagram, GamepadRumble};
+        const PAD: u8 = 3;
+        let state = AppState::with_trust(identity(), Settings::default(), MediaServer::bind(0).unwrap(), Trust::default(), None);
+        let (_s, _e, conn, _tx, _rx) = connect(state.clone(), 7, true).await;
+        let mut injector = input::Injector::new(Default::default()).unwrap();
+        injector.inject(&InputEvent::Gamepad(control::GamepadState { id: PAD, ..Default::default() })).unwrap();
+        state.input_delivery.lock().await.injector = Some((7, 42, injector));
+
+        async fn next(conn: &quinn::Connection) -> GamepadRumble {
+            loop {
+                let bytes = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram()).await.expect("no rumble").unwrap();
+                if let Ok(Datagram::GamepadRumble(r)) = control::decode(&bytes) { return r; }
+            }
+        }
+        let game = tokio::task::spawn_blocking(|| {
+            let name = format!("Streetlight gamepad {PAD}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut pad = loop {
+                if let Some((_, d)) = evdev::enumerate().find(|(_, d)| d.name() == Some(&name)) { break d; }
+                assert!(Instant::now() < deadline, "pad never appeared");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let started = Instant::now();
+            let mut effect = pad.upload_ff_effect(FFEffectData { direction: 0, trigger: FFTrigger::default(),
+                replay: FFReplay { length: 0, delay: 0 },
+                kind: FFEffectKind::Rumble { strong_magnitude: 40_000, weak_magnitude: 1_000 } }).unwrap();
+            let waited = started.elapsed();
+            effect.play(1).unwrap();
+            (pad, effect, waited)
+        });
+        let first = next(&conn).await;
+        assert_eq!((first.epoch, first.id, first.low, first.high), (42, PAD, 40_000, 1_000));
+        let renewed = next(&conn).await;
+        assert!(renewed.low == 40_000 && renewed.serial > first.serial);
+        let (pad, mut effect, waited) = game.await.unwrap();
+        assert!(waited < Duration::from_millis(250), "the game waited {waited:?}");
+        tokio::task::spawn_blocking(move || { effect.stop().unwrap(); drop((effect, pad)); }).await.unwrap();
+        let stopped = loop { let r = next(&conn).await; if r.low == 0 { break r; } };
+        assert_eq!((stopped.high, stopped.duration_ms), (0, 0));
+        conn.close(0u32.into(), b"done");
     }
 
     #[test]

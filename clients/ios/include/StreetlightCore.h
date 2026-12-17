@@ -74,3 +74,10 @@ void sl_input_touch(const SLClient *c, uint8_t id, uint8_t phase, uint16_t x, ui
 void sl_input_gamepad(const SLClient *c, uint8_t id, uint32_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry,
                       uint8_t lt, uint8_t rt);
 void sl_input_gamepad_disconnected(const SLClient *c, uint8_t id);
+
+// What one controller's motors should do now, replacing its last command. low and high are the
+// strong and weak motors, 0-65535. Both zero means stop.
+typedef struct { uint8_t id; uint16_t low, high, duration_ms; } SLRumble;
+// Writes the commands received since the last call (up to 4) and returns how many. Poll while
+// controllers are in use: unread commands expire after 100 ms.
+size_t sl_take_rumble(const SLClient *c, SLRumble *out, size_t capacity);

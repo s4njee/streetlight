@@ -3,11 +3,14 @@
 use std::ffi::{CString, c_int};
 use std::ptr;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ffmpeg_sys_next as ff;
 use streetlight_proto::control::{Codec, ColorSpace};
 
 use crate::gpu::va::{self, OutputColor};
+
+#[cfg(test)]
+mod hdr_test;
 
 #[allow(non_upper_case_globals,non_camel_case_types,non_snake_case,dead_code,clippy::all)]
 mod hdr_ffi { include!(concat!(env!("OUT_DIR"),"/hdr.rs")); }
@@ -45,17 +48,21 @@ fn averr(code: c_int) -> String {
     unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
 }
 
-fn ck(code: c_int, what: &str) -> Result<c_int> {
+pub(crate) fn ck(code: c_int, what: &str) -> Result<c_int> {
     if code < 0 { bail!("{what}: {}", averr(code)) } else { Ok(code) }
 }
 
-fn opt(dict: &mut *mut ff::AVDictionary, k: &str, v: &str) {
+pub(crate) fn opt(dict: &mut *mut ff::AVDictionary, k: &str, v: &str) {
     let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
     unsafe { ff::av_dict_set(dict, k.as_ptr(), v.as_ptr(), 0) };
 }
 
 impl Encoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
+        if cfg.color == ColorSpace::Hdr10 {
+            anyhow::ensure!(cfg.ten_bit && matches!(cfg.codec, Codec::Hevc | Codec::Av1), "HDR10 requires a 10-bit HEVC or AV1 encoder");
+            cfg.hdr_metadata.as_ref().context("HDR10 requires mastering metadata")?.validate()?;
+        }
         unsafe {
             let mut device = ptr::null_mut();
             let node = CString::new(cfg.render_node.clone())?;
@@ -95,6 +102,7 @@ impl Encoder {
                 Codec::Hevc => "hevc_vaapi",
                 Codec::Av1 => "av1_vaapi",
                 Codec::H264 => "h264_vaapi",
+                Codec::H264444 => bail!("the VA-API pipeline cannot encode H.264 4:4:4"),
                 Codec::Auto => bail!("Auto must be negotiated before opening the encoder"),
             };
             let cname = CString::new(name)?;
@@ -123,7 +131,7 @@ impl Encoder {
             c.max_b_frames = 0;
             c.refs = 1;
             c.flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int | ff::AV_CODEC_FLAG_CLOSED_GOP as c_int;
-            if cfg.ten_bit {
+            if cfg.color == ColorSpace::Hdr10 {
                 c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT2020;
                 c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
                 c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT2020_NCL;
@@ -142,7 +150,7 @@ impl Encoder {
                 Codec::Hevc => c.profile = if cfg.ten_bit { 2 } else { 1 }, // Main10 / Main
                 Codec::H264 => c.profile = 100,                             // High
                 Codec::Av1 => c.profile = 0,
-                Codec::Auto => unreachable!(),
+                Codec::Auto | Codec::H264444 => unreachable!(),
             }
 
             let mut dict: *mut ff::AVDictionary = ptr::null_mut();
@@ -151,7 +159,7 @@ impl Encoder {
             opt(&mut dict, "b_depth", "1");
             if cfg.codec == Codec::Hevc {
                 opt(&mut dict, "tier", "main");
-                if cfg.ten_bit { opt(&mut dict,"sei","hdr"); }
+                if cfg.color == ColorSpace::Hdr10 { opt(&mut dict,"sei","hdr"); }
             }
             if cfg.codec != Codec::Av1 {
                 opt(&mut dict, "aud", "0");
@@ -190,7 +198,7 @@ impl Encoder {
             let mut result = Vec::new();
             for (codec, profile) in [(Codec::Av1, 32), (Codec::Hevc, if ten_bit { 18 } else { 17 }), (Codec::H264, 7)] {
                 if ten_bit && codec != Codec::Hevc { continue; }
-                let name=match codec {Codec::Av1=>c"av1_vaapi",Codec::Hevc=>c"hevc_vaapi",Codec::H264=>c"h264_vaapi",Codec::Auto=>unreachable!()};
+                let name=match codec {Codec::Av1=>c"av1_vaapi",Codec::Hevc=>c"hevc_vaapi",Codec::H264=>c"h264_vaapi",Codec::Auto | Codec::H264444=>unreachable!()};
                 if ff::avcodec_find_encoder_by_name(name.as_ptr()).is_null(){continue;}
                 let mut entries = vec![0; va::ffi::vaMaxNumEntrypoints(display).max(0) as usize];
                 let mut count = 0;
@@ -224,7 +232,7 @@ impl Encoder {
             let r = (|| -> Result<()> {
                 ck(ff::av_hwframe_get_buffer(self.frames, frame, 0), "av_hwframe_get_buffer")?;
                 let dst = (*frame).data[3] as usize as va::ffi::VASurfaceID;
-                let color = if self.cfg.ten_bit { OutputColor::Bt2020Limited } else if self.cfg.color == ColorSpace::Sdr601Full { OutputColor::Bt601Full } else { OutputColor::Bt709Limited };
+                let color = if self.cfg.color == ColorSpace::Hdr10 { OutputColor::Bt2020Limited } else if self.cfg.color == ColorSpace::Sdr601Full { OutputColor::Bt601Full } else { OutputColor::Bt709Limited };
                 // No vaSyncSurface here: the encoder orders after the VPP job on the same
                 // display, and the PipeWire buffer is only requeued after encode completes.
                 self.vpp.blit(src, src_size, dst, (self.cfg.width, self.cfg.height), color)?;
@@ -257,7 +265,7 @@ impl Encoder {
     fn encode_frame(&mut self, mut frame: *mut ff::AVFrame, force_idr: bool,
                     mut sink: impl FnMut(&[u8], bool)) -> Result<()> {
         unsafe {
-            if let Some(metadata)=&self.cfg.hdr_metadata {
+            if let Some(metadata)=self.cfg.hdr_metadata.as_ref().filter(|_| self.cfg.color == ColorSpace::Hdr10) {
                 let md=hdr_ffi::av_mastering_display_metadata_create_side_data(frame.cast());
                 let cl=hdr_ffi::av_content_light_metadata_create_side_data(frame.cast());
                 if md.is_null()||cl.is_null(){ff::av_frame_free(&mut frame);bail!("allocate HDR side data");}

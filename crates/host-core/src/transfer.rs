@@ -1,4 +1,5 @@
 //! Explicit, session-scoped file offers and receipts. Network requests never supply OS paths.
+use std::path::PathBuf;
 use std::path::Path;
 use std::sync::{Mutex, atomic::{AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
@@ -206,6 +207,10 @@ impl Room {
     }
 
     pub fn offer_path(&mut self, path: &Path) -> Result<u64> {
+        self.offer(|| Some(path.into()))?.map(|offer| offer.id).ok_or(Failure::NotFound)
+    }
+
+    fn offer(&mut self, path: impl FnOnce() -> Option<PathBuf>) -> Result<Option<Offer>> {
         if self.closed {
             return Err(Failure::Denied);
         }
@@ -213,12 +218,13 @@ impl Room {
         if slot.as_ref().is_some_and(Transfer::active) {
             return Err(Failure::Busy);
         }
-        let (source, manifest) = Source::open(path)?;
+        let Some(path) = path() else { return Ok(None); };
+        let (source, manifest) = Source::open(&path)?;
         let mut transfer = Transfer::new(manifest, Phase::Ready);
         transfer.source = Some(source);
-        let id = transfer.offer.id;
+        let offer = transfer.offer.clone();
         *slot = Some(transfer);
-        Ok(id)
+        Ok(Some(offer))
     }
 
     pub fn approve(&mut self, id: u64, path: &Path, replace: bool) -> Result<()> {
@@ -264,6 +270,7 @@ impl Room {
         }
         let slot = self.slot(action.direction());
         let id = match action {
+            Action::ClaimDrag => return Err(Failure::Denied),
             Action::Offered => {
                 return Ok(Reply::Offered(
                     slot.as_ref()
@@ -381,6 +388,12 @@ impl SessionFiles {
     pub fn offer_path(&self, path: &Path) -> Result<u64> {
         self.run(Direction::ToViewer, |r| r.offer_path(path))
     }
+
+    pub(crate) fn claim_dragged_file(&self, path: impl FnOnce() -> Option<PathBuf>) -> Reply {
+        self.run(Direction::ToViewer, |r| r.offer(path))
+            .map(Reply::Offered)
+            .unwrap_or_else(Reply::Failed)
+    }
     pub fn approve(&self, id: u64, path: &Path, replace: bool) -> Result<()> {
         self.run(Direction::ToHost, |r| r.approve(id, path, replace))
     }
@@ -398,7 +411,9 @@ impl SessionFiles {
 mod tests {
     use super::*;
     use streetlight_proto::transfer::{Contents, Entry, EntryKind};
-    use std::{fs as disk, os::unix::fs::symlink};
+    use std::fs as disk;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     fn offer(room: &RoomHandle, contents: Contents) -> u64 {
         let Reply::Accepted(id) = room.0.exchange(Action::Offer(Manifest {
@@ -551,6 +566,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_source_symlinks_and_anchors_destination_to_selected_directory() {
         let temp = tempfile::tempdir().unwrap();

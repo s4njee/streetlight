@@ -73,6 +73,7 @@ impl DesktopClipboard {
     pub(crate) fn exchange(&self, action: ClipboardAction) -> ClipboardReply {
         let result = match action {
             ClipboardAction::Read => self.read(),
+            ClipboardAction::ReadRich { .. } | ClipboardAction::WriteRich(_) => return ClipboardReply::Unavailable,
             ClipboardAction::Write(text) => {
                 if !valid_clipboard_text(&text) {
                     return ClipboardReply::InvalidText;

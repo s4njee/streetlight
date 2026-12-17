@@ -54,6 +54,7 @@ impl DesktopPlatform for CPlatform {
                 let size = text.len();
                 (true, text.into_bytes(), size)
             }
+            _ => return ClipboardReply::Unavailable,
         };
         // The AppKit adapter dispatches on the main thread and rechecks the grant there.
         match exchange(self.ctx, epoch, writing, buffer.as_mut_ptr(), buffer.len(), &mut count) {

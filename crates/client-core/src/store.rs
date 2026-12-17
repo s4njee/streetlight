@@ -3,10 +3,13 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use streetlight_proto::control::{AppInfo, WakeTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnownHost {
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate_der: Vec<u8>,
     pub name: String,
     pub last_addr: String,
     #[serde(default)]
@@ -15,6 +18,10 @@ pub struct KnownHost {
     pub preferred_addr: Option<String>,
     #[serde(default)]
     pub last_used: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_targets: Vec<WakeTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<AppInfo>,
 }
 
 #[cfg(test)]
@@ -67,11 +74,23 @@ impl KnownHosts {
     }
 
     pub fn insert(&mut self, fingerprint: String, name: String, last_addr: String) {
+        self.remember(fingerprint, name, last_addr, None);
+    }
+
+    pub(crate) fn insert_with_certificate(&mut self, certificate_der: Vec<u8>, name: String, last_addr: String) {
+        let fingerprint = streetlight_proto::pair::fingerprint_hex(&streetlight_proto::pair::fingerprint(&certificate_der));
+        self.remember(fingerprint, name, last_addr, Some(certificate_der));
+    }
+
+    fn remember(&mut self, fingerprint: String, name: String, last_addr: String, certificate_der: Option<Vec<u8>>) {
         let old = self.get(&fingerprint).cloned();
         self.hosts.retain(|h| h.fingerprint != fingerprint);
-        self.hosts.push(KnownHost { fingerprint, name, last_addr,
-            display_name: old.as_ref().and_then(|h| h.display_name.clone()), preferred_addr: old.and_then(|h| h.preferred_addr),
-            last_used: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() });
+        let last_used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.hosts.push(match old {
+            Some(old) => KnownHost { name, last_addr, last_used, certificate_der: certificate_der.unwrap_or(old.certificate_der), ..old },
+            None => KnownHost { fingerprint, name, last_addr, last_used, certificate_der: certificate_der.unwrap_or_default(),
+                display_name: None, preferred_addr: None, wake_targets: Vec::new(), apps: Vec::new() },
+        });
     }
 
     pub fn edit(&mut self, fp: &str, name: &str, endpoint: &str) -> bool {

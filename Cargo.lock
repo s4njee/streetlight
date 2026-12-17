@@ -2781,6 +2781,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "evdev",
  "ffmpeg-sys-next",
  "gilrs",
  "gtk4",
@@ -2842,6 +2843,7 @@ dependencies = [
  "rustix",
  "streetlight-proto",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

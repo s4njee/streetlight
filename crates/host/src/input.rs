@@ -5,12 +5,15 @@
 pub mod ei;
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent as Ev, InputId, KeyCode, RelativeAxisCode, UinputAbsSetup};
+use evdev::{EventSummary, FFEffectCode, FFEffectData, FFEffectKind, UInputCode};
 use streetlight_proto::control::{GamepadState, InputEvent, MouseButton, TouchPhase, pad_buttons as pb};
 
 use crate::capture::layout::AbsMap;
@@ -43,7 +46,7 @@ pub struct Injector {
     kbm: VirtualDevice,
     abs: VirtualDevice,
     touch: VirtualDevice,
-    pads: HashMap<u8, (VirtualDevice, GamepadState)>,
+    pads: HashMap<u8, VirtualPad>,
     touch_slots: [bool; 10],
     target: SharedTarget,
     applied_generation: u64,
@@ -51,6 +54,141 @@ pub struct Injector {
     last_abs: (u16, u16),
     /// Keyboard and mouse for an app in gamescope, for one target generation
     ei: Option<GamescopeSink>,
+}
+
+/// What a controller's motors should do now. It replaces the pad's previous command and
+/// lapses after `duration_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadRumble {
+    pub id: u8,
+    pub low: u16,
+    pub high: u16,
+    pub duration_ms: u16,
+}
+
+/// Commands travel in datagrams, so each is short and renewed while the motors run:
+/// a lost stop can't leave a controller buzzing for longer than this.
+const RUMBLE_HOLD: Duration = Duration::from_millis(1000);
+const RUMBLE_RENEW: Duration = Duration::from_millis(400);
+const RUMBLE_STOP_REPEAT: Duration = Duration::from_millis(30);
+const RUMBLE_STOP_REPEATS: u8 = 2;
+const MAX_EFFECTS: u32 = 16;
+
+struct PlayingEffect {
+    start: Instant,
+    /// `None` plays until it's stopped.
+    end: Option<Instant>,
+}
+
+/// The effects games uploaded to one pad, and the last command sent for them.
+#[derive(Default)]
+struct Rumble {
+    effects: HashMap<i16, FFEffectData>,
+    playing: HashMap<i16, PlayingEffect>,
+    sent: (u16, u16),
+    sent_at: Option<Instant>,
+    stops_left: u8,
+}
+
+impl Rumble {
+    /// False for an effect this pad can't play.
+    fn upload(&mut self, id: i16, effect: FFEffectData) -> bool {
+        let ok = matches!(effect.kind, FFEffectKind::Rumble { .. }) && (0..MAX_EFFECTS as i16).contains(&id);
+        if ok { self.effects.insert(id, effect); }
+        ok
+    }
+
+    fn erase(&mut self, id: i16) {
+        self.effects.remove(&id);
+        self.playing.remove(&id);
+    }
+
+    fn play(&mut self, id: i16, repetitions: i32, now: Instant) {
+        let Some(effect) = self.effects.get(&id).filter(|_| repetitions > 0) else {
+            self.playing.remove(&id);
+            return;
+        };
+        let start = now + Duration::from_millis(effect.replay.delay.into());
+        // A zero length has no end, as in the kernel's own force feedback.
+        let end = (effect.replay.length > 0)
+            .then(|| start + Duration::from_millis(effect.replay.length.into()) * repetitions as u32);
+        self.playing.insert(id, PlayingEffect { start, end });
+    }
+
+    /// The next command to send, if the motors changed or the last command needs renewing.
+    /// Effects playing together add up.
+    fn poll(&mut self, pad: u8, now: Instant) -> Option<PadRumble> {
+        self.playing.retain(|_, p| p.end.is_none_or(|end| end > now));
+        let (mut low, mut high, mut hold) = (0u16, 0u16, Duration::ZERO);
+        for (id, p) in self.playing.iter().filter(|(_, p)| p.start <= now) {
+            if let Some(FFEffectKind::Rumble { strong_magnitude, weak_magnitude }) = self.effects.get(id).map(|e| e.kind) {
+                low = low.saturating_add(strong_magnitude);
+                high = high.saturating_add(weak_magnitude);
+                hold = hold.max(p.end.map_or(RUMBLE_HOLD, |end| (end - now).min(RUMBLE_HOLD)));
+            }
+        }
+        let since = self.sent_at.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        let stopped = (low, high) == (0, 0);
+        if (low, high) != self.sent {
+            self.stops_left = if stopped { RUMBLE_STOP_REPEATS } else { 0 };
+        } else if stopped {
+            if self.stops_left == 0 || since < RUMBLE_STOP_REPEAT { return None; }
+            self.stops_left -= 1;
+        } else if since < RUMBLE_RENEW {
+            return None;
+        }
+        self.sent = (low, high);
+        self.sent_at = Some(now);
+        let duration_ms = if stopped { 0 } else { hold.as_millis().max(1) as u16 };
+        Some(PadRumble { id: pad, low, high, duration_ms })
+    }
+}
+
+struct VirtualPad {
+    dev: VirtualDevice,
+    state: GamepadState,
+    rumble: Rumble,
+}
+
+impl VirtualPad {
+    fn new(id: u8) -> Result<Self> {
+        Ok(Self { dev: new_pad(id)?, state: GamepadState { id, ..Default::default() }, rumble: Rumble::default() })
+    }
+
+    /// Answer the games using this pad. The kernel blocks an upload or erase until this
+    /// replies, or for 30 s, so it must run for as long as the pad exists.
+    fn poll_rumble(&mut self, now: Instant) -> std::io::Result<Option<PadRumble>> {
+        loop {
+            let mut fd = libc::pollfd { fd: self.dev.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: fd identifies this open uinput device and only this code reads from it.
+            let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+            if ready < 0 { return Err(std::io::Error::last_os_error()); }
+            if fd.revents & libc::POLLIN == 0 { break; }
+            let events: Vec<_> = self.dev.fetch_events()?.collect();
+            for event in events {
+                match event.destructure() {
+                    EventSummary::UInput(event, UInputCode::UI_FF_UPLOAD, _) => {
+                        // One failed request (its game gave up) mustn't leave the others waiting.
+                        match self.dev.process_ff_upload(event) {
+                            Ok(mut upload) => if !self.rumble.upload(upload.effect_id(), upload.effect()) {
+                                upload.set_retval(-libc::EINVAL);
+                            },
+                            Err(error) => tracing::debug!(%error, "answer a rumble upload"),
+                        }
+                    }
+                    EventSummary::UInput(event, UInputCode::UI_FF_ERASE, _) => {
+                        match self.dev.process_ff_erase(event) {
+                            Ok(erase) => self.rumble.erase(erase.effect_id() as i16),
+                            Err(error) => tracing::debug!(%error, "answer a rumble erase"),
+                        }
+                    }
+                    EventSummary::ForceFeedback(event, _, repetitions) => self.rumble.play(event.code().0 as i16, repetitions, now),
+                    _ => {}
+                }
+            }
+        }
+        Ok(self.rumble.poll(self.state.id, now))
+    }
 }
 
 /// Where keyboard and mouse go during a gamescope stream
@@ -315,11 +453,10 @@ impl Injector {
 
     fn gamepad(&mut self, s: GamepadState) -> Result<()> {
         if !self.pads.contains_key(&s.id) {
-            let dev = new_pad(s.id)?;
+            self.pads.insert(s.id, VirtualPad::new(s.id)?);
             tracing::info!("gamepad {} connected", s.id);
-            self.pads.insert(s.id, (dev, GamepadState::default()));
         }
-        let (dev, prev) = self.pads.get_mut(&s.id).unwrap();
+        let VirtualPad { dev, state: prev, .. } = self.pads.get_mut(&s.id).unwrap();
         let mut evs = Vec::with_capacity(24);
         const MAP: [(u32, KeyCode); 11] = [
             (pb::A, KeyCode::BTN_SOUTH),
@@ -361,6 +498,18 @@ impl Injector {
         *prev = s;
         Ok(())
     }
+
+    pub fn has_pads(&self) -> bool { !self.pads.is_empty() }
+
+    /// Motor commands to send to the viewer now. Call every few milliseconds while there are
+    /// pads: a game that uses rumble is blocked until it's answered here.
+    pub fn take_rumble(&mut self) -> Vec<PadRumble> {
+        let now = Instant::now();
+        self.pads.values_mut().filter_map(|pad| match pad.poll_rumble(now) {
+            Ok(effect) => effect,
+            Err(error) => { tracing::debug!(%error, "read virtual pad force feedback"); None }
+        }).collect()
+    }
 }
 
 fn new_pad(id: u8) -> Result<VirtualDevice> {
@@ -381,11 +530,15 @@ fn new_pad(id: u8) -> Result<VirtualDevice> {
         keys.insert(k);
     }
     let name = format!("Streetlight gamepad {id}");
+    let mut feedback = AttributeSet::<FFEffectCode>::new();
+    feedback.insert(FFEffectCode::FF_RUMBLE);
     // Xbox 360 IDs so SDL / Steam / games pick a standard mapping.
     Ok(VirtualDevice::builder()?
         .name(&name)
         .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x110))
         .with_keys(&keys)?
+        .with_ff(&feedback)?
+        .with_ff_effects_max(MAX_EFFECTS)
         .with_absolute_axis(&abs_axis(AbsoluteAxisCode::ABS_X, -32768, 32767, 128))?
         .with_absolute_axis(&abs_axis(AbsoluteAxisCode::ABS_Y, -32768, 32767, 128))?
         .with_absolute_axis(&abs_axis(AbsoluteAxisCode::ABS_RX, -32768, 32767, 128))?
@@ -410,4 +563,70 @@ fn kwin_set(sys: &str, prop: &str, sig: &str, value: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::{FFReplay, FFTrigger};
+
+    fn effect(low: u16, high: u16, length: u16, delay: u16) -> FFEffectData {
+        FFEffectData { direction: 0, trigger: FFTrigger::default(), replay: FFReplay { length, delay },
+            kind: FFEffectKind::Rumble { strong_magnitude: low, weak_magnitude: high } }
+    }
+
+    fn cmd(low: u16, high: u16, duration_ms: u16) -> Option<PadRumble> {
+        Some(PadRumble { id: 1, low, high, duration_ms })
+    }
+
+    #[test]
+    fn rumble_runs_for_its_length_and_repeats_its_stop() {
+        let (mut r, t) = (Rumble::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        assert_eq!(r.poll(1, t), None, "an idle pad sends nothing");
+        assert!(r.upload(0, effect(500, 300, 200, 50)));
+        r.play(0, 1, t);
+        assert_eq!(r.poll(1, t), None, "still in its delay");
+        assert_eq!(r.poll(1, at(50)), cmd(500, 300, 200));
+        assert_eq!(r.poll(1, at(60)), None);
+        assert_eq!(r.poll(1, at(250)), cmd(0, 0, 0));
+        assert_eq!(r.poll(1, at(255)), None);
+        assert_eq!(r.poll(1, at(280)), cmd(0, 0, 0));
+        assert_eq!(r.poll(1, at(310)), cmd(0, 0, 0));
+        assert_eq!(r.poll(1, at(900)), None);
+    }
+
+    #[test]
+    fn endless_rumble_is_renewed_until_stopped() {
+        let (mut r, t) = (Rumble::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        r.upload(0, effect(500, 0, 0, 0));
+        r.play(0, 1, t);
+        assert_eq!(r.poll(1, t), cmd(500, 0, 1000));
+        assert_eq!(r.poll(1, at(399)), None);
+        assert_eq!(r.poll(1, at(400)), cmd(500, 0, 1000));
+        assert_eq!(r.poll(1, at(60_000)), cmd(500, 0, 1000));
+        r.play(0, 0, at(60_001));
+        assert_eq!(r.poll(1, at(60_001)), cmd(0, 0, 0));
+    }
+
+    #[test]
+    fn effects_add_up_and_one_ending_leaves_the_other() {
+        let (mut r, t) = (Rumble::default(), Instant::now());
+        r.upload(0, effect(40_000, 10, 0, 0));
+        r.upload(1, effect(40_000, 20, 0, 0));
+        r.upload(2, effect(0, 0, 100, 0));
+        r.play(0, 1, t);
+        assert_eq!(r.poll(1, t), cmd(40_000, 10, 1000));
+        r.play(2, 1, t);
+        assert_eq!(r.poll(1, t), None, "another program's silence doesn't cut it off");
+        r.play(1, 1, t);
+        assert_eq!(r.poll(1, t), cmd(u16::MAX, 30, 1000));
+        r.erase(0);
+        assert_eq!(r.poll(1, t), cmd(40_000, 20, 1000));
+        // Uploading over a playing effect changes it in place.
+        r.upload(1, effect(7, 8, 0, 0));
+        assert_eq!(r.poll(1, t), cmd(7, 8, 1000));
+        assert!(!r.upload(16, effect(1, 1, 0, 0)));
+    }
 }

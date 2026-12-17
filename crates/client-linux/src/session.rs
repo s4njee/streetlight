@@ -1,5 +1,6 @@
 //! Glue for one stream: media sink (decode on the media thread), audio, gamepads.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gtk4::glib;
-use streetlight_client_core::{Client, GamepadState, InputEvent, MediaSink, StreamInfo, StreamRequest, VideoFrame, now_us, pad_buttons as pb};
+use streetlight_client_core::{Client, GamepadRumble, GamepadState, InputEvent, MediaSink, StreamInfo, StreamRequest, VideoFrame, now_us, pad_buttons as pb};
 
 use crate::audio::AudioOut;
 use crate::decode::Decoder;
@@ -144,11 +145,14 @@ fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
             };
             let mut ids: Vec<gilrs::GamepadId> = Vec::new();
             let mut states: Vec<GamepadState> = Vec::new();
+            // Dropping an effect stops it, so ending the session silences the controllers.
+            let mut rumble: HashMap<u8, gilrs::ff::Effect> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
                 let Some(c) = client.upgrade() else { return };
                 let mut dirty = false;
                 // Block briefly for the first event, then drain whatever else is queued.
-                let mut next = g.next_event_blocking(Some(Duration::from_millis(50)));
+                // Rumble waits for this too, so keep it short.
+                let mut next = g.next_event_blocking(Some(Duration::from_millis(15)));
                 while let Some(ev) = next {
                     next = g.next_event();
                     let idx = match ids.iter().position(|i| *i == ev.id) {
@@ -160,6 +164,7 @@ fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
                         }
                     };
                     if let gilrs::EventType::Disconnected = ev.event {
+                        rumble.remove(&(idx as u8));
                         c.send_input(InputEvent::GamepadDisconnected { id: idx as u8 });
                         continue;
                     }
@@ -171,9 +176,36 @@ fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
                         c.send_input(InputEvent::Gamepad(*s));
                     }
                 }
+                for command in c.take_gamepad_rumble() {
+                    let Some(&pad) = ids.get(usize::from(command.id)) else { continue };
+                    let effect = rumble_effect(&mut g, pad, &command);
+                    // The new effect starts before the old one is dropped, so a renewal has no gap.
+                    match effect {
+                        Some(effect) => drop(rumble.insert(command.id, effect)),
+                        None => drop(rumble.remove(&command.id)),
+                    }
+                }
             }
         })
         .ok();
+}
+
+/// Starts a host rumble command on `pad`. `None` for a stop, or a controller without motors.
+fn rumble_effect(g: &mut gilrs::Gilrs, pad: gilrs::GamepadId, command: &GamepadRumble) -> Option<gilrs::ff::Effect> {
+    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Ticks};
+    if (command.low, command.high) == (0, 0) || command.duration_ms == 0 { return None; }
+    if !g.connected_gamepad(pad)?.is_ff_supported() { return None; }
+    let motor = |kind| BaseEffect { kind, ..Default::default() };
+    let effect = EffectBuilder::new()
+        .add_effect(motor(BaseEffectType::Strong { magnitude: command.low }))
+        .add_effect(motor(BaseEffectType::Weak { magnitude: command.high }))
+        .repeat(Repeat::For(Ticks::from_ms(command.duration_ms.into())))
+        .gamepads(&[pad])
+        .finish(g);
+    match effect.and_then(|effect| effect.play().map(|()| effect)) {
+        Ok(effect) => Some(effect),
+        Err(error) => { tracing::debug!(%error, "play controller rumble"); None }
+    }
 }
 
 fn snapshot(id: u8, p: &gilrs::Gamepad<'_>) -> GamepadState {
@@ -211,5 +243,79 @@ fn snapshot(id: u8, p: &gilrs::Gamepad<'_>) -> GamepadState {
         ry: ax(Axis::RightStickY),
         lt: trig(Button::LeftTrigger2),
         rt: trig(Button::RightTrigger2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::{AbsInfo, AbsoluteAxisCode as Axis, AttributeSet, EventSummary, FFEffectCode, FFEffectKind, KeyCode, UInputCode, UinputAbsSetup};
+    use std::time::Instant;
+
+    /// Plays the part of a controller with motors, reporting each level they're set to.
+    fn fake_controller(stop: Arc<AtomicBool>) -> std::sync::mpsc::Receiver<(u16, u16)> {
+        let keys: AttributeSet<KeyCode> = [KeyCode::BTN_SOUTH, KeyCode::BTN_EAST, KeyCode::BTN_NORTH, KeyCode::BTN_WEST, KeyCode::BTN_START].into_iter().collect();
+        // The kernel gives every rumble controller these extra features, and gilrs looks for them.
+        let ff: AttributeSet<FFEffectCode> = [FFEffectCode::FF_RUMBLE, FFEffectCode::FF_PERIODIC, FFEffectCode::FF_SQUARE,
+            FFEffectCode::FF_TRIANGLE, FFEffectCode::FF_SINE, FFEffectCode::FF_GAIN].into_iter().collect();
+        let axis = |code| UinputAbsSetup::new(code, AbsInfo::new(0, -32768, 32767, 0, 0, 0));
+        let mut pad = evdev::uinput::VirtualDevice::builder().unwrap().name("Streetlight rumble test")
+            .with_keys(&keys).unwrap().with_ff(&ff).unwrap().with_ff_effects_max(4)
+            .with_absolute_axis(&axis(Axis::ABS_X)).unwrap().with_absolute_axis(&axis(Axis::ABS_Y)).unwrap()
+            .build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut uploaded = HashMap::new();
+            while !stop.load(Ordering::Relaxed) {
+                let events: Vec<_> = pad.fetch_events().unwrap().collect();
+                for event in events {
+                    match event.destructure() {
+                        EventSummary::UInput(e, UInputCode::UI_FF_UPLOAD, _) => {
+                            let upload = pad.process_ff_upload(e).unwrap();
+                            if let FFEffectKind::Rumble { strong_magnitude, weak_magnitude } = upload.effect().kind {
+                                uploaded.insert(upload.effect_id() as u16, (strong_magnitude, weak_magnitude));
+                            }
+                        }
+                        EventSummary::UInput(e, UInputCode::UI_FF_ERASE, _) => drop(pad.process_ff_erase(e).unwrap()),
+                        EventSummary::ForceFeedback(e, _, 1..) => drop(tx.send(uploaded[&e.code().0])),
+                        _ => {}
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    /// Creates a virtual controller on this computer, but presses nothing on it.
+    #[test]
+    #[ignore = "Needs /dev/uinput"]
+    fn host_rumble_drives_the_controller_and_stops() {
+        let done = Arc::new(AtomicBool::new(false));
+        let levels = fake_controller(done.clone());
+        let mut g = gilrs::Gilrs::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pad = loop {
+            while g.next_event().is_some() {}
+            if let Some((id, _)) = g.gamepads().find(|(_, p)| p.os_name() == "Streetlight rumble test") { break id; }
+            assert!(Instant::now() < deadline, "gilrs never saw the controller");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let until = |level: (u16, u16)| {
+            let end = Instant::now() + Duration::from_secs(1);
+            while let Ok(l) = levels.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                if l == level { return true; }
+            }
+            false
+        };
+        let command = |low, high, duration_ms| GamepadRumble { epoch: 1, serial: 1, id: 0, low, high, duration_ms };
+        let effect = rumble_effect(&mut g, pad, &command(40_000, 1_000, 5_000)).expect("no effect");
+        assert!(until((40_000, 1_000)), "the motors never started");
+        drop(effect);
+        assert!(until((0, 0)), "the motors never stopped");
+        let _short = rumble_effect(&mut g, pad, &command(9, 9, 100)).expect("no effect");
+        assert!(until((9, 9)));
+        assert!(until((0, 0)), "the command outlived its duration");
+        assert!(rumble_effect(&mut g, pad, &command(0, 0, 0)).is_none());
+        done.store(true, Ordering::Relaxed);
     }
 }

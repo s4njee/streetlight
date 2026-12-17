@@ -48,6 +48,7 @@ pub static INPUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[derive(Default)]
 struct Args {
     host: Option<String>,
+    app: Option<String>,
     dump: Option<String>,
     display: Option<String>,
     list_displays: bool,
@@ -70,6 +71,12 @@ fn parse() -> Args {
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         match x.as_str() {
+            "--app" => {
+                a.app = Some(it.next().filter(|id| !id.is_empty() && !id.starts_with('-')).unwrap_or_else(|| {
+                    eprintln!("--app requires a Streetlight app ID");
+                    std::process::exit(2)
+                }));
+            }
             "--hdr" => a.overrides.hdr=Some(true),
             "--codec" => a.overrides.codec = Some(match it.next().as_deref() {
                 Some("auto") => Codec::Auto, Some("hevc") => Codec::Hevc, Some("av1") => Codec::Av1, Some("h264") => Codec::H264,
@@ -101,7 +108,7 @@ fn parse() -> Args {
             "--clicks" => a.clicks = true,
             "--no-input" => a.no_input = true,
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -181,7 +188,7 @@ fn display_target(client: &core::Client, req: &core::StreamRequest, display: Opt
 
 fn dump(args: Args) -> Result<()> {
     let client = connect_cli(&resolve_host(args.host)?)?;
-    let req = settings::Settings::load().request(None, &args.overrides, None);
+    let req = settings::Settings::load().request(args.app, &args.overrides, None);
     let decoder = None;
     let sink = DumpSink { file: args.dump.as_ref().map(std::fs::File::create).transpose()?, decoder, decode_enabled: args.decode_only, client: Arc::downgrade(&client) };
     let target = display_target(&client, &req, args.display)?;
@@ -256,7 +263,7 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     if args.actual_pixels { view.set_pixel_mode(true); }
 
     #[cfg(feature = "webview")]
-    if args.host.is_none() {
+    if args.host.is_none() && args.app.is_none() {
         bridge::install(&window, view.clone());
         window.present();
         return Ok(());
@@ -266,7 +273,7 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let host = resolve_host(args.host)?;
     let client = connect_cli(&host)?;
     let mailbox = view::FrameMailbox::new();
-    let req = settings::Settings::load().request(None, &args.overrides, native_mode(&window));
+    let req = settings::Settings::load().request(args.app, &args.overrides, native_mode(&window));
     let v = view.clone();
     let mb = mailbox.clone();
     let target = display_target(&client, &req, args.display)?;

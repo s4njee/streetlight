@@ -176,6 +176,7 @@ protocol ViewerPeer: AnyObject, Sendable {
     func armInput() -> Bool
     func pauseInput()
     func sendInput(_ event: ViewerInputEvent)
+    func takeRumble() -> [ViewerRumble]
     func clipboard(_ action: ViewerClipboardAction) throws -> String?
     func chat(_ action: ViewerChatAction, epoch: UInt64) throws -> ViewerChatReply
     func offeredFile(epoch: UInt64) throws -> ViewerFileOffer?
@@ -192,6 +193,7 @@ protocol ViewerPeer: AnyObject, Sendable {
 }
 
 extension ViewerPeer {
+    func takeRumble() -> [ViewerRumble] { [] }
     func offeredFile(epoch: UInt64) throws -> ViewerFileOffer? { throw ViewerFileError.unavailable }
     func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws { throw ViewerFileError.unavailable }
     func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws {
@@ -359,6 +361,14 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         case let .gamepad(id, state):
             sl_input_gamepad(handle, id, state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt)
         case let .gamepadDisconnected(id): sl_input_gamepad_disconnected(handle, id)
+        }
+    }
+
+    func takeRumble() -> [ViewerRumble] {
+        var commands = [SLRumble](repeating: SLRumble(), count: 4)
+        let count = sl_take_rumble(handle, &commands, commands.count)
+        return commands.prefix(count).map {
+            .init(id: $0.id, low: $0.low, high: $0.high, durationMs: $0.duration_ms)
         }
     }
 

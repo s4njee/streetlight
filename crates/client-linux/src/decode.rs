@@ -100,7 +100,7 @@ impl Decoder {
             // The generic AV1 lookup can choose libdav1d (software). Select the
             // native decoder, whose get_format callback exposes VA-API/DRM.
             let name = match codec { Codec::Hevc=>c"hevc", Codec::Av1=>c"av1", Codec::H264=>c"h264",
-                Codec::Auto=>bail!("decoder requires a negotiated codec") };
+                Codec::Auto=>bail!("decoder requires a negotiated codec"), Codec::H264444=>bail!("this viewer does not support H.264 4:4:4") };
             let dec = ff::avcodec_find_decoder_by_name(name.as_ptr());
             if dec.is_null() {
                 bail!("no decoder for {codec:?}");
@@ -248,7 +248,7 @@ fn va_decode_profiles(node: &Path,hdr:bool) -> Result<Vec<Codec>> {
         let mut codecs=Vec::new();
         for (codec,profile) in [(Codec::Av1,32),(Codec::Hevc,if hdr {18} else {17}),(Codec::H264,7)] {
             if hdr && codec!=Codec::Hevc {continue;}
-            let name=match codec{Codec::Av1=>c"av1",Codec::Hevc=>c"hevc",Codec::H264=>c"h264",Codec::Auto=>unreachable!()};
+            let name=match codec{Codec::Av1=>c"av1",Codec::Hevc=>c"hevc",Codec::H264=>c"h264",Codec::Auto | Codec::H264444=>unreachable!()};
             if ff::avcodec_find_decoder_by_name(name.as_ptr()).is_null(){continue;}
             let mut entries=vec![0;max(display).max(0) as usize]; let mut count=0;
             if query(display,profile,entries.as_mut_ptr(),&mut count)==0 && entries.iter().take(count.max(0) as usize).any(|&e| e==1) { codecs.push(codec); }

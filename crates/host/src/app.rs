@@ -23,19 +23,23 @@ impl RunningApp {
     /// Runs `command` (not the app's own: gamescope wraps it) in a new process
     /// group under `app`'s ID, with an explicit stop policy.
     pub fn spawn(app: &App, command: &str, stop_on_disconnect: bool, output: &str, width: u32, height: u32) -> Result<Self> {
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut shell = Command::new("sh");
+        shell.arg("-c").arg(command);
+        Self::spawn_command(&app.id, &app.name, &mut shell, stop_on_disconnect, output, (width, height))
+    }
+
+    pub fn spawn_command(id: &str, name: &str, command: &mut Command, stop_on_disconnect: bool, output: &str, size: (u32, u32)) -> Result<Self> {
+        let child = command
             .env("STREETLIGHT_OUTPUT", output)
-            .env("STREETLIGHT_WIDTH", width.to_string())
-            .env("STREETLIGHT_HEIGHT", height.to_string())
+            .env("STREETLIGHT_WIDTH", size.0.to_string())
+            .env("STREETLIGHT_HEIGHT", size.1.to_string())
             .stdin(Stdio::null())
             .process_group(0)
             .spawn()
-            .with_context(|| format!("launch {}", app.name))?;
+            .with_context(|| format!("launch {name}"))?;
         let pid = child.id();
-        tracing::info!("launched app '{}' process group {pid}, stop_on_disconnect={stop_on_disconnect}", app.id);
-        Ok(Self { child: Some(child), stop_on_disconnect, id: app.id.clone(), pid })
+        tracing::info!("launched app '{id}' process group {pid}, stop_on_disconnect={stop_on_disconnect}");
+        Ok(Self { child: Some(child), stop_on_disconnect, id: id.into(), pid })
     }
 
     pub fn running(&mut self) -> bool {

@@ -128,10 +128,13 @@ final class ViewerModel: ObservableObject {
     private var hasKeyboardMouse = false
     private var hasTouch = false
     private var hasGamepad = false
-    private lazy var gamepads = ViewerGamepadInput { [weak self] event in
+    private lazy var gamepads = ViewerGamepadInput(emit: { [weak self] event in
         guard let self, self.hasGamepad, self.controlAvailable, self.controlArmed else { return }
         self.current?.peer?.sendInput(event)
-    }
+    }, rumble: { [weak self] in
+        guard let self, self.controlAvailable, self.controlArmed else { return [] }
+        return self.current?.peer?.takeRumble() ?? []
+    })
     private var hasClipboard = false
     private var hasChat = false
     private var hasFiles = false

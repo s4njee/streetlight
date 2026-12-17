@@ -25,6 +25,15 @@ impl Client {
         }
     }
 
+    /// Ask the host to turn the current drag into an ordinary session file offer.
+    pub fn claim_dragged_file_at(&self, epoch: u64) -> Result<Option<Offer>> {
+        match self.transfer_at(epoch, Action::ClaimDrag)? {
+            Reply::Offered(offer) => Ok(offer),
+            Reply::Failed(issue) => Err(io_error(issue)),
+            _ => anyhow::bail!("unexpected file drag response"),
+        }
+    }
+
     /// The selected document has already been snapshotted to app-private staging.
     pub fn send_file_at(
         &self,
@@ -119,6 +128,31 @@ impl Client {
         parent: &Path,
         progress: &dyn Fn(u8, u64, u64) -> bool,
     ) -> Result<()> {
+        self.receive_file(epoch, expected, progress, |manifest| {
+            Destination::in_directory(parent, &manifest.name, manifest).map_err(io_error)
+        })
+    }
+
+    /// Fulfill a local file promise at the exact path supplied by the drop destination.
+    pub fn receive_file_to_at(
+        &self,
+        epoch: u64,
+        expected: &Offer,
+        destination: &Path,
+        progress: &dyn Fn(u8, u64, u64) -> bool,
+    ) -> Result<()> {
+        self.receive_file(epoch, expected, progress, |manifest| {
+            Destination::prepare(destination, manifest, false).map_err(io_error)
+        })
+    }
+
+    fn receive_file(
+        &self,
+        epoch: u64,
+        expected: &Offer,
+        progress: &dyn Fn(u8, u64, u64) -> bool,
+        prepare: impl FnOnce(&streetlight_proto::transfer::Manifest) -> Result<Destination>,
+    ) -> Result<()> {
         let manifest = &expected.manifest;
         let id = expected.id;
         let direction = Direction::ToViewer;
@@ -127,8 +161,7 @@ impl Client {
         if self.offered_file_at(epoch)?.as_ref() != Some(expected) {
             anyhow::bail!("OfferChanged");
         }
-        let mut destination =
-            Destination::in_directory(parent, &manifest.name, manifest).map_err(io_error)?;
+        let mut destination = prepare(manifest)?;
         let result = (|| {
             let mut done = 0;
             for index in 0..manifest.extent() as u16 {

@@ -3,26 +3,519 @@
 //! video delivery, typed input, and stop releasing the platform.
 #![cfg(feature = "desktop")]
 
-use std::{sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use streetlight_client_core::{Client, ClientCaps, Codec, ColorSpace, ConnectOptions, DisplayRequest, MediaSink, StreamRequest, VideoFrame};
 use streetlight_host_core::desktop::{Config, DesktopPlatform, Service, StreamFormat};
-use streetlight_proto::control::{InputEvent, Permissions};
+use streetlight_proto::control::{AppDetails, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, InputEvent, Permissions, WakeRelayReply, WakeTarget};
 
 #[derive(Default)]
 struct Fake {
+    sound_channels: std::sync::atomic::AtomicU8,
+    has_apps: AtomicBool,
+    launched: Mutex<Vec<String>>,
     started: Mutex<Vec<(u64, StreamFormat)>>,
     stopped: Mutex<Vec<u64>>,
     input: Mutex<Vec<(u64, InputEvent)>>,
+    dragged: Mutex<Option<(u64, std::path::PathBuf)>>,
+    h264_444: AtomicBool,
+    text_clipboard: AtomicBool,
+    rich_clipboard: AtomicBool,
+    clipboard: Mutex<Option<ClipboardContent>>,
+    wake_relay: AtomicBool,
+    wake_packets: Mutex<Vec<WakeTarget>>,
+    curtain: AtomicBool,
+    input_only: AtomicBool,
+    input_only_epochs: Mutex<Vec<u64>>,
+    input_only_stops: Mutex<Vec<u64>>,
+    gamepads: AtomicBool,
 }
 
 impl DesktopPlatform for Fake {
+    fn audio_channels(&self) -> u8 { self.sound_channels.load(Ordering::Relaxed).max(2) }
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
         self.started.lock().unwrap().push((epoch, format.clone()));
         Ok(())
     }
     fn stop(&self, epoch: u64) { self.stopped.lock().unwrap().push(epoch); }
+    fn supports_apps(&self) -> bool { self.has_apps.load(Ordering::Relaxed) }
+    fn supports_wake_relay(&self) -> bool {
+        self.wake_relay.load(Ordering::Relaxed)
+    }
+    fn send_wake(&self, targets: &[WakeTarget]) -> Result<bool, String> {
+        self.wake_packets.lock().unwrap().extend_from_slice(targets);
+        Ok(true)
+    }
+    fn supports_curtain(&self) -> bool { self.curtain.load(Ordering::Relaxed) }
+    fn supports_input_only(&self) -> bool { self.input_only.load(Ordering::Relaxed) }
+    fn start_input_only(&self, epoch: u64, _fingerprint: &str) -> Result<(), String> {
+        self.input_only_epochs.lock().unwrap().push(epoch);
+        Ok(())
+    }
+    fn input_only(&self, epoch: u64, event: InputEvent) {
+        self.input.lock().unwrap().push((epoch, event));
+    }
+    fn stop_input_only(&self, epoch: u64) {
+        self.input_only_stops.lock().unwrap().push(epoch);
+    }
+    fn virtual_display_limit(&self) -> Option<(u32, u32)> {
+        self.supports_curtain().then_some((1920, 1080))
+    }
+    fn app_details(&self) -> Vec<AppDetails> {
+        assert!(self.supports_apps());
+        vec![AppDetails { id: "steam:123".into(), name: "Installed Game".into(),
+            launch_uri: Some("steam://rungameid/123".into()), artwork_url: Some("https://example.test/header.jpg".into()) }]
+    }
+    fn launch_app(&self, app: &AppDetails) -> Result<(), String> {
+        self.launched.lock().unwrap().push(app.id.clone());
+        Ok(())
+    }
     fn input(&self, epoch: u64, event: InputEvent) { self.input.lock().unwrap().push((epoch, event)); }
+    fn accepts_gamepads(&self) -> bool { self.gamepads.load(Ordering::Relaxed) }
+    fn supports_dragged_file(&self) -> bool { true }
+    fn supports_h264_444(&self) -> bool { self.h264_444.load(Ordering::Relaxed) }
+    fn clipboard_available(&self) -> bool { self.text_clipboard.load(Ordering::Relaxed) }
+    fn rich_clipboard_available(&self) -> bool { self.rich_clipboard.load(Ordering::Relaxed) }
+    fn clipboard(&self, _: u64, action: ClipboardAction) -> ClipboardReply {
+        let mut clipboard = self.clipboard.lock().unwrap();
+        match action {
+            ClipboardAction::Read => ClipboardReply::Text(clipboard.as_ref().and_then(|content| match content {
+                ClipboardContent::Text(text) => Some(text.clone()),
+                _ => None,
+            })),
+            ClipboardAction::Write(text) => {
+                *clipboard = Some(ClipboardContent::Text(text));
+                ClipboardReply::Written
+            }
+            ClipboardAction::ReadRich { known } => match &*clipboard {
+                Some(content) if known == Some(content.digest()) => ClipboardReply::Unchanged,
+                content => ClipboardReply::Content(content.clone()),
+            },
+            ClipboardAction::WriteRich(content) => {
+                *clipboard = Some(content);
+                ClipboardReply::Written
+            }
+        }
+    }
+    fn take_dragged_file(&self, epoch: u64) -> Option<std::path::PathBuf> {
+        let mut dragged = self.dragged.lock().unwrap();
+        if dragged.as_ref().is_some_and(|(active, _)| *active == epoch) {
+            return dragged.take().map(|(_, path)| path);
+        }
+        None
+    }
+}
+
+#[test]
+fn wake_addresses_require_a_remembered_view_grant() {
+    let remembered_dir = tempfile::tempdir().unwrap();
+    let guest_dir = tempfile::tempdir().unwrap();
+    let target = WakeTarget { address: "192.0.2.1".parse().unwrap(), mac: [2, 1, 2, 3, 4, 5] };
+    for (dir, remember) in [(guest_dir.path(), false), (remembered_dir.path(), true)] {
+        let host_dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new("wake grant test", host_dir.path(), 640, 360);
+        (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+        config.wake_targets = vec![target];
+        let fake = Arc::new(Fake::default());
+        fake.wake_relay.store(true, Ordering::Relaxed);
+        let service = Service::open(config, fake.clone()).unwrap();
+        let port = service.port();
+        let client = connect(port, dir);
+        assert!(client.wake_targets().is_err());
+        assert!(client.relay_wake(vec![target]).is_err());
+        let pairing = std::thread::spawn(move || {
+            assert!(client.pair("4821").unwrap());
+            client
+        });
+        wait("pairing prompt", || service.status().pending.is_some());
+        assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), remember, false));
+        let client = pairing.join().unwrap();
+        if remember {
+            assert_eq!(client.wake_targets().unwrap().unwrap(), [target]);
+            let matched = service.status().devices.remove(0);
+            service.set_device_policy(&matched.fingerprint, Some(Permissions::default())).unwrap();
+            assert!(connect(port, dir).wake_targets().is_err());
+        } else {
+            assert!(client.wake_targets().is_err());
+            assert_eq!(
+                client.relay_wake(vec![target]).unwrap(),
+                Some(WakeRelayReply::Denied),
+            );
+        }
+        assert!(fake.wake_packets.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn wake_relay_checks_the_current_device_grant_and_rate_limit() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.wake_relay.store(true, Ordering::Relaxed);
+    let mut config = Config::new("wake relay test", host_dir.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let client = connect(port, viewer_dir.path());
+    let target = WakeTarget {
+        address: "192.0.2.1".parse().unwrap(),
+        mac: [2, 1, 2, 3, 4, 5],
+    };
+
+    let pairing = std::thread::spawn(move || {
+        assert!(client.pair("4821").unwrap());
+        client
+    });
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(
+        service.status().pending.unwrap().owner,
+        Some("4821"),
+        true,
+        false,
+    ));
+    let client = pairing.join().unwrap();
+    let device = service.status().devices.remove(0);
+    let change_wake = |wake| {
+        service
+            .set_device_grants_with_wake(
+                &device.fingerprint,
+                device.permissions,
+                device.gamepad,
+                device.apps,
+                wake,
+            )
+            .unwrap();
+    };
+    let send = |client: &Client| client.relay_wake(vec![target]).unwrap();
+
+    assert!(!device.wake);
+    assert_eq!(send(&client), Some(WakeRelayReply::Denied));
+    change_wake(true);
+    assert_eq!(send(&client), Some(WakeRelayReply::Sent));
+    assert_eq!(send(&client), Some(WakeRelayReply::RateLimited));
+    change_wake(false);
+    assert_eq!(send(&client), Some(WakeRelayReply::Denied));
+    assert_eq!(*fake.wake_packets.lock().unwrap(), [target]);
+}
+
+#[test]
+fn curtain_requires_a_remembered_grant_and_revoking_it_stops_the_curtain() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.curtain.store(true, Ordering::Relaxed);
+    let mut config = Config::new("curtain test", host_dir.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let client = connect(port, viewer_dir.path());
+    let pairing = std::thread::spawn(move || {
+        assert!(client.pair("4821").unwrap());
+        client
+    });
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    let client = pairing.join().unwrap();
+    let device = service.status().devices.remove(0);
+    assert!(!device.curtain);
+    let request = StreamRequest {
+        display: DisplayRequest { width: 640, height: 360, fps: 30, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 1000,
+        fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None,
+    };
+    let mode = CurtainMode { local_input: true };
+    let start = || client.start_session(request.clone(), None, Some(mode), Count(Arc::default()));
+    assert!(start().unwrap_err().to_string().contains("not allowed"));
+    assert!(fake.started.lock().unwrap().is_empty());
+    let grant = |curtain| service.set_device_extended_grants(
+        &device.fingerprint, device.permissions, device.gamepad, device.apps, device.wake, curtain,
+    ).unwrap();
+    grant(true);
+    start().unwrap();
+    let (epoch, format) = fake.started.lock().unwrap()[0].clone();
+    assert_eq!(format.curtain, Some(mode));
+    assert!(format.layout.is_some());
+    grant(false);
+    wait("capture stop", || fake.stopped.lock().unwrap().contains(&epoch));
+    let check = connect(port, viewer_dir.path());
+    check.start(request, Count(Arc::default())).unwrap();
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.curtain, None);
+}
+
+#[test]
+fn remembered_input_only_control_never_starts_a_media_capture() {
+    let host = tempfile::tempdir().unwrap();
+    let viewer = tempfile::tempdir().unwrap();
+    let mut config = Config::new("input test", host.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+    config.new_device_permissions = Permissions::basic(true, false, false);
+    let fake = Arc::new(Fake::default());
+    fake.input_only.store(true, Ordering::Relaxed);
+    fake.text_clipboard.store(true, Ordering::Relaxed);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let dir = viewer.path().to_path_buf();
+    let pairing = std::thread::spawn(move || connect(port, &dir).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let viewer_path = viewer.path();
+    let denied = connect(port, viewer_path);
+    assert!(denied.start_input_only().unwrap_err().to_string().contains("not allowed"));
+    assert!(fake.input_only_epochs.lock().unwrap().is_empty());
+    drop(denied);
+
+    let device = service.status().devices.remove(0);
+    service.set_device_policy(&device.fingerprint, Some(Permissions {
+        clipboard_read: true,
+        clipboard_write: true,
+        ..Permissions::basic(true, true, false)
+    })).unwrap();
+    let client = connect(port, viewer_path);
+    let epoch = client.start_input_only().unwrap();
+    assert!(service.status().format.is_none());
+    assert_eq!(service.status().video_frames, 0);
+    assert!(fake.started.lock().unwrap().is_empty());
+    let key = InputEvent::Key { code: 30, down: true };
+    client.send_input(key.clone());
+    assert!(client.arm_viewer_input());
+    client.send_input(key.clone());
+    wait("input-only key", || !fake.input.lock().unwrap().is_empty());
+    assert!(matches!(
+        fake.input.lock().unwrap().as_slice(),
+        [(received_epoch, InputEvent::Key { code: 30, down: true })] if *received_epoch == epoch
+    ));
+    client.clipboard_at(epoch, ClipboardAction::Write("kvm".into())).unwrap();
+    assert_eq!(client.clipboard_at(epoch, ClipboardAction::Read).unwrap().as_deref(), Some("kvm"));
+    client.stop();
+    assert_eq!(*fake.input_only_stops.lock().unwrap(), [epoch]);
+    assert!(service.status().client.is_none());
+}
+
+#[test]
+fn app_grant_gates_catalog_and_direct_launch() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.has_apps.store(true, Ordering::Relaxed);
+    let mut config = Config::new("app grant test", host_dir.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let path = viewer_dir.path().to_owned();
+    let pairing = std::thread::spawn(move || connect(port, &path).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+
+    let device = service.status().devices.remove(0);
+    let client = connect(port, viewer_dir.path());
+    let request = StreamRequest { display: DisplayRequest { width: 640, height: 360, fps: 30,
+        scale: 1.0, virtual_display: false }, codec: Codec::H264, color: ColorSpace::Sdr709,
+        bitrate_kbps: 1000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: Some("steam:123".into()) };
+
+    assert!(!device.apps);
+    assert_eq!(client.app_details().unwrap().len(), 1);
+    assert_eq!(client.apps().unwrap()[0].id, "desktop");
+    let denied = client.start(request.clone(), Count(Arc::default())).unwrap_err();
+    assert!(denied.to_string().contains("not allowed to launch apps"));
+    assert!(fake.started.lock().unwrap().is_empty());
+
+    service.set_device_grants(&device.fingerprint, device.permissions, false, true).unwrap();
+    let apps = client.app_details().unwrap();
+    assert_eq!(apps[1].launch_uri.as_deref(), Some("steam://rungameid/123"));
+    assert!(apps[1].artwork_url.is_some());
+    assert_eq!(client.apps().unwrap()[1].id, "steam:123");
+    client.start(request.clone(), Count(Arc::default())).unwrap();
+    let mut absent = request.clone();
+    absent.app = Some("steam:999".into());
+    let missing = client.start(absent, Count(Arc::default())).unwrap_err();
+    assert!(missing.to_string().contains("not installed"));
+    assert!(fake.stopped.lock().unwrap().is_empty());
+
+    service.set_device_grants(&device.fingerprint, device.permissions, false, false).unwrap();
+    assert_eq!(client.app_details().unwrap().len(), 1);
+    assert!(client.start(request, Count(Arc::default())).is_err());
+    assert_eq!(*fake.launched.lock().unwrap(), ["steam:123"]);
+}
+
+#[test]
+fn surround_and_legacy_stereo_negotiate_and_decode_on_the_same_host() {
+    use std::sync::mpsc;
+    use streetlight_proto::audio::Layout;
+
+    struct Audio(mpsc::Sender<Vec<u8>>);
+    impl MediaSink for Audio {
+        fn video(&mut self, _: VideoFrame) {}
+        fn audio(&mut self, bytes: &[u8]) {
+            let _ = self.0.send(bytes.to_vec());
+        }
+    }
+
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.sound_channels.store(8, Ordering::Relaxed);
+    let mut config = Config::new("audio layout test", host_dir.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port) = (true, 0, 0);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let path = viewer_dir.path().to_owned();
+    let pairing = std::thread::spawn(move || connect(port, &path).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+
+    for layout in [Layout::Stereo, Layout::Surround51, Layout::Surround71] {
+        let mut caps = client_caps();
+        caps.audio_channels = layout.channels();
+        let client = Client::connect(ConnectOptions { host: format!("127.0.0.1:{port}"),
+            client_name: "layout test".into(), data_dir: viewer_dir.path().into(), caps }).unwrap().0;
+        let request = StreamRequest { display: DisplayRequest { width: 640, height: 360, fps: 30,
+            scale: 1.0, virtual_display: false }, codec: Codec::H264, color: ColorSpace::Sdr709,
+            bitrate_kbps: 1000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+        let (send, receive) = mpsc::channel();
+        let stream = client.start(request, Audio(send)).unwrap();
+        assert_eq!((stream.audio_channels, stream.audio_sample_rate), (layout.channels(), 48_000));
+        let (epoch, format) = fake.started.lock().unwrap().last().cloned().unwrap();
+        assert!(format.audio);
+        assert_eq!(format.audio_channels, layout.channels());
+        let channels = usize::from(layout.channels());
+        let test_channel = channels - 1;
+        let mut input = vec![0.0; channels * 240];
+        for (i, frame) in input.chunks_exact_mut(channels).enumerate() {
+            frame[test_channel] = (std::f32::consts::TAU * i as f32 / 80.0).sin() * 0.5;
+        }
+        let (streams, coupled, map) = layout.opus();
+        let mut surround = opus::MSDecoder::new(48_000, streams, coupled, map).unwrap();
+        let mut legacy_stereo = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+        let mut maximum = vec![0.0f32; channels];
+        let mut decoded = vec![0.0f32; input.len()];
+        wait("surround packet and channel signal", || {
+            service.pcm(epoch, &input);
+            while let Ok(packet) = receive.try_recv() {
+                let decoded_frames = if layout == Layout::Stereo {
+                    legacy_stereo.decode_float(&packet, &mut decoded, false)
+                } else {
+                    surround.decode_float(&packet, &mut decoded, false)
+                }.unwrap();
+                assert_eq!(decoded_frames, 240);
+                for frame in decoded.chunks_exact(channels) {
+                    for (max, sample) in maximum.iter_mut().zip(frame) { *max = max.max(sample.abs()); }
+                }
+            }
+            maximum[test_channel] > 0.2
+        });
+        assert!(maximum.iter().take(test_channel).all(|value| *value < 0.1), "{layout:?}: {maximum:?}");
+        client.stop();
+    }
+}
+
+#[test]
+fn rich_clipboard_preserves_legacy_text_and_checks_session_and_grants() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.text_clipboard.store(true, Ordering::Relaxed);
+    let mut config = Config::new("clipboard test", host_dir.path(), 640, 480);
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let pairing = {
+        let path = viewer_dir.path().to_owned();
+        std::thread::spawn(move || connect(port, &path).pair("4821").unwrap())
+    };
+    wait("pairing prompt", || service.status().pending.is_some());
+    let owner = service.status().pending.unwrap().owner;
+    assert!(service.respond(owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let device = service.status().devices.remove(0);
+    let mut permissions = Permissions::basic(true, false, false);
+    permissions.clipboard_read = true;
+    permissions.clipboard_write = true;
+    service.set_device_policy(&device.fingerprint, Some(permissions)).unwrap();
+    let request = StreamRequest {
+        display: DisplayRequest { width: 640, height: 480, fps: 30, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20,
+        pace_mbps: 0, max_shard_bytes: 1200, app: None,
+    };
+    let start = || {
+        let client = connect(port, viewer_dir.path());
+        let info = client.start(request.clone(), Count(Arc::default())).unwrap();
+        (client, u64::from_le_bytes(info.token[..8].try_into().unwrap()))
+    };
+
+    let (client, old_epoch) = start();
+    assert!(client.supports_text_clipboard());
+    assert!(!client.supports_rich_clipboard());
+    let text = "line 1\nGrüße 🌍";
+    client.clipboard(ClipboardAction::Write(text.into())).unwrap();
+    assert_eq!(client.clipboard(ClipboardAction::Read).unwrap().as_deref(), Some(text));
+    assert!(client.clipboard_content_at(old_epoch, ClipboardAction::ReadRich { known: None }).is_err());
+    client.stop();
+    drop(client);
+
+    fake.rich_clipboard.store(true, Ordering::Relaxed);
+    let (client, epoch) = start();
+    assert!(client.supports_rich_clipboard());
+    assert!(!service.disconnect_viewer_epoch(old_epoch, b"stale capture stopped"));
+    let read = ClipboardAction::ReadRich { known: None };
+    assert!(client.clipboard_content_at(old_epoch, read).is_err());
+    let content = ClipboardContent::Html {
+        html: format!("<a href=\"https://example.invalid\">{}</a>", "🌍".repeat(20_000)),
+        plain_text: Some(text.into()),
+    };
+    assert!(matches!(client.clipboard_content_at(epoch, ClipboardAction::WriteRich(content.clone())).unwrap(),
+        ClipboardReply::Written));
+    assert!(matches!(client.clipboard_content_at(epoch, ClipboardAction::ReadRich { known: None }).unwrap(),
+        ClipboardReply::Content(Some(value)) if value == content));
+    assert!(matches!(client.clipboard_content_at(epoch, ClipboardAction::ReadRich { known: Some(content.digest()) }).unwrap(),
+        ClipboardReply::Unchanged));
+    let oversized = ClipboardContent::Html { html: "a".repeat(streetlight_proto::control::MAX_CLIPBOARD_HTML + 1),
+        plain_text: None };
+    assert!(client.clipboard_content_at(epoch, ClipboardAction::WriteRich(oversized)).is_err());
+    client.stop();
+    drop(client);
+
+    permissions.clipboard_write = false;
+    service.set_device_policy(&device.fingerprint, Some(permissions)).unwrap();
+    let (client, epoch) = start();
+    assert!(client.clipboard_content_at(epoch, ClipboardAction::WriteRich(ClipboardContent::Text("denied".into()))).is_err());
+    assert!(matches!(client.clipboard_content_at(epoch, ClipboardAction::ReadRich { known: None }).unwrap(),
+        ClipboardReply::Content(Some(value)) if value == content));
+}
+
+#[test]
+fn rumble_reaches_the_viewer_once_and_needs_the_controller_grant() {
+    let (host, viewer) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut config = Config::new("rumble test", host.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let fake = Arc::new(Fake::default());
+    fake.gamepads.store(true, Ordering::Relaxed);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let dir = viewer.path().to_path_buf();
+    let pairing = std::thread::spawn(move || connect(port, &dir).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let device = service.status().devices.remove(0);
+    let request = StreamRequest { display: DisplayRequest { width: 640, height: 360, fps: 30, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+    for granted in [false, true] {
+        service.set_device_policy_with_gamepad(&device.fingerprint, Permissions::basic(true, true, false), granted).unwrap();
+        let client = connect(port, viewer.path());
+        client.start(request.clone(), Count(Default::default())).unwrap();
+        let epoch = fake.started.lock().unwrap().last().unwrap().0;
+        assert_eq!(service.gamepad_rumble(epoch, 2, 40_000, 1_000, 400), granted);
+        if !granted { continue; }
+        assert!(!service.gamepad_rumble(epoch + 1, 2, 1, 1, 400), "a stale stream can't rumble");
+        let mut received = Vec::new();
+        wait("rumble", || { received.extend(client.take_gamepad_rumble()); !received.is_empty() });
+        assert_eq!(received.iter().map(|r| (r.id, r.low, r.high, r.duration_ms)).collect::<Vec<_>>(), [(2, 40_000, 1_000, 400)]);
+        assert!(client.take_gamepad_rumble().is_empty(), "a command is handed out once");
+        client.stop();
+    }
 }
 
 struct Count(Arc<AtomicU64>);
@@ -42,10 +535,17 @@ fn wait(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn connect(port: u16, dir: &std::path::Path) -> Client {
-    let caps = ClientCaps { codecs: vec![Codec::H264], hdr: false, max_width: 1920, max_height: 1080, max_fps: 60,
-        cursor_metadata: false, audio_channels: 0 };
+    connect_with_welcome(port, dir).0
+}
+
+fn client_caps() -> ClientCaps {
+    ClientCaps { codecs: vec![Codec::H264], hdr: false, max_width: 1920, max_height: 1080, max_fps: 60,
+        cursor_metadata: false, audio_channels: 0 }
+}
+
+fn connect_with_welcome(port: u16, dir: &std::path::Path) -> (Client, streetlight_client_core::Welcome) {
     Client::connect(ConnectOptions { host: format!("127.0.0.1:{port}"), client_name: "rust api test".into(),
-        data_dir: dir.into(), caps }).unwrap().0
+        data_dir: dir.into(), caps: client_caps() }).unwrap()
 }
 
 #[test]
@@ -80,14 +580,15 @@ fn rust_platform_pairs_streams_and_gets_typed_input() {
     // Grant control. This ends the device's connection, so connect again.
     service.set_device_policy(&device.fingerprint, Some(Permissions::basic(true, true, false))).unwrap();
     let client = connect(port, viewer_dir.path());
+    assert!(!client.supports_hdr10_capture());
     let frames = Arc::new(AtomicU64::new(0));
     let request = StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 30, scale: 1.0, virtual_display: false },
         codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
-    let info = client.start(request, Count(frames.clone())).unwrap();
+    let info = client.start(request.clone(), Count(frames.clone())).unwrap();
     assert_eq!((info.width, info.height, info.codec), (1280, 720, Codec::H264));
 
     let (epoch, format) = fake.started.lock().unwrap().last().cloned().expect("platform started");
-    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, audio: false, displays: vec![] });
+    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, color: ColorSpace::Sdr709, hdr_metadata: None, hardware_required: false, audio: false, audio_channels: 0, displays: vec![], layout: None, curtain: None });
     assert_eq!(service.status().format, Some(format));
     let controls = service.video_controls(epoch).expect("epoch is live");
     assert!(controls.keyframe && controls.bitrate_kbps == 5000);
@@ -108,8 +609,106 @@ fn rust_platform_pairs_streams_and_gets_typed_input() {
     client.stop();
     wait("platform stop", || fake.stopped.lock().unwrap().contains(&epoch));
     assert!(service.video_controls(epoch).is_none());
+    let mut full_chroma = request;
+    full_chroma.codec = Codec::H264444;
+    assert_eq!(client.compatible_request(full_chroma.clone(), &client_caps()).codec, Codec::H264);
+    assert!(client.start(full_chroma.clone(), Count(frames.clone())).is_err());
+    drop(client);
+
+    fake.h264_444.store(true, Ordering::Relaxed);
+    let (client, welcome) = connect_with_welcome(port, viewer_dir.path());
+    assert!(client.supports_h264_444());
+    let capabilities = welcome.capabilities.unwrap();
+    assert_eq!(capabilities.codecs, vec![Codec::H264]);
+    assert!(capabilities.extensions.contains(&streetlight_proto::control::SEALED_PROBE), "viewers would send plain probes");
+    let request = client.compatible_request(full_chroma, &client_caps());
+    let info = client.start(request, Count(frames)).unwrap();
+    assert_eq!(info.codec, Codec::H264444);
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.codec, Codec::H264444);
+    client.stop();
     drop(client);
     drop(service);
+}
+
+#[test]
+fn automatic_codec_requires_a_common_hardware_profile() {
+    use streetlight_proto::video_caps::VideoProfile::{Av1Main8, Av1Main10, H264High, HevcMain, HevcMain10};
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let encoders = vec![H264High, HevcMain, Av1Main8, HevcMain10];
+    let mastering = streetlight_proto::hdr::Metadata {
+        primaries: [[35400, 14600], [8500, 39850], [6550, 2300]],
+        white_point: [15635, 16450],
+        min_luminance: 50,
+        max_luminance: 10_000_000,
+        max_cll: 1000,
+        max_fall: 400,
+    };
+    let mut config = Config::new("hardware codec test", host_dir.path(), 1280, 720);
+    config.hardware_video = Some(encoders.clone());
+    config.hdr_metadata = Some(mastering.clone());
+    config.codecs = vec![Codec::H264, Codec::Av1, Codec::Hevc];
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let connect = move |path: &std::path::Path, hdr| {
+        let mut caps = client_caps();
+        caps.codecs = vec![Codec::H264, Codec::Av1, Codec::Hevc];
+        caps.hdr = hdr;
+        Client::connect(ConnectOptions { host: format!("127.0.0.1:{port}"), client_name: "codec test".into(),
+            data_dir: path.into(), caps }).unwrap().0
+    };
+    let pairing = {
+        let path = viewer_dir.path().to_path_buf();
+        std::thread::spawn(move || connect(&path, false).pair("4821").unwrap())
+    };
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let client = connect(viewer_dir.path(), false);
+    assert!(client.supports_hdr10_capture());
+    let mut request = StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 30,
+        scale: 1.0, virtual_display: false }, codec: Codec::Auto, color: ColorSpace::Sdr709,
+        bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+    assert!(client.start(request.clone(), Count(Arc::default())).unwrap_err().to_string().contains("no shared hardware codec"));
+    for (offered, expected) in [(Av1Main10, Codec::Hevc), (Av1Main8, Codec::Av1)] {
+        assert_eq!(client.video_capabilities(vec![H264High, HevcMain, offered]).unwrap(), encoders);
+        let info = client.start(request.clone(), Count(Arc::default())).unwrap();
+        assert_eq!(info.codec, expected);
+        assert!(fake.started.lock().unwrap().last().unwrap().1.hardware_required);
+        client.stop();
+    }
+    client.video_capabilities(vec![]).unwrap();
+    request.codec = Codec::H264;
+    let info = client.start(request, Count(Arc::default())).unwrap();
+    assert_eq!(info.codec, Codec::H264);
+    assert!(!fake.started.lock().unwrap().last().unwrap().1.hardware_required);
+    client.stop();
+
+    let mut deep = StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 30,
+        scale: 1.0, virtual_display: false }, codec: Codec::Auto, color: ColorSpace::Sdr70910,
+        bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+    client.video_capabilities(vec![H264High, HevcMain, Av1Main10]).unwrap();
+    assert!(client.start(deep.clone(), Count(Arc::default())).is_err());
+    client.video_capabilities(vec![Av1Main8, HevcMain10]).unwrap();
+    let info = client.start(deep.clone(), Count(Arc::default())).unwrap();
+    assert_eq!((info.codec, info.color), (Codec::Hevc, ColorSpace::Sdr70910));
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.color, ColorSpace::Sdr70910);
+    assert!(fake.started.lock().unwrap().last().unwrap().1.hdr_metadata.is_none());
+    client.stop();
+    deep.codec = Codec::Av1;
+    assert!(client.start(deep.clone(), Count(Arc::default())).is_err());
+
+    deep.codec = Codec::Auto;
+    deep.color = ColorSpace::Hdr10;
+    assert!(client.start(deep.clone(), Count(Arc::default())).unwrap_err().to_string().contains("viewer did not advertise HDR support"));
+    let hdr_client = connect(viewer_dir.path(), true);
+    hdr_client.video_capabilities(vec![Av1Main10, HevcMain10]).unwrap();
+    let info = hdr_client.start(deep, Count(Arc::default())).unwrap();
+    assert_eq!((info.codec, info.color), (Codec::Hevc, ColorSpace::Hdr10));
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.hdr_metadata.as_ref(), Some(&mastering));
+    hdr_client.stop();
 }
 
 /// Needs working multicast on the machine; run with `--ignored`.
@@ -126,4 +725,76 @@ fn advertises_a_custom_mdns_service_with_txt() {
     let host = found.iter().find(|h| h.name == "mdns test host").unwrap_or_else(|| panic!("not found in {found:?}"));
     assert!(host.addr.ends_with(&format!(":{}", service.port())), "{host:?}");
     assert_eq!(host.txt.get("impl").map(String::as_str), Some("test"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn dragging_claims_only_the_sessions_current_file_and_uses_normal_download() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let viewer_dir = tempfile::tempdir().unwrap();
+    let drop_dir = tempfile::tempdir().unwrap();
+    let source = host_dir.path().join("sample.bin");
+    let chunk = streetlight_proto::transfer::CHUNK_BYTES;
+    let payload = vec![42; 8 * 1024 * 1024 + chunk + 1];
+    std::fs::write(&source, &payload).unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut config = Config::new("drag test", host_dir.path(), 1280, 720);
+    config.files = true;
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let port = service.port();
+    let pairing = {
+        let path = viewer_dir.path().to_owned();
+        std::thread::spawn(move || connect(port, &path).pair("4821").unwrap())
+    };
+    wait("pairing prompt", || service.status().pending.is_some());
+    let owner = service.status().pending.unwrap().owner;
+    assert!(service.respond(owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let device = service.status().devices.remove(0);
+    let mut permissions = Permissions::basic(true, false, false);
+    permissions.file_send = true;
+    let request = StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 30, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+    let start = || {
+        let client = connect(port, viewer_dir.path());
+        let info = client.start(request.clone(), Count(Arc::default())).unwrap();
+        (client, u64::from_le_bytes(info.token[..8].try_into().unwrap()))
+    };
+    service.set_device_policy(&device.fingerprint, Some(permissions)).unwrap();
+    let (viewer, epoch) = start();
+    *fake.dragged.lock().unwrap() = Some((epoch, source.clone()));
+    assert!(viewer.supports_dragged_file());
+    assert!(viewer.claim_dragged_file_at(epoch).is_err());
+    assert!(fake.dragged.lock().unwrap().is_some());
+    viewer.stop();
+    drop(viewer);
+
+    permissions.control = true;
+    service.set_device_policy(&device.fingerprint, Some(permissions)).unwrap();
+    let (viewer, active) = start();
+    assert!(viewer.claim_dragged_file_at(epoch).is_err());
+    assert!(viewer.claim_dragged_file_at(active).unwrap().is_none());
+    *fake.dragged.lock().unwrap() = Some((active, source.clone()));
+    let offer = viewer.claim_dragged_file_at(active).unwrap().unwrap();
+    let steps = AtomicU64::new(0);
+    let destination = drop_dir.path().join("sample copy.bin");
+    std::fs::write(&destination, b"keep this").unwrap();
+    assert!(viewer.receive_file_to_at(active, &offer, &destination, &|_, _, _| true).is_err());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"keep this");
+    std::fs::remove_file(&destination).unwrap();
+    assert!(viewer.receive_file_to_at(active, &offer, &destination, &|_, done, _| done < chunk as u64).is_err());
+    assert!(std::fs::read_dir(drop_dir.path()).unwrap().next().is_none());
+
+    *fake.dragged.lock().unwrap() = Some((active, source));
+    let offer = viewer.claim_dragged_file_at(active).unwrap().unwrap();
+    viewer.receive_file_to_at(active, &offer, &destination, &|_, done, total| {
+        assert_eq!(total, payload.len() as u64);
+        assert!(done <= total);
+        steps.fetch_add(1, Ordering::Relaxed);
+        true
+    }).unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), payload);
+    assert!(steps.load(Ordering::Relaxed) > payload.len() as u64 / chunk as u64);
+    assert!(viewer.claim_dragged_file_at(active).unwrap().is_none());
 }

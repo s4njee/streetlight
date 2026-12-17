@@ -366,3 +366,54 @@ Notes:
 
 `cargo test -p streetlight-host`: **27 tests** pass, 6 new since G1 (translation,
 socket lookup, `-w`/`-h` parsing). Clippy adds no warnings in the new code.
+
+## Controller rumble (2026-12-15)
+
+Before the fix, a program uploading a rumble effect to the host's virtual pad was blocked
+for **30.24 s** and then got `ETIMEDOUT`, because nothing answered it. Virtual devices only;
+no real controller has been tried yet.
+
+```bash
+cargo test -p streetlight-host --lib -- rumble effects_add --include-ignored     # needs /dev/uinput
+cargo test -p streetlight-client --bins -- host_rumble --include-ignored         # needs /dev/uinput
+cargo test -p streetlight-host-core --features desktop --test desktop_service rumble
+```
+
+| Check | Result |
+|---|---|
+| A game uploads to the host's virtual pad while a viewer is connected over QUIC | Returns within 250 ms. The viewer gets the start, a renewal and the stop |
+| Effect delay, length, endless effects, overlapping effects, repeated stops | Unit tests pass |
+| Shared service to `Client::take_gamepad_rumble` | Delivered once, only with the controller grant, and not for a stale stream |
+| Linux viewer playing on a virtual controller with motors | Both motors reach the requested level, and stop on a stop command or when the command expires |
+| iOS viewer, Xcode 27.2 | Simulator and unsigned device builds succeed, and 29 unit tests pass. Simulators have no controller motors, so playback itself is unverified |
+
+## Sealed media probes (2026-12-15)
+
+A probe tells the host where to send video. It used to carry the stream's token in the clear, so anyone who saw one
+could send a copy from another machine and take the stream. Viewers now encrypt and number it when the host supports
+that, and the host accepts an older viewer's plain probe only from its control address.
+
+```bash
+cargo test -p streetlight-proto --lib -- probes
+cargo test -p streetlight-host-core --lib -- probes
+cargo test -p streetlight-client-core --lib -- sealed_probes
+cargo test -p streetlight-host-core --all-features --test desktop_service
+```
+
+| Check | Result |
+|---|---|
+| A plain probe from another address (127.0.0.2 against a viewer on 127.0.0.1) | Refused. Accepted from the viewer's own address |
+| A copy of a sealed probe, from either address | Refused. So is an older counter, another stream's key, a changed byte, and a plain probe after a sealed one |
+| A new stream | Starts over, and refuses the previous stream's probes |
+| The viewer against a host that supports it | Sealed probes only, the token never on the wire, counters growing across two streams |
+| Viewer to the shared desktop service over loopback | The host lists the extension, and video streams |
+
+| `scripts/e2e.sh` on the live KDE desktop (2026-12-17) | `PASS: video, gated input, gamepad, audio, webview UI`. 451 frames at 59.9 fps and 37 Mbit/s, none lost, no bad packets, decodes cleanly |
+| The same viewer and KDE host, video only, in a private network namespace | The host logs `media peer is [::ffff:127.0.0.1]:52961 (sealed probe)`. The stream decodes cleanly |
+
+`e2e.sh` needs the desktop's own `XDG_SESSION_TYPE=wayland` and `WAYLAND_DISPLAY`, and the host's fixed ports, so stop
+an installed `streetlight-host` service first. The video-only check runs beside it under `unshare -rn`, with
+`ip link set lo up`, the desktop's absolute `WAYLAND_DISPLAY` and `PIPEWIRE_RUNTIME_DIR=/run/user/1000`.
+
+Not run: the loss matrix, and the Apple and Android apps against a new host. Their Rust core is the one tested here. Lab relays that forward media from another machine need viewers built
+from this version, because the host refuses an older viewer's probe from a relay's address.

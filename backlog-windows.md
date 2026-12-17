@@ -31,7 +31,7 @@ stories. It does not block the Linux/macOS parity work there.
 | Linux viewer (`client-linux`) | GTK4 + WebKitGTK + VA-API dmabuf | Not portable: GTK, Wayland, dmabuf. Its **bridge commands, Opus/cpal audio, and gilrs gamepad code** carry over |
 | Shared viewer UI (`web/client/index.html`) | Used on Linux/Pi | Calls `window.webkit.messageHandlers.streetlight`. WebView2 needs a small shim. It has no clipboard, chat, or file UI yet (Mac and Android do those natively) |
 | Steam on the host | Big Picture through KWin placement works. gamescope G1/G2 done | G3 (Steam games while desktop Steam is open) and G5 (gamescope cursor) are open. No Steam library import |
-| Gamepads | One Xbox-360-style uinput pad per controller, buttons and axes | **No rumble** (no host→client force feedback). No gyro or touchpad |
+| Gamepads | One Xbox-360-style uinput pad per controller, buttons and axes | The host sends rumble, and the Linux and iOS viewers play it. No gyro or touchpad |
 | Desktop features | Display list, all displays, mirror/virtual, client-drawn cursor, clipboard, chat, files (host side; files partly) | The Windows viewer has to implement each one |
 | HDR | Guarded and off: this KWin rejects 10-bit capture | Stretch only |
 | Audio | Stereo Opus, 5 ms | Stereo only |
@@ -303,12 +303,11 @@ Acceptance:
 
 **WIN-504: As a player, I feel rumble.**
 Acceptance:
-- Add a host→client message `GamepadRumble { id, strong: u16, weak: u16, duration_ms }`
-  as an optional `streetlight/4` extension, sent only to clients that advertise it.
-- The host declares `EV_FF`/`FF_RUMBLE` on each uinput pad and services
-  `UI_FF_UPLOAD`/`UI_FF_ERASE` and play events.
-- The Windows client plays it through gilrs force feedback, or XInput/WGI vibration if
-  gilrs doesn't support it on Windows.
+- Done on the host: each uinput pad declares `FF_RUMBLE`, and the host answers games'
+  uploads, erases and play events and sends `GamepadRumble` datagrams. Older clients ignore
+  them, so nothing is negotiated.
+- The Windows client reads them with `Client::take_gamepad_rumble` and plays them through
+  gilrs force feedback, or XInput/WGI vibration if gilrs doesn't support it on Windows.
 - A game with rumble (or `fftest` against the uinput node) is felt on the Windows pad.
 - Old clients keep working.
 

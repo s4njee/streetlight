@@ -7,15 +7,44 @@ pub const DESKTOP_ALPN: &[u8] = b"streetlight/4";
 pub const DISPLAY_SELECTION: u16 = 1;
 pub const TEXT_CLIPBOARD: u16 = 2;
 pub const SESSION_CHAT: u16 = 3;
+/// The desktop host checks a separate stored grant before accepting gamepad input.
+pub const GAMEPAD_GRANT: u16 = 5;
+pub const MATCH_DISPLAY_LAYOUT: u16 = 6;
+/// Explicit H.264 High 4:4:4 request. Keep this codec out of legacy Hello and capability lists.
+pub const H264_444: u16 = 8;
+pub const RICH_CLIPBOARD: u16 = 9;
+pub const VIDEO_CAPABILITIES: u16 = 10;
+pub const HDR10_CAPTURE: u16 = 11;
+pub const APP_DETAILS: u16 = 12;
+pub const WAKE_TARGETS: u16 = 13;
+pub const LIVE_VIDEO_QUALITY: u16 = 14;
+pub const WAKE_RELAY: u16 = 15;
+pub const CURTAIN: u16 = 16;
+pub const INPUT_ONLY: u16 = 17;
+pub const PLAY_VIDEO_QUALITY: u16 = 18;
+/// The host accepts sealed media probes (`media::sealed_probe`), so the viewer can stop
+/// sending the stream's token in the clear.
+pub const SEALED_PROBE: u16 = 19;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
+pub const RICH_CLIPBOARD_TAG: &[u8] = b"\x00\x7fSL\x03";
+pub const PLAY_PROBE_TAG: &[u8] = b"\x7fSLrtt\x01";
+
+pub fn play_probe(datagram: &[u8]) -> Option<u64> {
+    let timestamp = datagram.strip_prefix(PLAY_PROBE_TAG)?.try_into().ok()?;
+    Some(u64::from_le_bytes(timestamp))
+}
 pub const MAX_CHAT_BYTES: usize = 2048;
 pub const MAX_CHAT_PAGE: usize = 16;
 pub const MAX_CHAT_MESSAGE: usize = MAX_CHAT_BYTES + 64;
 pub const MAX_CHAT_REPLY: usize = MAX_CHAT_PAGE * (MAX_CHAT_BYTES + 32) + 128;
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 pub const MAX_CLIPBOARD_MESSAGE: usize = MAX_CLIPBOARD_BYTES + 32;
+pub const MAX_CLIPBOARD_PNG: usize = 4 * 1024 * 1024;
+pub const MAX_CLIPBOARD_HTML: usize = 256 * 1024;
+pub const MAX_CLIPBOARD_PIXELS: usize = 8 * 1024 * 1024;
+pub const MAX_RICH_CLIPBOARD_MESSAGE: usize = MAX_CLIPBOARD_PNG + 32;
 pub const CONTROL_PORT: u16 = 47800;
 pub const MEDIA_PORT: u16 = 47801;
 pub const WEB_PORT: u16 = 47990;
@@ -28,16 +57,29 @@ pub enum Codec {
     Av1,
     /// Choose the best hardware codec shared by client and host.
     Auto,
+    H264444,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSpace {
     /// BT.709, 8-bit, limited range.
+    #[default]
     Sdr709,
     /// BT.2020 PQ, 10-bit.
     Hdr10,
     /// Legacy unmanaged NV12 presentation (BT.601 matrix, full range, sRGB primaries/TRC).
     Sdr601Full,
+    /// BT.709 SDR, 10-bit, limited range.
+    Sdr70910,
+}
+
+impl ColorSpace {
+    pub fn bit_depth(self) -> u8 {
+        match self {
+            Self::Hdr10 | Self::Sdr70910 => 10,
+            Self::Sdr709 | Self::Sdr601Full => 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +91,7 @@ pub struct ClientCaps {
     pub max_fps: u32,
     #[serde(default)]
     pub cursor_metadata: bool,
+    /// Maximum decoded audio channels. Zero disables audio.
     pub audio_channels: u8,
 }
 
@@ -78,10 +121,50 @@ pub struct StreamRequest {
     pub app: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurtainMode {
+    pub local_input: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppInfo {
     pub id: String,
     pub name: String,
+}
+
+/// An IPv4 address and its local NIC, provided to remembered viewers for Wake-on-LAN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTarget {
+    pub address: std::net::Ipv4Addr,
+    pub mac: [u8; 6],
+}
+
+impl WakeTarget {
+    pub fn valid(&self) -> bool {
+        !self.address.is_unspecified() && !self.address.is_loopback()
+            && !self.address.is_multicast() && !self.address.is_broadcast()
+            && self.mac != [0; 6] && self.mac[0] & 1 == 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDetails {
+    pub id: String,
+    pub name: String,
+    pub launch_uri: Option<String>,
+    pub artwork_url: Option<String>,
+}
+
+impl From<AppInfo> for AppDetails {
+    fn from(app: AppInfo) -> Self {
+        Self { id: app.id, name: app.name, launch_uri: None, artwork_url: None }
+    }
+}
+
+impl From<AppDetails> for AppInfo {
+    fn from(app: AppDetails) -> Self {
+        Self { id: app.id, name: app.name }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +181,16 @@ pub enum ClientMsg {
     Ping { client_us: u64 },
     ListDisplays,
     StartDisplay(StreamRequest, DisplayTarget),
+    VideoCapabilities(Vec<crate::video_caps::VideoProfile>),
+    ListAppDetails,
+    ListWakeTargets,
+    /// Live ceiling and cadence, scoped to the stream that requested them.
+    SetVideoQuality { epoch: u64, bitrate_kbps: u32, fps: u32 },
+    RelayWake(Vec<WakeTarget>),
+    StartCurtain(StreamRequest, Option<DisplayTarget>, CurtainMode),
+    StartInputOnly,
+    SetPlayVideoQuality { epoch: u64, bitrate_kbps: u32, fps: u32 },
+    ResizePlayVideo { epoch: u64, width: u32, height: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,13 +209,28 @@ pub enum HostMsg {
     DesktopCapabilities(DesktopCapabilities),
     SessionAccess(Permissions),
     Displays(DisplayList),
+    VideoCapabilities(Vec<crate::video_caps::VideoProfile>),
+    AppDetails(Vec<AppDetails>),
+    WakeTargets(Vec<WakeTarget>),
+    WakeRelayResult(WakeRelayReply),
+    InputOnlyStarted { epoch: u64 },
 }
 
-/// Physical display selection never changes the host's display configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeRelayReply {
+    Sent,
+    NoMatchingLan,
+    Denied,
+    RateLimited,
+    Failed,
+}
+
+/// A physical selection or a request to create a group of virtual displays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayTarget {
     Display(String),
     All,
+    Match(crate::display_layout::DisplayLayout),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +261,7 @@ impl DisplayList {
         match target {
             Some(DisplayTarget::All) if self.all && !self.displays.is_empty() => Some(self.displays.iter().collect()),
             Some(DisplayTarget::All) => None,
+            Some(DisplayTarget::Match(_)) => None,
             Some(DisplayTarget::Display(id)) => self.displays.iter().find(|d| &d.id == id).map(|d| vec![d]),
             None => self.selection(Some(&DisplayTarget::Display(self.default_id.clone()?))),
         }
@@ -261,13 +370,32 @@ pub struct ClipboardRequest {
 pub enum ClipboardAction {
     Read,
     Write(String),
+    ReadRich { known: Option<[u8; 32]> },
+    WriteRich(ClipboardContent),
 }
 
 impl ClipboardAction {
     pub fn allowed(&self, permissions: Permissions) -> bool {
-        permissions.view && match self {
-            Self::Read => permissions.clipboard_read,
-            Self::Write(_) => permissions.clipboard_write,
+        permissions.view && if self.is_write() {
+            permissions.clipboard_write
+        } else {
+            permissions.clipboard_read
+        }
+    }
+
+    pub fn is_write(&self) -> bool {
+        matches!(self, Self::Write(_) | Self::WriteRich(_))
+    }
+
+    pub fn is_rich(&self) -> bool {
+        matches!(self, Self::ReadRich { .. } | Self::WriteRich(_))
+    }
+
+    pub fn validation_error(&self) -> Option<ClipboardReply> {
+        match self {
+            Self::Write(text) if !valid_clipboard_text(text) => Some(ClipboardReply::InvalidText),
+            Self::WriteRich(content) if !content.is_valid() => Some(ClipboardReply::InvalidContent),
+            _ => None,
         }
     }
 }
@@ -279,6 +407,72 @@ pub enum ClipboardReply {
     Denied,
     InvalidText,
     Unavailable,
+    Content(Option<ClipboardContent>),
+    InvalidContent,
+    Unchanged,
+}
+
+impl ClipboardReply {
+    pub fn validated(self) -> Self {
+        match &self {
+            Self::Text(Some(text)) if !valid_clipboard_text(text) => Self::InvalidText,
+            Self::Content(Some(content)) if !content.is_valid() => Self::InvalidContent,
+            _ => self,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardContent {
+    Text(String),
+    Png(Vec<u8>),
+    Html { html: String, plain_text: Option<String> },
+}
+
+impl ClipboardContent {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        match self {
+            Self::Text(text) => {
+                ctx.update(&[0]);
+                ctx.update(text.as_bytes());
+            }
+            Self::Png(bytes) => {
+                ctx.update(&[1]);
+                ctx.update(bytes);
+            }
+            Self::Html { html, plain_text } => {
+                ctx.update(&[2, u8::from(plain_text.is_some())]);
+                ctx.update(&(html.len() as u64).to_le_bytes());
+                ctx.update(html.as_bytes());
+                if let Some(text) = plain_text {
+                    ctx.update(text.as_bytes());
+                }
+            }
+        }
+        ctx.finish().as_ref().try_into().unwrap()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Text(text) => valid_clipboard_text(text),
+            Self::Html { html, plain_text } => {
+                html.len() <= MAX_CLIPBOARD_HTML && !html.contains('\0')
+                    && plain_text.as_deref().is_none_or(valid_clipboard_text)
+            }
+            Self::Png(bytes) => {
+                if bytes.len() < 33 || bytes.len() > MAX_CLIPBOARD_PNG
+                    || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+                {
+                    return false;
+                }
+                let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
+                (1..=8192).contains(&width) && (1..=8192).contains(&height)
+                    && width * height <= MAX_CLIPBOARD_PIXELS
+            }
+        }
+    }
 }
 
 pub fn valid_clipboard_text(text: &str) -> bool {
@@ -298,6 +492,7 @@ pub struct StreamInfo {
     pub token: [u8; 16],
     #[serde(default)]
     pub cursor_metadata: bool,
+    /// Zero for silence, otherwise a layout in [`crate::audio`] for Opus audio.
     pub audio_channels: u8,
     pub audio_sample_rate: u32,
 }

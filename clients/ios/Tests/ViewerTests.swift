@@ -51,6 +51,21 @@ final class ViewerAddressTests: XCTestCase {
         XCTAssertFalse(state.neutral)
     }
 
+    func testRumbleCommandMapsToMotorStrengthAndTime() {
+        let full = ViewerRumble(id: 0, low: 65535, high: 0, durationMs: 400)
+        XCTAssertEqual(full.lowIntensity, 1)
+        XCTAssertEqual(full.highIntensity, 0)
+        XCTAssertEqual(full.duration, 0.4, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testRumbleIgnoresControllersWithoutMotors() {
+        let motors = ViewerRumbleMotors(GCController.withExtendedGamepad())
+        motors.play(.init(id: 0, low: 40_000, high: 1_000, durationMs: 1000))
+        motors.play(.init(id: 0, low: 0, high: 0, durationMs: 0))
+        motors.stop()
+    }
+
     func testAudioBudgetLimitsQueuedAndScheduledWorkAcrossEpochs() {
         var budget = ViewerAudioBudget()
         let old = budget.epoch

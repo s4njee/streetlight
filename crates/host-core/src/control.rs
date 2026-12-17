@@ -6,20 +6,34 @@ use serde::{Deserialize, Serialize};
 use streetlight_proto::control::{AppInfo, ClientCaps, ClientMsg, Codec, DISPLAY_SELECTION, DesktopCapabilities, DisplayList, DisplayTarget, Feedback, HostMsg, Permissions, StreamInfo, StreamRequest};
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::control::{
-    CHAT_TAG, ChatAction, ChatReply, ChatRequest, ClipboardAction, ClipboardReply, ClipboardRequest,
-    MAX_CHAT_MESSAGE, MAX_CLIPBOARD_MESSAGE, SESSION_CHAT, TEXT_CLIPBOARD, valid_chat_text, valid_clipboard_text,
+    APP_DETAILS, AppDetails, CHAT_TAG, ChatAction, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest,
+    WAKE_TARGETS, WakeTarget,
+    MAX_CHAT_MESSAGE, MAX_CLIPBOARD_MESSAGE, RICH_CLIPBOARD, RICH_CLIPBOARD_TAG, SESSION_CHAT,
+    TEXT_CLIPBOARD, valid_chat_text,
 };
 use streetlight_proto::pair::{self, PairSide};
 use streetlight_proto::transfer;
+use streetlight_proto::video_caps::{VideoProfile, common_sdr};
+use streetlight_proto::control::VIDEO_CAPABILITIES;
 use tokio::sync::{Semaphore, oneshot, watch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedClient {
     pub name: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate_der: Vec<u8>,
     pub paired_at: u64,
     #[serde(default = "Permissions::legacy")]
     pub permissions: Permissions,
+    #[serde(default)]
+    pub gamepad: bool,
+    #[serde(default)]
+    pub apps: bool,
+    #[serde(default)]
+    pub wake: bool,
+    #[serde(default)]
+    pub curtain: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,6 +63,11 @@ impl Pairing {
         if let Some((_, conn)) = self.connections.lock().unwrap().get(&owner) {
             conn.close(0u32.into(), reason);
         }
+    }
+
+    pub(crate) fn send_datagram(&self, owner: u64, bytes: Vec<u8>) -> bool {
+        self.connections.lock().unwrap().get(&owner)
+            .is_some_and(|(_, conn)| conn.send_datagram(bytes.into()).is_ok())
     }
 
     pub fn pending(&self) -> Option<PairPrompt> {
@@ -83,6 +102,11 @@ impl Pairing {
         for (fp, conn) in self.connections.lock().unwrap().values() {
             if fp == fingerprint { conn.close(0u32.into(), reason); }
         }
+    }
+
+    /// Closes connection `id` only.
+    pub fn disconnect_id(&self, id: u64, reason: &'static [u8]) {
+        if let Some((_, conn)) = self.connections.lock().unwrap().get(&id) { conn.close(0u32.into(), reason); }
     }
 
     pub fn disconnect_all(&self, reason: &'static [u8]) {
@@ -129,18 +153,30 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn name(&self) -> String;
     fn is_trusted(&self, fingerprint: &str) -> bool;
     fn remember(&self, client: PairedClient) -> Result<()>;
+    fn remember_peer_certificate(&self, _fingerprint: &str, _certificate_der: &[u8]) -> Result<()> { Ok(()) }
     fn device_permissions(&self, fingerprint: &str) -> Option<Permissions>;
     fn new_device_permissions(&self) -> Permissions;
     fn capabilities(&self) -> DesktopCapabilities;
+    fn hardware_video_profiles(&self) -> Option<&[VideoProfile]> { None }
+    fn wake_targets(&self) -> &[WakeTarget] { &[] }
+    fn relay_wake(&self, _fingerprint: &str, _targets: &[WakeTarget]) -> streetlight_proto::control::WakeRelayReply {
+        streetlight_proto::control::WakeRelayReply::Denied
+    }
     fn sharing_allowed(&self) -> bool { true }
     /// Backends may publish updated grants for an active stream on a desktop ping.
     fn active_access(&self, _owner: u64) -> Option<Permissions> { None }
     fn pairing(&self) -> &Pairing;
     fn apps(&self) -> Vec<AppInfo>;
-    fn start(&self, req: StreamRequest, owner: u64, client: String, fingerprint: &str, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)>;
+    fn app_details(&self, _fingerprint: &str) -> Vec<AppDetails> {
+        self.apps().into_iter().map(AppDetails::from).collect()
+    }
+    fn start(&self, req: StreamRequest, owner: u64, client: String, fingerprint: &str, peer: std::net::SocketAddr, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)>;
     fn displays(&self) -> Result<DisplayList> { bail!("display selection is not supported") }
-    fn start_display(&self, _req: StreamRequest, _target: DisplayTarget, _owner: u64, _client: String, _fingerprint: &str, _caps: &ClientCaps, _access: Permissions) -> Result<(StreamInfo, Permissions)> {
+    fn start_display(&self, _req: StreamRequest, _target: DisplayTarget, _owner: u64, _client: String, _fingerprint: &str, _peer: std::net::SocketAddr, _caps: &ClientCaps, _access: Permissions) -> Result<(StreamInfo, Permissions)> {
         bail!("display selection is not supported")
+    }
+    fn start_curtain(&self, _req: StreamRequest, _target: Option<DisplayTarget>, _mode: streetlight_proto::control::CurtainMode, _owner: u64, _client: String, _fingerprint: &str, _peer: std::net::SocketAddr, _caps: &ClientCaps, _access: Permissions) -> Result<(StreamInfo, Permissions)> {
+        bail!("curtain mode is not supported")
     }
     /// Backends must check the active owner, epoch and current live grant
     /// at the point of access, not just the permissions sent at stream start.
@@ -154,16 +190,26 @@ pub trait Host: Send + Sync + Sized + 'static {
         transfer::Reply::Failed(transfer::Failure::Denied)
     }
     fn stop(&self, owner: u64);
+    fn disconnected(&self, owner: u64) { self.stop(owner); }
+    fn start_input_only(&self, _owner: u64, _client: String, _fingerprint: &str, _peer: std::net::SocketAddr) -> Result<(u64, Permissions)> {
+        bail!("input-only sessions are not supported")
+    }
     fn request_idr(&self, owner: u64);
     fn set_bitrate(&self, owner: u64, kbps: u32);
+    fn set_video_quality(&self, _owner: u64, _epoch: u64, _kbps: u32, _fps: u32, _play: bool) {}
+    fn accepts_play_probe(&self, _owner: u64) -> bool { false }
+    fn resize_play_video(&self, _owner: u64, _epoch: u64, _width: u32, _height: u32, _peer: std::net::SocketAddr) -> Result<StreamInfo> {
+        bail!("play video resize is not supported")
+    }
     fn feedback(&self, owner: u64, feedback: Feedback);
     fn spawn_platform_tasks(self: Arc<Self>, connection: quinn::Connection, owner: u64);
 }
 
 pub fn bind(identity: &Identity, port: u16) -> Result<quinn::Endpoint> {
     let cfg = net::desktop_server_config(identity)?;
-    quinn::Endpoint::server(cfg.clone(), (std::net::Ipv6Addr::UNSPECIFIED, port).into())
-        .or_else(|_| quinn::Endpoint::server(cfg, (std::net::Ipv4Addr::UNSPECIFIED, port).into()))
+    let socket = crate::bind_wildcard_udp(port).context("bind QUIC socket")?;
+    let runtime = quinn::default_runtime().context("no async runtime for QUIC endpoint")?;
+    quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(cfg), socket, runtime)
         .context("bind QUIC endpoint")
 }
 
@@ -176,8 +222,12 @@ pub async fn serve<H: Host>(state: Arc<H>, endpoint: quinn::Endpoint) {
             match incoming.await {
                 Ok(conn) => {
                     let remote = conn.remote_address();
-                    if let Err(e) = handle(state.clone(), conn, id).await { tracing::info!("{remote}: {e:#}"); }
-                    let _ = tokio::task::spawn_blocking(move || state.stop(id)).await;
+                    if let Err(e) = handle(state.clone(), conn.clone(), id).await {
+                        // A viewer checking a route closes before Hello; that is not worth a line.
+                        let probe = matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(ref c)) if &c.reason[..] == b"probe");
+                        if probe { tracing::debug!("{remote}: route probe"); } else { tracing::info!("{remote}: {e:#}"); }
+                    }
+                    let _ = tokio::task::spawn_blocking(move || state.disconnected(id)).await;
                 }
                 Err(e) => tracing::debug!("QUIC handshake failed: {e}"),
             }
@@ -186,45 +236,74 @@ pub async fn serve<H: Host>(state: Arc<H>, endpoint: quinn::Endpoint) {
 }
 
 pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) -> Result<()> {
-    let fp = net::peer_fingerprint(&conn).context("client presented no certificate")?;
+    let certificate = net::peer_certificate(&conn).context("client presented no certificate")?;
+    let fp = pair::fingerprint(&certificate);
     let fingerprint = pair::fingerprint_hex(&fp);
     let desktop = net::is_desktop(&conn);
     let _connected = state.pairing().connected(id, fingerprint.clone(), conn.clone());
     let (mut tx, mut rx) = conn.accept_bi().await?;
     let Some(ClientMsg::Hello { name, caps }) = net::recv_msg(&mut rx).await? else { bail!("expected Hello") };
     let mut paired = state.is_trusted(&fingerprint);
+    if paired && let Err(error) = state.remember_peer_certificate(&fingerprint, &certificate) {
+        tracing::debug!(%error, "could not save the paired client's certificate");
+    }
     let mut guest = false;
     let mut guest_chat = false;
     net::send_msg(&mut tx, &HostMsg::Welcome { host_name: state.name(), paired, host_version: env!("CARGO_PKG_VERSION").into() }).await?;
     let mut display_selection = false;
+    let mut match_layout = false;
+    let mut h264_444 = false;
     let mut clipboard = false;
+    let mut rich_clipboard = false;
     let mut chat = false;
     let mut files = false;
+    let mut encoder_profiles = None;
+    let mut app_details = false;
+    let mut wake_targets = false;
+    let mut wake_relay = false;
+    let mut curtain = false;
+    let mut input_only = false;
     if desktop {
         let s = state.clone();
         let capabilities = tokio::task::spawn_blocking(move || s.capabilities()).await?;
         display_selection = capabilities.extensions.contains(&DISPLAY_SELECTION);
+        match_layout = capabilities.extensions.contains(&streetlight_proto::control::MATCH_DISPLAY_LAYOUT);
+        h264_444 = capabilities.extensions.contains(&streetlight_proto::control::H264_444);
         clipboard = capabilities.extensions.contains(&TEXT_CLIPBOARD);
+        rich_clipboard = clipboard && capabilities.extensions.contains(&RICH_CLIPBOARD);
         chat = capabilities.extensions.contains(&SESSION_CHAT);
         files = capabilities.extensions.contains(&transfer::FILE_TRANSFER);
+        app_details = capabilities.extensions.contains(&APP_DETAILS);
+        wake_targets = capabilities.extensions.contains(&WAKE_TARGETS);
+        wake_relay = capabilities.extensions.contains(&streetlight_proto::control::WAKE_RELAY);
+        curtain = capabilities.extensions.contains(&streetlight_proto::control::CURTAIN);
+        input_only = capabilities.extensions.contains(&streetlight_proto::control::INPUT_ONLY);
+        if capabilities.extensions.contains(&VIDEO_CAPABILITIES) {
+            encoder_profiles = state.hardware_video_profiles();
+        }
         net::send_msg(&mut tx, &HostMsg::DesktopCapabilities(capabilities)).await?;
     }
 
     let mut tasks_started = false;
     let mut last_access = None;
+    let mut decoder_profiles = Vec::new();
     loop {
         if paired && !tasks_started {
             tasks_started = true;
             state.clone().spawn_platform_tasks(conn.clone(), id);
             let auxiliary = AuxAccess { clipboard: clipboard && !guest, chat: chat && (!guest || guest_chat),
-                guest_chat, files: files && !guest };
+                guest_chat, files: files && !guest, rich_clipboard: rich_clipboard && !guest };
             if auxiliary.clipboard || auxiliary.chat || auxiliary.files {
                 tokio::spawn(auxiliary_tasks(state.clone(), conn.clone(), id, fingerprint.clone(), auxiliary));
             }
             let (state, conn) = (state.clone(), conn.clone());
             tokio::spawn(async move {
                 while let Ok(d) = conn.read_datagram().await {
-                    if let Ok(fb) = streetlight_proto::control::decode::<Feedback>(&d) { state.feedback(id, fb); }
+                    if streetlight_proto::control::play_probe(&d).is_some() {
+                        if state.accepts_play_probe(id) { let _ = conn.send_datagram(d); }
+                    } else if let Ok(fb) = streetlight_proto::control::decode::<Feedback>(&d) {
+                        state.feedback(id, fb);
+                    }
                 }
             });
         }
@@ -245,10 +324,10 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 }
                 HostMsg::Pong { client_us, host_us: streetlight_proto::now_us() }
             }
-            ClientMsg::PairStart { .. } | ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::ListDisplays if !state.sharing_allowed() => HostMsg::Error("sharing is paused on the host".into()),
+            ClientMsg::PairStart { .. } | ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::StartCurtain(..) | ClientMsg::StartInputOnly | ClientMsg::ListDisplays if !state.sharing_allowed() => HostMsg::Error("sharing is paused on the host".into()),
             ClientMsg::PairStart { client_name, spake } if !paired => {
                 let prompt = PairPrompt { owner: id, client_name, fingerprint: fingerprint.clone() };
-                if let Some(grant) = pair_client(&*state, &conn, &mut tx, &mut rx, prompt, &fp, &spake).await? {
+                if let Some(grant) = pair_client(&*state, &conn, &mut tx, &mut rx, prompt, &certificate, &spake).await? {
                     paired = true;
                     guest = !grant.remember;
                     guest_chat = chat && grant.guest_chat;
@@ -256,8 +335,34 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 continue;
             }
             _ if !paired => HostMsg::Error("not paired".into()),
-            ClientMsg::ListApps => HostMsg::Apps(state.apps()),
-            ClientMsg::ListDisplays | ClientMsg::StartDisplay(..) if !display_selection => HostMsg::Error("display selection is not supported".into()),
+            ClientMsg::ListWakeTargets if wake_targets && !guest
+                && state.device_permissions(&fingerprint).is_some_and(|access| access.view) =>
+                    HostMsg::WakeTargets(state.wake_targets().iter().copied().filter(WakeTarget::valid).take(16).collect()),
+            ClientMsg::ListWakeTargets => HostMsg::Error("wake addresses are unavailable".into()),
+            ClientMsg::RelayWake(targets) if wake_relay && !guest => {
+                let (state, fingerprint) = (state.clone(), fingerprint.clone());
+                let reply = tokio::task::spawn_blocking(move || state.relay_wake(&fingerprint, &targets)).await?;
+                HostMsg::WakeRelayResult(reply)
+            }
+            ClientMsg::RelayWake(_) => HostMsg::WakeRelayResult(streetlight_proto::control::WakeRelayReply::Denied),
+            ClientMsg::ListAppDetails if !app_details => HostMsg::Error("app details are unavailable".into()),
+            ClientMsg::ListApps | ClientMsg::ListAppDetails => {
+                let (state, fingerprint) = (state.clone(), fingerprint.clone());
+                let apps = tokio::task::spawn_blocking(move ||
+                    state.app_details(if guest { "" } else { &fingerprint })).await?;
+                if matches!(msg, ClientMsg::ListAppDetails) { HostMsg::AppDetails(apps) }
+                else { HostMsg::Apps(apps.into_iter().map(AppInfo::from).collect()) }
+            }
+            ClientMsg::VideoCapabilities(profiles) => match encoder_profiles {
+                Some(available) if profiles.len() <= VideoProfile::ALL.len() => {
+                    decoder_profiles = profiles;
+                    HostMsg::VideoCapabilities(available.to_vec())
+                }
+                _ => HostMsg::Error("hardware codec capabilities are unavailable or invalid".into()),
+            },
+            ClientMsg::StartCurtain(..) if !curtain => HostMsg::Error("curtain mode is not supported".into()),
+            ClientMsg::StartCurtain(..) if guest => HostMsg::Error("guests are not allowed to use curtain mode".into()),
+            ClientMsg::ListDisplays if !display_selection => HostMsg::Error("display selection is not supported".into()),
             ClientMsg::ListDisplays => {
                 if !guest && !state.device_permissions(&fingerprint).is_some_and(|p| p.view) {
                     HostMsg::Error("this device is not allowed to view the desktop".into())
@@ -269,8 +374,24 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                     }
                 }
             }
-            msg @ (ClientMsg::Start(_) | ClientMsg::StartDisplay(..)) => {
-                let (s, client, fingerprint, caps) = (state.clone(), name.clone(), fingerprint.clone(), caps.clone());
+            msg @ (ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::StartCurtain(..)) => {
+                let (req, target, curtain) = match msg {
+                    ClientMsg::Start(req) => (req, None, None),
+                    ClientMsg::StartDisplay(req, target) => (req, Some(target), None),
+                    ClientMsg::StartCurtain(req, target, mode) => (req, target, Some(mode)),
+                    _ => unreachable!(),
+                };
+                let unavailable = match &target {
+                    _ if req.codec == Codec::H264444 && !h264_444 => Some("H.264 4:4:4 is not supported"),
+                    Some(DisplayTarget::Match(_)) if !match_layout => Some("matching the viewer's display layout is not supported"),
+                    Some(DisplayTarget::Display(_) | DisplayTarget::All) if !display_selection => Some("display selection is not supported"),
+                    _ => None,
+                };
+                if let Some(reason) = unavailable {
+                    net::send_msg(&mut tx, &HostMsg::Error(reason.into())).await?;
+                    continue;
+                }
+                let (s, client, fingerprint, mut caps) = (state.clone(), name.clone(), fingerprint.clone(), caps.clone());
                 let available = |p: Permissions| p.supported().with_clipboard(p, clipboard && !guest)
                     .with_chat(p, chat && (!guest || guest_chat)).with_files(p, files && !guest);
                 let access = if guest { Permissions { chat: guest_chat, ..Permissions::basic(true, false, false) } } else {
@@ -281,10 +402,19 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                     net::send_msg(&mut tx, &HostMsg::Error("this device is not allowed to view the desktop".into())).await?;
                     continue;
                 }
-                match tokio::task::spawn_blocking(move || match msg {
-                    ClientMsg::Start(req) => s.start(req, id, client, &fingerprint, &caps, access),
-                    ClientMsg::StartDisplay(req, target) => s.start_display(req, target, id, client, &fingerprint, &caps, access),
-                    _ => unreachable!(),
+                if let Some(encoder_profiles) = encoder_profiles.filter(|_| req.codec == Codec::Auto) {
+                    let common = common_sdr(encoder_profiles, &decoder_profiles, req.color.bit_depth());
+                    caps.codecs.retain(|codec| common.iter().any(|profile| profile.codec() == *codec));
+                    if caps.codecs.is_empty() {
+                        net::send_msg(&mut tx, &HostMsg::Error("no shared hardware codec; choose a codec explicitly to allow software".into())).await?;
+                        continue;
+                    }
+                }
+                let peer = conn.remote_address();
+                match tokio::task::spawn_blocking(move || match (curtain, target) {
+                    (Some(mode), target) => s.start_curtain(req, target, mode, id, client, &fingerprint, peer, &caps, access),
+                    (None, Some(target)) => s.start_display(req, target, id, client, &fingerprint, peer, &caps, access),
+                    (None, None) => s.start(req, id, client, &fingerprint, peer, &caps, access),
                 }).await? {
                     Ok((info, granted)) => {
                         if desktop {
@@ -297,6 +427,20 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                     Err(e) => { tracing::warn!("stream start: {e:#}"); HostMsg::Error(format!("{e:#}")) }
                 }
             }
+            ClientMsg::StartInputOnly if !input_only => HostMsg::Error("input-only sessions are not supported".into()),
+            ClientMsg::StartInputOnly if guest => HostMsg::Error("guests are not allowed to start input-only sessions".into()),
+            ClientMsg::StartInputOnly => {
+                let (s, client, fingerprint, peer) = (state.clone(), name.clone(), fingerprint.clone(), conn.remote_address());
+                match tokio::task::spawn_blocking(move || s.start_input_only(id, client, &fingerprint, peer)).await? {
+                    Ok((epoch, granted)) => {
+                        let granted = granted.supported().with_clipboard(granted, clipboard);
+                        last_access = Some(granted);
+                        net::send_msg(&mut tx, &HostMsg::SessionAccess(granted)).await?;
+                        HostMsg::InputOnlyStarted { epoch }
+                    }
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                }
+            }
             ClientMsg::Stop => {
                 let s = state.clone();
                 tokio::task::spawn_blocking(move || s.stop(id)).await?;
@@ -305,6 +449,21 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             }
             ClientMsg::RequestIdr => { state.request_idr(id); continue; }
             ClientMsg::SetBitrate { kbps } => { state.set_bitrate(id, kbps); continue; }
+            ClientMsg::SetVideoQuality { epoch, bitrate_kbps, fps } => {
+                state.set_video_quality(id, epoch, bitrate_kbps, fps, false);
+                continue;
+            }
+            ClientMsg::SetPlayVideoQuality { epoch, bitrate_kbps, fps } => {
+                state.set_video_quality(id, epoch, bitrate_kbps, fps, true);
+                continue;
+            }
+            ClientMsg::ResizePlayVideo { epoch, width, height } => {
+                let (state, peer) = (state.clone(), conn.remote_address());
+                match tokio::task::spawn_blocking(move || state.resize_play_video(id, epoch, width, height, peer)).await? {
+                    Ok(info) => HostMsg::StreamStarted(info),
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                }
+            }
             _ => continue,
         };
         net::send_msg(&mut tx, &response).await?;
@@ -313,7 +472,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
 
 
 #[derive(Clone, Copy)]
-struct AuxAccess { clipboard: bool, chat: bool, guest_chat: bool, files: bool }
+struct AuxAccess { clipboard: bool, chat: bool, guest_chat: bool, files: bool, rich_clipboard: bool }
 
 async fn auxiliary_tasks<H: Host>(
     state: Arc<H>, conn: quinn::Connection, owner: u64, fingerprint: String, access: AuxAccess,
@@ -329,9 +488,11 @@ async fn auxiliary_tasks<H: Host>(
         let file_lane = file_lane.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let rich_allowed = access.rich_clipboard && state.device_permissions(&fingerprint)
+                .is_some_and(|p| p.view && (p.clipboard_read || p.clipboard_write));
             let frame = tokio::time::timeout(Duration::from_secs(2), async {
-                let frame = net::recv_frame_bounded(&mut rx, MAX_CLIPBOARD_MESSAGE.max(MAX_CHAT_MESSAGE)
-                    .max(if access.files { transfer::MAX_FRAME } else { 0 })).await?;
+                let frame = net::recv_aux_frame(&mut rx, MAX_CLIPBOARD_MESSAGE.max(MAX_CHAT_MESSAGE)
+                    .max(if access.files { transfer::MAX_FRAME } else { 0 }), rich_allowed).await?;
                 rx.read_to_end(0).await?;
                 anyhow::Ok(frame)
             }).await;
@@ -373,34 +534,50 @@ async fn auxiliary_tasks<H: Host>(
                     if !allowed() { reply = transfer::Reply::Failed(transfer::Failure::Denied); }
                 }
                 send_aux(&mut tx, &reply).await;
-            } else if access.clipboard && frame.len() <= MAX_CLIPBOARD_MESSAGE {
-                let Ok(request) = streetlight_proto::control::decode::<ClipboardRequest>(&frame) else { return };
+            } else if access.clipboard {
+                let rich = frame.strip_prefix(RICH_CLIPBOARD_TAG);
+                let (tag, payload) = match rich {
+                    Some(payload) if access.rich_clipboard => (RICH_CLIPBOARD_TAG, payload),
+                    None if frame.len() <= MAX_CLIPBOARD_MESSAGE => (&[][..], &frame[..]),
+                    _ => return,
+                };
+                let Ok(request) = streetlight_proto::control::decode::<ClipboardRequest>(payload) else { return };
+                if request.action.is_rich() != rich.is_some() { return; }
                 let Ok(_clipboard) = clipboard.try_acquire() else {
-                    send_aux(&mut tx, &ClipboardReply::Unavailable).await;
+                    send_clipboard(&mut tx, tag, &ClipboardReply::Unavailable).await;
                     return;
                 };
                 let reply = if !state.sharing_allowed() || !state.device_permissions(&fingerprint)
                     .is_some_and(|p| request.action.allowed(p)) || conn.close_reason().is_some() {
                     ClipboardReply::Denied
-                } else if matches!(&request.action, ClipboardAction::Write(text) if !valid_clipboard_text(text)) {
-                    ClipboardReply::InvalidText
+                } else if let Some(error) = request.action.validation_error() {
+                    error
                 } else {
                     let state = state.clone();
                     let fingerprint = fingerprint.clone();
                     tokio::task::spawn_blocking(move || state.clipboard(owner, &fingerprint, request))
                         .await.unwrap_or(ClipboardReply::Unavailable)
                 };
-                let reply = match &reply {
-                    ClipboardReply::Text(Some(text)) if !valid_clipboard_text(text) => ClipboardReply::InvalidText,
-                    _ => reply,
-                };
-                let reply = if matches!(reply, ClipboardReply::Text(_)) && (!state.sharing_allowed()
+                let reply = reply.validated();
+                let reply = if matches!(reply, ClipboardReply::Text(_) | ClipboardReply::Content(_) | ClipboardReply::Unchanged) && (!state.sharing_allowed()
                     || !state.device_permissions(&fingerprint).is_some_and(|p| p.view && p.clipboard_read)
                     || conn.close_reason().is_some()) { ClipboardReply::Denied } else { reply };
-                send_aux(&mut tx, &reply).await;
+                send_clipboard(&mut tx, tag, &reply).await;
             }
         });
     }
+}
+
+async fn send_clipboard(tx: &mut quinn::SendStream, tag: &[u8], reply: &ClipboardReply) {
+    if tag.is_empty() {
+        send_aux(tx, reply).await;
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        net::send_tagged_msg(tx, tag, reply).await?;
+        tx.finish()?;
+        anyhow::Ok(())
+    }).await;
 }
 
 async fn send_aux<T: Serialize>(tx: &mut quinn::SendStream, reply: &T) {
@@ -412,7 +589,7 @@ async fn send_aux<T: Serialize>(tx: &mut quinn::SendStream, reply: &T) {
 }
 
 async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quinn::SendStream,
-    rx: &mut quinn::RecvStream, prompt: PairPrompt, peer_fp: &[u8; 32], spake: &[u8]) -> Result<Option<PairGrant>> {
+    rx: &mut quinn::RecvStream, prompt: PairPrompt, certificate: &[u8], spake: &[u8]) -> Result<Option<PairGrant>> {
     let pairing = state.pairing();
     let channel = match pairing.reserve(prompt.clone(), conn.remote_address().ip().to_canonical(), Instant::now()) {
         Ok(channel) => channel,
@@ -437,13 +614,15 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
     let (side, spake_b) = PairSide::host(&approval.pin);
     net::send_msg(tx, &HostMsg::PairSpake { spake: spake_b }).await?;
     let Some(ClientMsg::PairConfirm { mac }) = tokio::time::timeout(Duration::from_secs(10), net::recv_msg(rx)).await.context("pair confirmation timed out")?? else { bail!("expected PairConfirm") };
+    let peer_fp = &pair::fingerprint(certificate);
     let host_fp = state.identity().fingerprint();
     let key = side.finish(spake).filter(|k| k.verify(pair::CLIENT_ID, peer_fp, &host_fp, &mac));
     if let Some(key) = key {
         if approval.remember {
             state.remember(PairedClient { name: prompt.client_name, fingerprint: prompt.fingerprint,
+                certificate_der: certificate.to_vec(),
                 paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                permissions: state.new_device_permissions().supported() })?;
+                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false })?;
         }
         net::send_msg(tx, &HostMsg::PairResult { ok: true, mac: key.mac(pair::HOST_ID, peer_fp, &host_fp) }).await?;
         Ok(Some(PairGrant { remember: approval.remember, guest_chat: approval.guest_chat }))

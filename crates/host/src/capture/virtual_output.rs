@@ -49,6 +49,8 @@ impl CursorMode {
 #[derive(Debug, Clone)]
 pub enum Source {
     Region { rect: super::layout::Rect, scale: f64 },
+    /// Capture one compositor window independently of other surfaces on its output.
+    Window { uuid: String },
     /// New virtual monitor. Size is in *logical* pixels; physical = logical × scale.
     Virtual { name: String, width: u32, height: u32, scale: f64 },
     /// Mirror an existing output (first one if `name` is None).
@@ -107,6 +109,7 @@ fn run(source: Source, cursor: CursorMode, tx: &mpsc::Sender<Result<u32>>, stop:
     let mut state = State::default();
 
     let stream = match &source {
+        Source::Window { uuid } => sc.stream_window(uuid.clone(), cursor.raw(), &qh, ()),
         Source::Region { rect, scale } => sc.stream_region(
             rect.x, rect.y, rect.w as u32, rect.h as u32, *scale, cursor.raw(), &qh, (),
         ),

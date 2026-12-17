@@ -15,7 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::control::{ALPN, MAX_CONTROL_MSG};
+use crate::control::{ALPN, MAX_CONTROL_MSG, MAX_RICH_CLIPBOARD_MESSAGE, RICH_CLIPBOARD_TAG};
 
 pub struct Identity {
     pub cert: CertificateDer<'static>,
@@ -154,11 +154,16 @@ pub fn is_desktop(conn: &quinn::Connection) -> bool {
         .and_then(|d| d.protocol).as_deref() == Some(crate::control::DESKTOP_ALPN)
 }
 
-/// SHA-256 of the peer's leaf certificate.
-pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+/// The peer's leaf certificate from the QUIC handshake.
+pub fn peer_certificate(conn: &quinn::Connection) -> Option<CertificateDer<'static>> {
     let any = conn.peer_identity()?;
     let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    certs.first().map(|c| crate::pair::fingerprint(c))
+    (*certs).into_iter().next()
+}
+
+/// SHA-256 of the peer's leaf certificate.
+pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    peer_certificate(conn).map(|certificate| crate::pair::fingerprint(&certificate))
 }
 
 pub async fn send_msg<T: Serialize>(s: &mut quinn::SendStream, msg: &T) -> anyhow::Result<()> {
@@ -178,9 +183,10 @@ pub async fn recv_msg_bounded<T: DeserializeOwned>(
 }
 
 pub async fn send_tagged_msg<T: Serialize>(s: &mut quinn::SendStream, tag: &[u8], msg: &T) -> anyhow::Result<()> {
+    let limit = if tag == RICH_CLIPBOARD_TAG { MAX_RICH_CLIPBOARD_MESSAGE } else { MAX_CONTROL_MSG };
     let encoded = crate::control::encode(msg);
     let payload = &encoded[4..];
-    let size = payload.len().checked_add(tag.len()).filter(|&len| len <= MAX_CONTROL_MSG)
+    let size = payload.len().checked_add(tag.len()).filter(|&len| len <= limit)
         .ok_or_else(|| anyhow::anyhow!("control message too large"))?;
     s.write_all(&(size as u32).to_le_bytes()).await?;
     s.write_all(tag).await?;
@@ -189,6 +195,13 @@ pub async fn send_tagged_msg<T: Serialize>(s: &mut quinn::SendStream, tag: &[u8]
 }
 
 pub async fn recv_frame_bounded(r: &mut quinn::RecvStream, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    recv_aux_frame(r, limit, false).await
+}
+
+/// Permit a larger frame only after checking the negotiated rich clipboard tag.
+pub async fn recv_aux_frame(
+    r: &mut quinn::RecvStream, normal_limit: usize, rich_clipboard: bool,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(()) => {}
@@ -196,8 +209,18 @@ pub async fn recv_frame_bounded(r: &mut quinn::RecvStream, limit: usize) -> anyh
         Err(e) => return Err(e.into()),
     }
     let n = u32::from_le_bytes(len) as usize;
-    anyhow::ensure!(n <= limit.min(MAX_CONTROL_MSG), "control message too large ({n})");
+    let mut prefix = [0; RICH_CLIPBOARD_TAG.len()];
+    let prefix = if n > normal_limit.min(MAX_CONTROL_MSG) {
+        anyhow::ensure!(rich_clipboard && (prefix.len()..=MAX_RICH_CLIPBOARD_MESSAGE).contains(&n),
+            "control message too large ({n})");
+        r.read_exact(&mut prefix).await?;
+        anyhow::ensure!(prefix == RICH_CLIPBOARD_TAG, "large frame missing rich clipboard tag");
+        &prefix[..]
+    } else {
+        &[]
+    };
     let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).await?;
+    buf[..prefix.len()].copy_from_slice(prefix);
+    r.read_exact(&mut buf[prefix.len()..]).await?;
     Ok(Some(buf))
 }

@@ -39,6 +39,18 @@ pub struct Position {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Datagram {
     Cursor(Position),
+    GamepadRumble(GamepadRumble),
+}
+
+/// A session-scoped force feedback command for one controller's two motors.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamepadRumble {
+    pub epoch: u64,
+    pub serial: u32,
+    pub id: u8,
+    pub low: u16,
+    pub high: u16,
+    pub duration_ms: u16,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {

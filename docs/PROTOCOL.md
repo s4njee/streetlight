@@ -1,0 +1,110 @@
+# Protocol
+
+The ports, packets and messages that a host and a viewer exchange. [ARCHITECTURE.md](../ARCHITECTURE.md) explains
+why they look like this.
+
+[Ports](#ports) ·
+[A session](#a-session) ·
+[Versions](#versions) ·
+[Control messages](#control-messages) ·
+[Media packet](#media-packet) ·
+[Probes](#probes) ·
+[Desktop host service](#desktop-host-service)
+
+## Ports
+
+| Port | Protocol | Use |
+|---|---|---|
+| 47800 | UDP (QUIC) | Pairing, control, input, feedback, cursor, rumble, clipboard, chat, files |
+| 47801 | UDP | Video and audio |
+| 47990 | TCP (HTTP, this computer only) | The host's web page |
+| 5353 | UDP (mDNS) | Discovery, as `_streetlight._udp.local` |
+
+## A session
+
+1. The viewer finds the host through mDNS, or you type an address. It opens a QUIC connection with its own
+   certificate.
+2. The first time, the two pair: SPAKE2 over the PIN, then each side proves that it saw the same two certificates.
+   Both remember the other's fingerprint.
+3. The viewer sends `Hello` with what it can decode.
+4. It sends `Start` with the display size, codec, bitrate, error correction, pacing and app.
+5. The host creates the virtual monitor, or selects an existing one, and answers with the codec, size, frame rate,
+   media port, a key and a token.
+6. The viewer sends a UDP [probe](#probes) every 500 ms. The host sends video and audio to the address the last
+   valid one came from.
+7. The viewer sends feedback and asks for keyframes over QUIC. Input has a QUIC stream of its own.
+
+## Versions
+
+Peers negotiate a version through QUIC's ALPN. `streetlight/4` adds host capabilities, session permissions and
+numbered extensions. Against an older peer, both fall back to `streetlight/3`, whose messages have not changed. The
+host enforces permissions in both. Unknown extension numbers are ignored.
+
+## Control messages
+
+- **Codecs.** The viewer lists the codecs it has hardware for. **Automatic** picks the best one that both sides
+  support, in the order AV1, HEVC, H.264.
+- **Feedback** carries the last frame number, running totals of repaired and lost frames and keyframe requests,
+  decode and display times, and the round-trip time. The host's adaptive bitrate uses it.
+- **Cursor.** Shapes use a reliable stream from the host, and positions use datagrams. A viewer that cannot draw the
+  cursor gets it in the picture.
+- **Rumble** uses datagrams: controller, strong motor, weak motor and a length of at most one second. The host repeats
+  a command every 400 ms while the motors should run, and sends each stop three times.
+- **Epochs.** Each stream has a number. Messages from an earlier stream are dropped, and datagrams that arrive out of
+  order are too.
+
+## Media packet
+
+UDP, little endian:
+
+```text
+ 0  u8   magic/version (0x5A)
+ 1  u8   stream        0 = video, 1 = audio, 2 = probe
+ 2  u16  shard_index
+ 4  u32  frame_number  (video frame / audio packet sequence)
+ 8  u16  data_shards
+10  u16  parity_shards
+12  u32  frame_bytes   (payload length before padding)
+16  u32  capture_us    (host monotonic µs, low 32 bits)
+20  u16  shard_bytes
+22  u8   flags         bit 0 keyframe, bit 1 end of stream,
+                       bit 2 new capture, bit 3 repeated capture,
+                       bit 4 sealed probe
+23  u8   reserved
+24  ..   AES-128-GCM(shard) || 16-byte tag   AAD = header, nonce = stream|shard|frame
+```
+
+A frame is one HEVC or H.264 Annex B access unit, or one AV1 temporal unit. It is split into `data_shards` equal
+parts. The sender adds `ceil(data_shards × fec_percent / 100)` parity shards, and at least two for video. Audio always
+uses 50%, and at least one. Any `data_shards` of them rebuild the frame.
+
+A viewer waits 2 ms for a missing older frame once a newer one is complete. Then it counts the older frame as lost,
+asks for a keyframe and keeps the last good picture.
+
+## Probes
+
+A probe tells the host where to send a stream. It has the same header, with stream 2, and comes in two forms:
+
+| | Sealed | Plain |
+|---|---|---|
+| When | The host lists extension 19, `SEALED_PROBE` | Older hosts |
+| Size | 56 bytes | 40 bytes |
+| `flags` | Bit 4 | 0 |
+| `frame_number` | A counter that grows with every probe on the connection | 0 |
+| Body | The token, encrypted like a shard: its nonce comes from stream 2 and the counter | The token, in the clear |
+| The host accepts it | If the counter is higher than the last one it accepted for this stream | Only from the IP address of the viewer's control connection, and only until a sealed probe has arrived |
+
+A sealed probe depends only on the counter, so even a repeated counter shows nothing new. Its nonce can't collide with
+a media packet's, which has stream 0 or 1.
+
+## Desktop host service
+
+`host-core`'s `desktop::Service` (feature `desktop`) is the host for platforms that capture and
+encode natively. It runs QUIC control, pairing, device trust, per-session grants, adaptive bitrate,
+Opus and the encrypted media; the platform implements `desktop::DesktopPlatform` (start/stop a
+capture epoch, typed `InputEvent`s, optional clipboard) and feeds back encoded access units
+(`Service::video`) and stereo PCM (`Service::pcm`). `Service::changes` ticks on pairing prompts,
+session changes and trust changes. The Swift Mac host uses the same service through the C ABI in
+`desktop_ffi.rs` (feature `desktop-ffi`). `Config` sets the ports, limits, codecs, mDNS service type
+and TXT records, so other hosts (xv) can run beside `streetlight-host`. Session file transfer is
+Linux and macOS only; elsewhere it is not offered.

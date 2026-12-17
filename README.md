@@ -1,526 +1,325 @@
+<div align="center">
+
+<img src="clients/ios/Streetlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png" alt="Streetlight icon: an amber street lamp shining inside a monitor" width="128" height="128">
+
 # Streetlight
 
-Low-latency game and desktop streaming from a Linux PC running **KDE Plasma on
-Wayland** with an **AMD GPU**, to a **Raspberry Pi 5**, **iPad**, or **Mac**. Think
-Moonlight/Sunshine, rebuilt around what KWin, PipeWire, VA-API and each client's
-hardware decoder can do natively, with zero copies on the host and direct scan-out
-on the client.
+**Low-latency desktop and game streaming, on a monitor made for your device.**<br>
+A Linux PC or a Mac shares its screen. A Raspberry Pi, an iPad, a phone or another computer shows it.
 
-```
-host   KWin virtual monitor (the client's exact size) → PipeWire DMA-BUF → VA-API VPP
-       → HEVC/AV1 on VCN → one Reed-Solomon block per frame → AES-GCM → GSO UDP
-       uinput ← QUIC (input, control, PIN pairing) · Opus 5 ms audio · web UI on 127.0.0.1:47990
-pi 5   UDP → client-core → V4L2 request HEVC → DRM-PRIME dmabuf → GTK4 GraphicsOffload (scan-out)
-ipad   UDP → client-core (Rust, C ABI) → AVSampleBufferDisplayLayer, shown on arrival
-mac    UDP → client-core (Rust, C ABI) → native macOS viewer with stereo audio
-```
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](#license)
+[![Rust](https://img.shields.io/badge/Rust-2024%20edition-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Hosts](https://img.shields.io/badge/hosts-KDE%20Plasma%206%20%C2%B7%20macOS-2b2d33?style=flat-square&logo=kdeplasma&logoColor=white)](#what-works-where)
+[![Viewers](https://img.shields.io/badge/viewers-Linux%20%C2%B7%20Pi%205%20%C2%B7%20iOS%20%C2%B7%20macOS%20%C2%B7%20Android-2b2d33?style=flat-square)](#what-works-where)
+[![Video](https://img.shields.io/badge/video-HEVC%20%C2%B7%20AV1%20%C2%B7%20H.264-f59e0b?style=flat-square)](ARCHITECTURE.md#encoding)
+[![Transport](https://img.shields.io/badge/transport-UDP%20%2B%20QUIC-f59e0b?style=flat-square)](ARCHITECTURE.md#udp-for-video)
+[![Status](https://img.shields.io/badge/status-early%20development-e6a700?style=flat-square)](#status)
 
-Virtual-display mode gives a stream **its own virtual monitor** at the client's
-native resolution, refresh rate and scale. An iPad gets a real 2732×2048 desktop
-at 2× and a 4K TV gets 3840×2160 without affecting the PC's physical monitors.
-The desktop viewers can mirror one existing host display or show all shareable
-monitors. The Mac viewer starts with one display by default. See
-[desktop displays and viewer controls](docs/DESKTOP-DISPLAYS.md) for the Linux
-Wayland portal option, controls, and tested combinations.
+[Why](#why) ·
+[What works where](#what-works-where) ·
+[Measurements](#measurements) ·
+[Quick start](#quick-start) ·
+[Usage](#usage) ·
+[How it works](#how-it-works) ·
+[Security](#security) ·
+[Status](#status) ·
+[Architecture](ARCHITECTURE.md)
 
----
-
-## Contents
-
-- [What it does](#what-it-does)
-- [Measured results](#measured-results)
-- [Tech stack](#tech-stack)
-- [How Streetlight uses KWin](#how-streetlight-uses-kwin)
-- [The pipeline, and how each stage is kept fast](#the-pipeline-and-how-each-stage-is-kept-fast)
-- [Wire protocol](#wire-protocol)
-- [Security](#security)
-- [Host setup (the PC)](#host-setup-the-pc)
-- [Raspberry Pi 5 client](#raspberry-pi-5-client)
-- [iPad client](#ipad-client)
-- [Android development](clients/android/README.md)
-- [macOS viewer](#macos-viewer)
-- [Apps, games and Steam](#apps-games-and-steam)
-- [Testing](#testing)
-- [Status and limitations](#status-and-limitations)
-- [Repository layout](#repository-layout)
-- [License](#license)
+</div>
 
 ---
 
-## What it does
+Streetlight streams a desktop or a game from one computer to another screen on your network. The host needs no
+account and no cloud service. You pair a device once with a four-digit PIN.
 
-- **Desktop and games.** The host's app list has a **Desktop** entry (your whole
-  Plasma session on the new monitor) and any number of commands, such as Steam Big
-  Picture. Launches are tracked per stream, with a stop-or-leave policy for when the
-  client disconnects.
-- **Native-size virtual monitors.** KWin creates a real output at exactly the
-  client's resolution, refresh and scale for the length of the stream; windows can be
-  placed on it like on any monitor.
-- **Input as if you were there.** Keyboard, mouse (absolute, or 1:1 relative with
-  pointer lock), scroll, multitouch and game controllers arrive as real Linux input
-  devices (`uinput`), so games and Steam see a real gamepad.
-- **Audio.** The desktop's audio, captured from PipeWire and sent as 5 ms Opus.
-- **Pairing.** A 4-digit PIN shown on the client and approved on the host (web UI
-  or CLI), turned into pinned certificates on both sides with SPAKE2.
-- **Discovery.** mDNS (`_streetlight._udp`), or an address typed in.
-- **Recovery.** Forward error correction rebuilds frames from partial packets;
-  anything worse costs one IDR, and adaptive bitrate backs off under sustained loss.
-- **Native Apple viewers.** SwiftUI handles connections and sessions on iPhone,
-  iPad, and Mac. The Linux/Pi viewer uses a WebKitGTK UI with native video.
+## Why
 
-## Measured results
+Most streaming hosts send a picture of a monitor you already have. On an iPad or a TV it has the wrong shape, so it
+is scaled or gets black bars, and changing that means changing your PC's own monitor.
 
-All on the dev PC (KDE Plasma 6.8, Wayland, Radeon RX 9070 XT, CachyOS) unless
-noted. Methods and raw numbers: [docs/TESTING.md](docs/TESTING.md),
-[docs/PI.md](docs/PI.md), [docs/P2.md](docs/P2.md).
+Streetlight does it the other way round:
+
+- **A monitor for each stream.** KDE creates a real monitor with the viewer's own resolution and scale. A 4K TV on a
+  Raspberry Pi gets 3840×2160, whatever your PC has. Your own monitors keep their settings. The Linux, Pi and Mac
+  viewers can do this. The phone and tablet viewers show an existing monitor for now.
+- **Frames stay on the GPU.** On KDE, capture, colour conversion and encoding use the same GPU memory. On a
+  Raspberry Pi 5, the display hardware shows the decoded frame directly.
+- **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
+- **Real input devices.** Keyboard, mouse, touch and controllers arrive as Linux devices, so Steam sees a gamepad.
+- **Native viewers.** SwiftUI on Apple devices, Compose on Android and GTK on Linux, around one shared Rust core.
+
+**When to use something else.** [Sunshine](https://github.com/LizardByte/Sunshine) with
+[Moonlight](https://moonlight-stream.org) supports Windows hosts, NVIDIA cards and many more devices.
+[RustDesk](https://rustdesk.com) reaches computers over the internet. Streetlight does none of these yet.
+
+## What works where
+
+### Hosts
+
+| Host | Shares | Needs |
+|---|---|---|
+| **KDE Plasma 6, Wayland** | New monitors, existing monitors, apps and games, with sound and all input | An AMD GPU with VA-API |
+| **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
+| Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
+
+### Viewers
+
+| | Linux, Pi 5 | iPhone, iPad | Mac | Android |
+|---|:---:|:---:|:---:|:---:|
+| Video codecs | HEVC, AV1\*, H.264\* | H.264, HEVC | H.264, HEVC | H.264, HEVC |
+| Own monitor, from a KDE host | ✅ | ➖ | ✅ | ➖ |
+| Sound | ✅ | ✅ | ✅ | ✅ |
+| Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
+| Touch | ➖ | ✅ | ➖ | ✅ |
+| Controllers, with rumble† | ✅ | ✅ | ➖ | ➖ |
+| Start apps and games | ✅ | ➖ | ➖ | ➖ |
+| Text clipboard, chat | ➖ | ✅ | ➖ | ✅ |
+| Files | ➖ | ✅ | ➖ | ➖ |
+
+\* Not on the Pi, which has a hardware decoder for HEVC only.<br>
+† Rumble is tested with virtual controllers only.
+
+A Windows viewer is [planned](backlog-windows.md).
+
+## Measurements
+
+The host is a KDE Plasma PC with a Radeon RX 9070 XT. [docs/TESTING.md](docs/TESTING.md) has the methods and all the
+numbers.
 
 | What | Result |
 |---|---|
-| Host capture → GPU import → colour convert → HEVC encode, 1080p60 | **~3.4 ms** per frame |
-| End to end over loopback, 1440p60 at 80 Mbit/s | 0 loss, **~2–6 ms** capture → received |
-| 2 % random packet loss, 1080p60 at 30 Mbit/s | **0 frames lost**, 529 rebuilt by FEC, 0 decode errors |
-| 10 % random loss | 23 of 870 frames lost, recovered by IDR in **≤ 15.07 ms** |
-| Burst loss (20-packet bursts) | longest delivery gap 349.98 ms, 0 decode errors |
-| Reordering | 0 lost (2 ms reordering tolerance) |
-| Pi 5, 1080p60 HEVC decode | p95 **3.1 ms**; capture → on screen p95 23.4 ms |
-| Pi 5, 4K60 at 80 Mbit/s, 30-minute soak with audio | 107,610 frames decoded, **0 lost, 0 decode errors, 0 audio underruns**; **9.43 %** of one CPU core; 51.25 °C, no throttling |
-| iPad Air 13-inch (M2), 2732×2048 HEVC at 60 fps over Wi-Fi | ~5–7 ms RTT; 16,543 frames with 0 frames lost and 0 decode errors |
+| Capture, convert and encode, 1080p60 HEVC | **about 3.4 ms** per frame |
+| 2% random packet loss, 1080p60 at 30 Mbit/s | **0 frames lost**, 529 rebuilt |
+| 10% random packet loss | 23 of 893 frames lost, and back in 15 ms or less |
+| Bursts of 20 lost packets | 363 frames lost, longest gap 350 ms |
+| Pi 5, 1080p60, from capture to screen | 23.4 ms (p95) |
+| Pi 5, 4K60 at 80 Mbit/s for 30 minutes | 107,610 frames, **0 lost**, 9.4% of one CPU core |
+| Samsung tablet, 1080p60 HEVC for 30 minutes | 107,536 frames shown, 59.7 fps, 0 decoder errors (test pattern) |
+| iPad Air (M2), 2732×2048 at 60 fps over Wi-Fi | 16,543 frames, 0 lost, 0 decoder errors (in a media app built on `client-core`) |
 
-Not met yet: the Pi's 4K decode p95 is 10.5–11 ms against an 8 ms target.
+**What is not good enough yet.** 4K decoding on the Pi takes 10.5–11 ms (p95), and the target is 8 ms. From capture to
+screen, 4K60 on the Pi takes 39.5 ms (p95). Bursts of lost packets still show.
 
-## Tech stack
+## Quick start
 
-| Layer | Technology |
-|---|---|
-| Language | **Rust** (edition 2024) for the host, the protocol and both clients' cores; **Swift** for the iPad's native layer; one HTML/JS file per UI |
-| Compositor | **KWin** (KDE Plasma 6, Wayland): `zkde_screencast_unstable_v1` virtual outputs, `xdg-output` layout, `kscreen-doctor` placement, window rules |
-| Capture | **PipeWire** screencast node, DMA-BUF buffers with explicit DRM format modifiers, `SPA_META_Header` timestamps, `SPA_META_Cursor` |
-| GPU | **VA-API** (Mesa radeonsi): DMA-BUF import as `DRM_PRIME_2` surfaces, VPP for BGRx → NV12/P010 and BT.709/BT.2020 |
-| Encode | **FFmpeg** `hevc_vaapi` / `av1_vaapi` / `h264_vaapi` on AMD **VCN**, via `ffmpeg-sys-next` |
-| Audio | PipeWire sink monitor → **Opus** (48 kHz stereo, 5 ms frames, low-delay mode); PLC on the Linux client |
-| FEC | **`reed-solomon-simd`** (O(n log n) Reed-Solomon, SIMD), one block per frame |
-| Encryption | **AES-128-GCM** per packet (`ring`), the header as associated data |
-| Media transport | Raw UDP with **GSO** batching (`quinn-udp`) and optional pacing |
-| Control | **QUIC** (`quinn`, `rustls` with `ring`), mutual TLS with pinned self-signed certificates (`rcgen`); `postcard` messages |
-| Pairing | **SPAKE2** (`spake2`) over the PIN, binding both certificate fingerprints |
-| Input | **`uinput`** virtual keyboard, mouse, absolute pointer, multitouch and gamepads (`evdev`) |
-| Host web UI | `axum` on `127.0.0.1:47990`, Host/Origin checks and a process token |
-| Discovery | `mdns-sd`; NWBrowser (Bonjour) on iOS |
-| Pi client | FFmpeg **V4L2 request** HEVC hwaccel → DRM-PRIME (NV12 SAND128) → **GTK 4** `GdkDmabufTexture` under **`GtkGraphicsOffload`** (direct scan-out); **WebKitGTK 6** UI; ALSA/PipeWire audio |
-| Desktop Linux client | VA-API decode → `av_hwframe_map` → DRM-PRIME, same GTK path; Wayland pointer constraints for pointer lock |
-| iPhone/iPad viewer | **SwiftUI**, `client-core` through its C ABI, and **`AVSampleBufferDisplayLayer`** for H.264 SDR in the initial view-only build |
+There are no ready-made packages yet, so you build from source with a current stable Rust.
 
-## How Streetlight uses KWin
-
-KWin is not just "the thing being captured"; Streetlight leans on several of its
-interfaces to make a stream feel like a monitor plugged into the PC.
-
-### A real monitor per stream
-
-The host asks KWin for a **virtual output** through KDE's private screencast protocol,
-`zkde_screencast_unstable_v1.stream_virtual_output_with_description(stream, name,
-description, width, height, scale, pointer)` (the XML is in
-[`crates/host/protocols`](crates/host/protocols)). KWin creates a real output,
-`Virtual-<name>`, at the requested logical size and scale, adds it to the desktop
-like a new monitor, and hands back a **PipeWire node** that streams exactly that
-output. When the stream ends, the output goes away.
-
-- The size is the client's own: `width × height` physical pixels at `scale`
-  (an iPad asks for 2732×2048 at 2.0, so the desktop lays out at 1366×1024 and
-  renders at full resolution). The host never scales video, and the client shows it
-  pixel for pixel.
-- The name is derived from the client certificate's fingerprint plus its display
-  name (`streetlight-921c132be80b-mpimconiPad`), so it's stable per device. Window
-  rules and KScreen's saved layout can refer to it, and two iPads don't collide.
-- Without a virtual output (`virtual_display: false`), the host mirrors an existing
-  output with `stream_output` instead.
-
-### Keeping the monitor where it belongs
-
-A new output isn't fully under the host's control after it appears:
-
-- **Placement.** KWin may place the new output on top of an existing one. On the
-  dev PC it landed at 2560,0, exactly over HDMI-A-1, so a game full screen on HDMI
-  filled only part of the stream.
-- **Scale.** KScreen applies its own configuration to an output it hasn't seen
-  before; it reset the iPad's scale-2 output to scale 1 a moment after it appeared.
-
-So once the output is up, the host reads every output's logical position and size
-through **`xdg-output`**, and if the stream's output overlaps another or isn't at the
-requested logical size, it runs **`kscreen-doctor
-output.<name>.position.X,Y output.<name>.scale.S`**, putting it to the right of all
-the others. KScreen then remembers that for the output's name, so the next stream from
-the same device starts right. ([`capture/layout.rs`](crates/host/src/capture/layout.rs):
-`arrange`, retried up to five times per stream.)
-
-### Absolute input across the whole desktop
-
-KWin maps an absolute pointer device (the host's `uinput` tablet and touchscreen)
-across the **bounding box of all outputs**, not onto one monitor. A client's touch at
-(x, y) on its screen is therefore first placed on the stream's output and then
-re-expressed over the whole desktop's bounding box, from the same `xdg-output` layout
-([`AbsMap`](crates/host/src/capture/layout.rs)). Because the layout can change after
-the stream starts (the KScreen reset above, or you rearranging monitors), the host
-**re-reads it every second for as long as the stream lasts** and remaps when the
-output moves or resizes (`follow_layout` in [`server.rs`](crates/host/src/server.rs)).
-Relative mouse motion bypasses all of this and goes to KWin 1:1, unaccelerated.
-
-### Apps on the stream's monitor
-
-An app launched for a stream gets `STREETLIGHT_OUTPUT` (the exact KWin connector
-name, `Virtual-…`), `STREETLIGHT_WIDTH` and `STREETLIGHT_HEIGHT` in its environment.
-KWin opens a new window on the active screen, which at the start of a stream is the
-PC's own, so Steam Big Picture appeared on the main monitor. While a stream runs an
-app, the host loads a small **KWin script** (through KWin's scripting D-Bus API) that
-sends every new normal window to the stream's output, keeps it full screen if it was,
-and brings it back if a game goes full screen on another monitor
-([`placement.rs`](crates/host/src/placement.rs)). Only windows that open during the
-stream are moved; the script is unloaded when the stream ends. Desktop streams load
-nothing, and the host never edits your Plasma window rules.
-
-### The cursor
-
-PipeWire's `SPA_META_Cursor` metadata gives the cursor's bitmap and position
-separately from the frame. Clients that can draw their own cursor get it as a
-reliable QUIC stream (shapes) plus small datagrams (positions), so the pointer moves
-at display rate without waiting for a video frame; others get the cursor embedded in
-the picture.
-
-### HDR
-
-A guarded 10-bit path exists (BT.2020 PQ capture negotiation, P010 conversion, HEVC
-Main10 with mastering-display SEI). The KWin this was built against rejects the
-10-bit capture formats, so HDR is off by default and refused when unsupported.
-
-## The pipeline, and how each stage is kept fast
-
-The principle throughout: **no frame touches the CPU on either end**, every stage
-works on one frame at a time with nothing queued behind it, and recovery from loss
-is cheap enough that the stream never has to wait for a retransmission.
-
-### 1. Capture: KWin → PipeWire, zero copy
-
-- The PipeWire stream negotiates **DMA-BUF** buffers only (`SPA_DATA_DmaBuf`), with
-  the **DRM format modifiers** the GPU can import (tiling and compression layouts),
-  so KWin hands over the GPU buffer it composited into. There is no `glReadPixels`,
-  no shared-memory fallback and no CPU copy.
-- Frames carry **PipeWire header timestamps**, which the latency stats use instead of
-  "when the host noticed".
-- Capture is paced by the virtual output's own refresh at the client's rate, so the
-  host encodes exactly the frames the client can show.
-
-### 2. GPU colour conversion: VA-API VPP
-
-- Each DMA-BUF is **imported into VA-API** as a `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`
-  surface with its modifier: still the same memory, now usable by the encoder.
-- **VPP** (the GPU's video processor) converts BGRx to NV12 (or P010 for HDR) with the
-  right matrix and range in one GPU pass. Imports are cached per buffer, so a
-  steady stream re-imports nothing.
-
-### 3. Encode: VCN with nothing in the way
-
-FFmpeg's VA-API encoders drive the GPU's fixed-function **VCN** encoder, configured for
-latency rather than compression:
-
-| Setting | Why |
-|---|---|
-| `max_b_frames = 0`, `b_depth = 1` | B-frames need future frames, which means waiting |
-| `AV_CODEC_FLAG_LOW_DELAY`, closed GOP | the encoder emits each frame as soon as it's coded |
-| `gop_size` effectively infinite | no periodic keyframes: an IDR only when a client asks (startup or unrecoverable loss), so bitrate never spikes on a timer |
-| `async_depth = 1` | one frame in flight in the encoder, not a queue of them |
-| CBR/VBR rate control, AUDs off | steady packet sizes and no wasted bytes |
-
-**Adaptive bitrate** watches the client's feedback and treats its two signals
-differently. **Loss** (lost frames, IDR requests, more than 2 % of frames rebuilt by
-FEC) for two seconds cuts 15 %, down to a fifth of the client's request. **Queueing
-delay** (RTT at least double the last 10–20 s's lowest *and* 15 ms above it) for three
-seconds cuts only 10 %, never below half the request, because Wi-Fi RTT wanders
-between 5 and 15 ms with no congestion at all. Three clean seconds raise it 10 % at a
-time, up to the request. Changing bitrate **reopens only the codec context**; capture, the
-VPP pipeline and the cached imports stay up, so an adjustment costs one fresh
-reference chain, not a pipeline restart. **Auto codec** picks AV1 → HEVC → H.264 from
-what the host's VA driver and the client's decoder both support (the Pi says HEVC).
-
-### 4. Transport: one Reed-Solomon block per frame
-
-Video goes over **raw UDP**, not TCP or QUIC streams, because waiting for a lost
-packet stalls every frame behind it (head-of-line blocking) and congestion windows
-slow down exactly when you need throughput.
-
-- Each encoded frame is cut into equal **shards**, and `fec_percent` **parity shards**
-  are added with `reed-solomon-simd` (SIMD, O(n log n), fast enough for 4K I-frames).
-  The client rebuilds the frame from **any** `data_shards` of them, so a few lost
-  packets cost nothing.
-- Each shard is encrypted with **AES-128-GCM**, with the packet header as associated
-  data and a nonce made of stream, frame and shard numbers, so tampering or replay
-  is rejected per packet.
-- Packets are sent with **UDP GSO**: up to 64 equal-sized datagrams handed to the
-  kernel in one `sendmsg`, which segments them, so a 4K frame is a handful of
-  syscalls instead of hundreds.
-- **Pacing** spreads a frame's packets over part of the frame interval. On Wi-Fi a
-  burst of a large I-frame overflows the access point's queues; pacing at ~2–4× the
-  bitrate (e.g. 600 Mbit/s on Wi-Fi 6) avoids that, while wired clients can turn it off.
-- If a frame can't be rebuilt, the client keeps showing the last good picture and
-  asks for an IDR over QUIC; a 2 ms reordering window avoids treating late packets as
-  lost.
-
-### 5. Control, feedback and input: QUIC
-
-- **QUIC** (`quinn`) carries pairing, the app list, start/stop and reliable ordered
-  input on a dedicated stream, plus **datagrams** for frequent, loss-tolerant
-  traffic (feedback, cursor positions). QUIC's own RTT estimate feeds adaptive bitrate.
-- Input is accepted only from the stream's owner, and injected through **`uinput`**:
-  separate virtual devices for keyboard, relative mouse, absolute pointer, multitouch
-  (`INPUT_PROP_DIRECT`) and one gamepad per controller, created and removed as pads
-  connect.
-
-### 6. Audio: 5 ms Opus
-
-The PipeWire sink monitor is encoded as **Opus at 48 kHz with 5 ms frames** in
-low-delay mode (~5 ms algorithmic delay), sent over the same media socket. The Linux
-client conceals a missing packet with Opus PLC; queues on both clients are bounded and
-drop rather than build latency.
-
-### 7. Decode and present: straight to the screen
-
-- **Pi 5.** Its only video decoder is the HEVC block, used through FFmpeg's **V4L2
-  request** hwaccel. Decoded frames come out as **DRM-PRIME** buffers (NV12 in
-  Broadcom's SAND128 column layout) and are wrapped as a `GdkDmabufTexture` under a
-  **`GtkGraphicsOffload`**, so the compositor (Cage) puts them on a hardware plane and
-  **scans them out directly**: no GPU composition, no copy. That's why a 4K60 stream
-  costs under a tenth of one CPU core.
-- **Desktop Linux.** VA-API decode, `av_hwframe_map` to DRM-PRIME, the same GTK path.
-- **iPad.** Annex-B access units become `CMSampleBuffer`s on an
-  **`AVSampleBufferDisplayLayer`**, which decodes on the hardware HEVC/H.264 decoder,
-  with `kCMSampleAttachmentKey_DisplayImmediately`, so frames are shown on arrival
-  instead of being scheduled by timestamp.
-- The webview UI sits on top only when it's needed; during a stream it's hidden, and
-  the native video layer is the only thing on screen.
-
-### Latency budget (4K60 on a LAN)
-
-| Stage | Target | Measured |
-|---|---|---|
-| Capture (KWin → PipeWire) | ≤ 1 ms after compositor commit | |
-| VPP + VCN encode | 2–4 ms | ~3.4 ms at 1080p60, import + convert + encode |
-| Packetise + FEC + encrypt | < 0.5 ms | |
-| Network | < 1 ms wired (+ pacing) | 2–6 ms capture → received, loopback 1440p60 |
-| Decode | 3–6 ms | Pi 1080p 3.1 ms p95; Pi 4K 10.5–11 ms p95 |
-| Present | ≤ 1 vblank | direct scan-out on the Pi |
-
-## Wire protocol
-
-Desktop builds negotiate QUIC ALPN `streetlight/4` for access metadata and fall back to `streetlight/3` for older viewers or hosts.
-
-| Port | Protocol | Use |
-|---|---|---|
-| 47800 | UDP (QUIC) | control, input, feedback, cursor shapes and positions |
-| 47801 | UDP | video and audio media |
-| 47990 | TCP (HTTP, loopback only) | host web UI |
-| 5353 | mDNS | `_streetlight._udp.local` |
-
-Media packet (UDP, little endian):
-
-```
- 0  u8   magic/version (0x5A)
- 1  u8   stream        0 = video, 1 = audio, 2 = probe
- 2  u16  shard_index
- 4  u32  frame_number  (video frame / audio packet sequence)
- 8  u16  data_shards
-10  u16  parity_shards
-12  u32  frame_bytes   (payload length before padding)
-16  u32  capture_us    (host monotonic µs, low 32 bits)
-20  u16  shard_bytes
-22  u8   flags         bit 0 keyframe, bit 1 end of stream
-23  u8   reserved
-24  ..   AES-128-GCM(shard) || 16-byte tag   AAD = header, nonce = stream|frame|shard
-```
-
-Session: discover → QUIC with the client certificate → (first time) SPAKE2 pairing on
-the PIN → `Hello{caps}` → `Start{display, codec, bitrate, fec, pacing, app}` → the host
-creates the virtual output and replies with the codec, size, key and token → the
-client sends a UDP probe with the token so the host learns its media address → media
-flows; feedback and IDR requests go back over QUIC. Details:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Security
-
-- **Mutual TLS** on every connection with self-signed certificates, **pinned** on
-  both sides after pairing; an unpaired client can only pair.
-- **Pairing** is SPAKE2 over a 4-digit PIN shown on the client and typed on the host;
-  it binds both certificate fingerprints, so a man in the middle can't pair. Concurrent
-  pairings are refused and attempts are rate-limited per IP.
-- **Media** is encrypted and authenticated per packet with a key sent over the QUIC
-  channel for each stream; a media address is only learned from a probe carrying the
-  stream's token.
-- **The host web UI** listens on loopback only, checks `Host` and `Origin`, and needs
-  a per-process token (in the page, and in `$XDG_RUNTIME_DIR/streetlight/token`,
-  mode 0600); changes to app commands need confirmation.
-- Only the stream's owner can send input; a second client gets `host busy`.
-
-## Host setup (the PC)
-
-Requirements: KDE Plasma 6 on Wayland, an AMD GPU with VA-API (Mesa radeonsi),
-PipeWire, FFmpeg development headers, Rust.
+**On the KDE PC**, with the development packages for FFmpeg, PipeWire and VA-API:
 
 ```bash
-cargo install --path crates/host            # → ~/.cargo/bin/streetlight-host
-streetlight-host                            # run in a terminal, or as a user service:
-
-cp packaging/streetlight-host.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now streetlight-host
+git clone https://github.com/s4njee/streetlight.git && cd streetlight
 ```
 
-- Open <http://127.0.0.1:47990> to approve pairings, unpair devices, and edit apps and
-  limits. `streetlight-host pair 1234` approves a pending pairing from a terminal in the
-  same session (both need `XDG_RUNTIME_DIR`).
-- `streetlight-host capture-test 5 out.hevc 2560x1440` checks capture and encode with no
-  client.
-- The host needs write access to `/dev/uinput`: an ACL, or install
-  `packaging/60-streetlight-uinput.rules`.
-- Firewall: allow UDP 47800–47801 and mDNS (UDP 5353) from your LAN.
-- Settings live in `~/.config/streetlight/` (`settings.json`, `clients.json`, the host
-  certificate).
+```bash
+cargo install --path crates/host && streetlight-host
+```
 
-## Raspberry Pi 5 client
+**On the Pi or a Linux PC**, from a checkout there ([packages for the Pi](#raspberry-pi-5)):
 
-Raspberry Pi OS Trixie (64-bit), desktop image:
+```bash
+cargo install --path crates/client-linux --features webview && streetlight-client
+```
+
+Choose the host and note the PIN. Then approve it on the host, at <http://127.0.0.1:47990> or in a terminal:
+
+```bash
+streetlight-host pair 1234
+```
+
+Pick **Desktop**, and your PC has one more monitor. Press **Ctrl+Alt+Shift+Q** to leave.
+
+## Installation
+
+### The KDE host
+
+1. **Allow virtual input devices.** The host needs to write to `/dev/uinput`:
+
+   ```bash
+   sudo cp packaging/60-streetlight-uinput.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+   ```
+
+2. **Open the firewall** on your local network for UDP 47800, 47801 and 5353. The web page on port 47990 is only for
+   the PC itself.
+
+3. **Start it with your session**, if you like:
+
+   ```bash
+   mkdir -p ~/.config/systemd/user && cp packaging/streetlight-host.service ~/.config/systemd/user/
+   ```
+
+   ```bash
+   systemctl --user daemon-reload && systemctl --user enable --now streetlight-host
+   ```
+
+Settings, paired devices and the host's certificate are in `~/.config/streetlight/`. To test capture and encoding
+without a viewer, run `streetlight-host capture-test 5 out.hevc 2560x1440`.
+
+### Raspberry Pi 5
+
+On 64-bit Raspberry Pi OS Trixie with a desktop:
 
 ```bash
 sudo apt install build-essential clang libclang-dev cmake ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev \
     libavcodec-dev libavutil-dev libopus-dev libasound2-dev libudev-dev pipewire-alsa
-curl https://sh.rustup.rs -sSf | sh
-cargo install --path crates/client-linux --features webview
-streetlight-client                 # webview UI: discover → pair → pick an app
-streetlight-client 192.168.1.20    # or connect straight away (Ctrl+Alt+Shift+Q to leave)
 ```
 
-- The Pi's only hardware video decoder is HEVC, exposed by Raspberry Pi's FFmpeg as a
-  DRM-PRIME hwaccel; keep its `--enable-v4l2-request` build. Frames stay in GPU memory
-  all the way to GTK's offloaded subsurface. If GTK can't import the SAND128 buffers, the
-  client logs `dmabuf texture import failed`; the tested Cage stack scans NV12 out
-  directly, other compositors still need checking.
-- DRM devices are found through `/dev/dri/by-path` and sysfs, preferring the `vc4-drm`
-  display card (often `card1`); override with `SL_DRM_DEVICE` or `SL_VAAPI_DEVICE`.
-- `--decode-only --seconds 15 --latency --report json` checks decoding without a window
-  or audio; `--no-audio` turns audio off in GUI diagnostics.
-- On GTK < 4.20 the client negotiates an explicit BT.601/full-range stream matching the
-  tested Cage NV12 plane. See [docs/PI.md](docs/PI.md).
-- `scripts/install-client.sh` installs the client and a desktop launcher under
-  `~/.local`, plus an optional (not enabled) systemd user service. For a Pi OS Lite
-  kiosk, run `cage -s -- ~/.local/bin/streetlight-client` on the graphical seat.
+Keep Raspberry Pi's own FFmpeg, which contains the hardware decoder. After `cargo build --release -p streetlight-client
+--features webview`, `scripts/install-client.sh` adds a desktop launcher. For a Pi that only streams, run
+`cage -s -- ~/.local/bin/streetlight-client`. [docs/PI.md](docs/PI.md) has the details.
 
-## iPad client
+### iPhone, iPad, Mac and Android
 
-Two ways to use an iPad:
+| Viewer | Build | Guide |
+|---|---|---|
+| **Mac**, viewer and host | `bash clients/macos/build.sh`, then open `clients/macos/build/Streetlight.app` | [clients/macos](clients/macos/README.md) |
+| **iPhone and iPad**, iOS 17 or newer | Xcode and XcodeGen, with your own signing | [clients/ios](clients/ios/README.md) |
+| **Android** 10 or newer, arm64 | `./gradlew :app:assembleDebug` in `clients/android` | [clients/android](clients/android/README.md) |
 
-- **mpimc's Stream tab** (a media center app for iOS and Android) links `client-core`
-  and ships a native player ported from `clients/ios`. This is the path that has been
-  run on an iPad Air 13-inch (M2): pairing, Desktop at 2732×2048/60, touch, and
-  full-screen games.
-- **The standalone iPhone and iPad viewer** connects directly to a desktop,
-  pairs with a PIN, saves verified hosts, and mirrors one display in H.264 SDR.
-  It is video-only while the native foundation is being verified. See the
-  [Apple build and test guide](clients/ios/README.md) for the Mac toolchain,
-  device signing, and test instructions.
+## Usage
 
-## macOS viewer
-
-The native app can view a KDE host or share one display from a signed-in Mac.
-On a Mac with macOS 14 SDK support or newer, Xcode command-line
-tools, and Rust, run these commands from the checkout:
+### The Linux viewer
 
 ```bash
-bash clients/macos/build.sh
-open clients/macos/build/Streetlight.app
+streetlight-client                                     # find a host, pair, pick an app
+streetlight-client 192.168.1.20                        # connect to an address
+streetlight-client 192.168.1.20 --list-displays        # what the host can share
+streetlight-client 192.168.1.20 --display all          # every monitor in one picture
+streetlight-client 192.168.1.20 --mirror --windowed    # the host's own monitor, in a window
+streetlight-client 192.168.1.20 --codec auto           # the best codec that both sides support
 ```
 
-Choose a discovered computer or type its address, then click **Connect**. On the
-first connection, enter the Mac's PIN in the Linux host's local web page or with
-`streetlight-host pair <PIN>`. The viewer opens in view-only mode. To interact,
-click **Take control**, then click inside the picture. Press **Esc** or leave the
-viewer window to release keyboard and mouse input. Use [the Mac client notes](clients/macos/README.md)
-for development checks and the current test coverage. To host, choose **Share this Mac** and approve the local screen-recording permission. Linux can connect with `streetlight-client <mac-address> --mirror --codec h264 --windowed`. See [desktop access](docs/DESKTOP-ACCESS.md) for pairing, permissions and reconnect behavior.
+| Keys | |
+|---|---|
+| **F11** | Full screen |
+| **Ctrl+Alt+Shift+M** | Lock the mouse to the stream, for games |
+| **Ctrl+Alt+Shift+V** | The stream menu |
+| **Ctrl+Alt+Shift+Q** | Leave |
 
-## Apps, games and Steam
+The phone, tablet and Mac viewers start **view-only**. Choose **Take control** to use the host.
 
-The host's app list (web UI) has entries with an id, a label, a shell command and a
-`stop_on_disconnect` policy; Desktop has no command. Each launch gets its own process
-group: with `stop_on_disconnect: true` it's sent TERM when the stream ends, then KILL
-after 500 ms; with `false` (the default) it's left running. Details:
-[docs/APPS.md](docs/APPS.md).
+### Games and Steam
 
-**Steam Big Picture:** pick it from the client's app list (`steam
-steam://open/bigpicture`, `stop_on_disconnect: false` for a shared Steam instance). The
-host's placement script puts the Big Picture window, and the games launched from it,
-on the stream's monitor. A Big Picture window that was already open before the stream
-stays where it is; close it first. If you'd rather pin placement yourself, a KWin
-window rule on the stream's output still works (the output's name, in `/api/status` as
-`output_name`, is stable per device).
+Add apps on the host's web page. Each has a name and a shell command, and can stop when the stream ends. Steam Big
+Picture is there from the start. Its window and the games you start from it open on the stream's monitor. Close Big
+Picture on the PC first, because a window that is already open stays where it is.
+
+A game can also run inside [gamescope](docs/GAMESCOPE.md), away from the PC's monitors. Steam itself must not be
+running on the PC for this yet. [docs/APPS.md](docs/APPS.md) has the settings.
+
+### On Wi-Fi
+
+The host lowers the bitrate when the network slows down and raises it again afterwards. If the picture still breaks
+up, choose your kind of Wi-Fi under **Packet pacing** in the Linux viewer's settings.
+
+### Away from home
+
+Streetlight does not open ports or cross routers. Use a VPN such as WireGuard or Tailscale, and connect to the
+host's address there.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["KWin makes<br/>a monitor"] --> B["GPU converts<br/>and encodes"] --> C["Add repair data,<br/>encrypt"]
+    C ==>|"UDP"| D["Decrypt,<br/>repair"] --> E["Hardware<br/>decoder"] --> F["Screen"]
+    G["Your keyboard, mouse,<br/>touch, controllers"] -->|"QUIC"| H["Virtual devices<br/>on the host"]
+```
+
+1. **A monitor appears.** The host asks KWin for an output of the viewer's size and places it beside the others.
+2. **The GPU does the work.** PipeWire hands over each frame as GPU memory. VA-API converts and encodes it.
+3. **Each frame travels alone.** It is cut into packets with repair data, encrypted and sent over UDP. No frame waits
+   for another.
+4. **The viewer repairs and decodes.** If too much is missing, it keeps the last picture and asks for a fresh one.
+5. **Input goes the other way** over QUIC, and becomes virtual Linux devices.
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains why it is built this way, and what each choice costs.
+[docs/PROTOCOL.md](docs/PROTOCOL.md) describes the packets and messages.
+
+## Security
+
+- **Both sides prove who they are.** Each machine has its own certificate, and the other side remembers it when you
+  pair. A host that shows up with a different one is blocked.
+- **The PIN cannot be guessed offline.** Each attempt allows one guess, and a person has to enter the PIN at the host.
+- **Everything you see, hear and type is encrypted**, with TLS 1.3 over QUIC and AES-128-GCM for video and audio.
+- **You decide what a device may do.** Viewing, control, audio, clipboard, chat and files are separate rights.
+
+> [!IMPORTANT]
+> On the KDE host, a device that you approve and remember can **see, hear and control** your desktop from then on. You
+> can take rights away on the host's web page. Clear **Remember device** to let someone only watch, once.
+
+Nobody outside the project has reviewed the security. [What it does not protect](ARCHITECTURE.md#what-it-does-not-protect)
+lists the known gaps.
+
+## Status
+
+Streetlight is at version 0.1.0. It is tested on a small set of hardware, so expect rough edges on anything else.
+
+| Part | State |
+|---|---|
+| KDE host, video, sound and recovery from loss | Working |
+| Linux viewer | Working |
+| Raspberry Pi 5 viewer | Working. Checked for 30 minutes at 4K60 |
+| iPhone and iPad viewer | Working at 720p30. Checked on an iPad Air. Not on a physical iPhone |
+| Mac viewer and host | Working on Apple silicon. Not tried on Intel |
+| Android viewer | Working. Checked on one Samsung tablet |
+| Steam games in gamescope while Steam is open | In progress |
+| HDR | Off. KWin refused 10-bit capture when we last tested it |
+| NVIDIA and Intel GPUs, Windows | Not supported yet |
+
+[backlog.md](backlog.md) has the plan, in order.
 
 ## Testing
 
 ```bash
-scripts/e2e.sh                               # local KWin: video, gated input, gamepad, audio, the UI
-scripts/loss-matrix.sh                       # packet loss, bursts and reordering (headless, scratch config)
-scripts/pi-smoke.sh <pi-host> <host-ip>      # Pi: native decode and presentation
-python3 scripts/pi-ui-smoke.py <pi-host> <host-ip>
-SL_SOAK_SECONDS=1800 scripts/pi-soak.sh <pi-host> <host-ip>
+cargo test --workspace                                  # the Rust tests
+cargo test -p streetlight-host-core --all-features      # and those of the desktop service
+scripts/loss-matrix.sh                                  # packet loss, bursts and reordering
+scripts/e2e.sh                                          # video, sound and input on a live KDE session
 ```
 
-- The scripts use isolated configuration and bounded processes. Input tests are
-  **gated**: the local input probe must be full screen and focused on the streamed
-  virtual output, and its heartbeat gates every keyboard and mouse event, because the
-  host injects real input into the session it runs in.
-- Test-only impairments (`SL_TEST_DROP`, `SL_TEST_BURST`, `SL_TEST_REORDER`,
-  `SL_TEST_SEED`) and JSON stats (`--dump out.hevc --report json`) are documented with
-  results in [docs/TESTING.md](docs/TESTING.md).
+> [!CAUTION]
+> `e2e.sh` types and clicks in the session it runs in. It does so only while its own test window has the focus, but
+> leave the computer alone while it runs.
 
-## Status and limitations
+There is no CI yet. [docs/TESTING.md](docs/TESTING.md) describes every test and records the results.
 
-| Piece | State |
+## Repository
+
+```text
+streetlight/
+├── crates/
+│   ├── proto               packets, error correction, encryption, pairing, messages
+│   ├── host                streetlight-host, the KDE host and its web page
+│   ├── host-core           what every host shares: control, permissions, sending
+│   ├── client-core         what every viewer shares, with a C interface
+│   ├── client-linux        streetlight-client, for Linux and the Pi
+│   ├── client-android-jni  the bridge from client-core to Kotlin
+│   └── file-io             safe file access for transfers
+├── clients/
+│   ├── ios                 iPhone and iPad (SwiftUI)
+│   ├── macos               Mac viewer and host (SwiftUI, AppKit)
+│   └── android             Android (Compose)
+├── web/                    the host's web page, and the Linux viewer's menus
+├── packaging/              systemd units, udev rule, desktop entry
+├── scripts/                end-to-end, loss and Raspberry Pi tests
+└── docs/                   guides, measurements and device results
+```
+
+| Document | |
 |---|---|
-| Host: virtual monitor → zero-copy capture → HEVC/AV1/H.264 | working |
-| Transport: FEC, encryption, GSO, pacing, pairing | working, unit- and integration-tested |
-| Loss and reordering recovery | 1080p60 matrix passed (results above) |
-| Linux client (desktop) and its webview UI | working |
-| Pi 5 client | verified at 1080p60 and 4K60, 30-minute soak |
-| iPad through mpimc's Stream tab | Desktop and games streamed, touch verified |
-| Standalone `clients/ios` app | written, not yet built |
-| Native macOS desktop app | Viewer and signed-in single-display host |
-| Input: keyboard, mouse (absolute and relative), scroll, touch, gamepads | verified end to end on Linux; touch on the iPad |
-| Adaptive bitrate, Auto codec / AV1 | verified on Linux |
-| Client-drawn cursor and pointer lock | Linux overlay and manual Wayland lock (Ctrl+Alt+Shift+M) |
-| App lifecycle | tracked process groups, stop/leave policy |
-| HDR10 | guarded and off: this KWin rejects 10-bit capture |
-
-Still open: the Pi's 4K decode p95 (10.5–11 ms vs 8 ms), HDR capture and display,
-AV1 and an EDR/cursor layer on the iPad, automatic pointer-grab detection for games,
-high-refresh virtual mode selection, and wider device and network testing.
-
-## Repository layout
-
-```
-crates/proto         wire format, FEC, crypto, control messages, QUIC/TLS helpers
-crates/host-core     shared host control, access policy interchange, and UDP media
-crates/host          streetlight-host: capture (KWin, PipeWire), GPU (VA-API), encode,
-                     audio, input (uinput), media sender, QUIC server, web UI
-crates/client-core   client transport and reassembly; Rust API + C ABI (for Swift)
-crates/client-linux  Pi / Linux client (GTK 4 + WebKitGTK, dmabuf video, ALSA audio)
-clients/ios          Native iPhone/iPad app (SwiftUI, AVSampleBufferDisplayLayer)
-clients/macos        Native Mac viewer (SwiftUI/AppKit, AVFoundation, shared Rust C ABI)
-web/client           the Linux/Pi client UI and legacy iPad shell resource
-web/host             the host web UI
-packaging            systemd units, a desktop entry, the uinput udev rule
-scripts              end-to-end, loss, Pi smoke/soak and report scripts
-docs                 architecture, testing evidence, Pi notes, apps
-```
-
-`plan.md` tracks the original streaming work. [plan-desktop.md](plan-desktop.md)
-tracks the cross-platform desktop roadmap.
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Why it is built this way |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Ports, packets and messages |
+| [docs/APPS.md](docs/APPS.md), [docs/GAMESCOPE.md](docs/GAMESCOPE.md) | Apps, Steam and gamescope |
+| [docs/DESKTOP-DISPLAYS.md](docs/DESKTOP-DISPLAYS.md), [docs/DESKTOP-ACCESS.md](docs/DESKTOP-ACCESS.md) | Choosing displays, pairing and permissions |
+| [docs/PI.md](docs/PI.md) | Raspberry Pi 5 |
+| [docs/TESTING.md](docs/TESTING.md) | Tests and measurements |
+| [backlog.md](backlog.md) | What comes next |
 
 ## License
 
-MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT),
-[LICENSE-APACHE](LICENSE-APACHE)).
+Streetlight is dual-licensed under either of
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
