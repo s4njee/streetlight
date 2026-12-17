@@ -417,3 +417,30 @@ an installed `streetlight-host` service first. The video-only check runs beside 
 
 Not run: the loss matrix, and the Apple and Android apps against a new host. Their Rust core is the one tested here. Lab relays that forward media from another machine need viewers built
 from this version, because the host refuses an older viewer's probe from a relay's address.
+
+## NOW-2 baseline: the KDE host before the shared service (2026-12-17)
+
+Recorded at commit `11cd92e` on the live KDE desktop, as step 0 of
+[plan-kde-host.md](../plan-kde-host.md). Step 4 runs the same tests against `serve --service` and compares
+with these numbers. Both tests need the installed `streetlight-host` service stopped; it was started again afterwards.
+
+`scripts/e2e.sh`: `PASS: video, gated input, gamepad, audio, webview UI`. 464 frames at 59.9 fps and 37.1 Mbit/s,
+none lost, no bad packets, decodes cleanly. The 440 Hz tone arrived at −31.0 dBFS.
+
+`SL_SKIP_BUILD=1 scripts/loss-matrix.sh` (seed 7; artifacts `/tmp/streetlight-loss.MlpB4sXh`):
+
+| Impairment | Frames | Lost | FEC recovered | IDR requests | Keyframes | Dropped packets | Max gap ms | Max recovery ms | Decode errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| none | 890 | 0 | 0 | 1 | 1 | 0 | 169.22 | 0.00 | 0 |
+| random2 | 889 | 0 | 517 | 1 | 1 | 1040 | 200.10 | 0.00 | 0 |
+| random10 | 866 | 22 | 853 | 23 | 23 | 5412 | 173.13 | 14.80 | 0 |
+| burst | 528 | 365 | 51 | 233 | 111 | 9220 | 349.96 | 297.70 | 0 |
+| reorder | 855 | 0 | 5 | 1 | 1 | 0 | 166.83 | 0.00 | 0 |
+
+Against the earlier run above, losses, repairs and keyframes are within a few percent. Two differences:
+
+- **Max gap** is about twice as long in four rows. Every one falls in the first second, before the test pattern
+  starts moving on the new virtual monitor; after that each run holds 60 fps. It measures the idle start, not
+  recovery.
+- **Reorder** delivered 855 frames instead of 892. A few seconds fell to 46–57 frames with nothing lost and no decode
+  errors, so capture or delivery slowed rather than repair. One run can't tell which; repeat it in step 4.
