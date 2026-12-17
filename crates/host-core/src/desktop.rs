@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf,
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use streetlight_proto::control::{APP_DETAILS, AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, Feedback, InputEvent, Permissions, StreamInfo, StreamRequest, WakeTarget, WAKE_TARGETS};
+use streetlight_proto::control::{APP_DETAILS, AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, Feedback, InputEvent, Permissions, StreamInfo, StreamRequest, WakeTarget, WAKE_TARGETS};
 use streetlight_proto::control::{WAKE_RELAY, WakeRelayReply};
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::display_layout::{DisplayLayout, VirtualMonitor};
@@ -62,6 +62,12 @@ pub trait DesktopPlatform: Send + Sync + 'static {
         }
     }
     fn supports_apps(&self) -> bool { false }
+    /// The platform lists its own displays, read for every request, in place of
+    /// [`Config::displays`]. For desktops whose monitors come and go.
+    fn supports_display_selection(&self) -> bool { false }
+    /// The displays a viewer may select now, when `supports_display_selection`. The service caps
+    /// the list's maximum size at the configured one.
+    fn display_list(&self) -> Result<DisplayList, String> { Err("display selection is not supported".into()) }
     fn supports_wake_relay(&self) -> bool { false }
     fn supports_curtain(&self) -> bool { false }
     fn supports_input_only(&self) -> bool { false }
@@ -100,6 +106,10 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// The maximum size of the captured region for a virtual-monitor session.
     fn virtual_display_limit(&self) -> Option<(u32, u32)> { None }
     fn supports_h264_444(&self) -> bool { false }
+    /// Whether this platform can leave the cursor out of the video and report it through
+    /// [`Service::cursor`] instead, so the viewer draws it without the video's delay. Streams
+    /// with it set have [`StreamFormat::cursor_metadata`].
+    fn supports_cursor_metadata(&self) -> bool { false }
     /// Whether this backend can offer a file from a remote-controlled drag.
     fn supports_dragged_file(&self) -> bool { false }
     /// Consumes the current eligible drag for this epoch. Platforms must bind it to input
@@ -164,6 +174,10 @@ pub struct Config {
     /// The capture platform implements changes to the active frame cadence.
     #[serde(default)]
     pub live_video_quality: bool,
+    /// Lower the bitrate when the viewer reports loss or growing delay, and raise it again when
+    /// clean. Off: the viewer's requested bitrate holds.
+    #[serde(default = "default_true")]
+    pub adaptive_bitrate: bool,
     /// Advertise over mDNS (never when `loopback_only`).
     #[serde(default = "default_true")]
     pub advertise: bool,
@@ -215,7 +229,7 @@ impl Config {
             hevc: false, codecs: Vec::new(), hardware_video: None, hdr_metadata: None, control: true, files: false, loopback_only: false, loopback_ipv6: false,
             control_port: streetlight_proto::control::CONTROL_PORT, media_port: streetlight_proto::control::MEDIA_PORT,
             max_width: default_max_width(), max_height: default_max_height(), max_fps: default_max_fps(),
-            max_bitrate_kbps: default_max_bitrate(), live_video_quality: false, advertise: true, mdns_service: default_mdns_service(),
+            max_bitrate_kbps: default_max_bitrate(), live_video_quality: false, adaptive_bitrate: true, advertise: true, mdns_service: default_mdns_service(),
             mdns_txt: BTreeMap::new(), new_device_permissions: default_new_device() }
     }
 }
@@ -242,6 +256,9 @@ pub struct StreamFormat {
     pub layout: Option<DisplayLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curtain: Option<CurtainMode>,
+    /// Leave the cursor out of the video and report it with [`Service::cursor`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_metadata: bool,
 }
 
 /// What the platform should do with the next frame.
@@ -257,6 +274,8 @@ pub struct VideoControls {
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub port: u16,
+    /// False while paused with [`Service::set_sharing`].
+    pub sharing: bool,
     pub pending: Option<PairPrompt>,
     pub client: Option<String>,
     /// The streaming viewer's certificate fingerprint, as hex.
@@ -264,6 +283,10 @@ pub struct Status {
     pub format: Option<StreamFormat>,
     pub audio_packets: u64,
     pub video_frames: u64,
+    /// The encoder's current target while streaming
+    pub bitrate_kbps: Option<u32>,
+    /// The streaming viewer's latest report: frames lost and recovered, decode time, delay
+    pub feedback: Option<Feedback>,
     pub access: Option<Permissions>,
     pub devices: Vec<PairedClient>,
     pub clipboard_available: bool,
@@ -295,18 +318,26 @@ struct State {
     identity: Identity,
     pairing: Pairing,
     trust: Mutex<Vec<PairedClient>>,
+    /// `clients.json` was written by the KDE host (`{"clients": [...]}`); keep that form.
+    trust_wrapped: bool,
     wake_sent: Mutex<BTreeMap<String, Instant>>,
     media: MediaServer,
     session: Mutex<Option<Session>>,
     lifecycle: Mutex<()>,
     audio: Mutex<Option<Pcm>>,
     closed: AtomicBool,
+    /// Sharing paused from the host: no pairing or streams, but the listener stays open.
+    paused: AtomicBool,
     control_enabled: AtomicBool,
     epoch: AtomicU64,
     bitrate: AtomicU32,
     fps: AtomicU32,
     force_idr: AtomicBool,
     rumble_serial: AtomicU32,
+    /// The streaming viewer's latest report, for the host's status display
+    feedback: Mutex<Option<Feedback>>,
+    /// The latest cursor from the platform, with its stream's epoch
+    cursor: Mutex<Option<(u64, streetlight_proto::cursor::Snapshot)>>,
     video_frames: AtomicU64,
     audio_packets: AtomicU64,
 }
@@ -385,7 +416,7 @@ impl State {
     }
 
     fn save_trust(&self, trust: &[PairedClient]) -> Result<()> {
-        crate::storage::write_private(&self.config.data_dir.join("clients.json"), &serde_json::to_vec(trust)?)?;
+        crate::storage::write_private(&self.config.data_dir.join("clients.json"), &TrustFile::encode(trust, self.trust_wrapped)?)?;
         Ok(())
     }
 
@@ -403,6 +434,8 @@ impl State {
             let mut s = self.session.lock().unwrap();
             if !s.as_ref().is_some_and(|s| owner.is_none_or(|owner| s.owner == owner)) { return; }
             self.epoch.store(0, Ordering::Release);
+            self.feedback.lock().unwrap().take();
+            self.cursor.lock().unwrap().take();
             s.take()
         };
         if let Some(s) = session {
@@ -458,8 +491,10 @@ impl Host for State {
         self.trust.lock().unwrap().iter().find(|c| c.fingerprint == fp).map(|c| c.permissions)
     }
     fn new_device_permissions(&self) -> Permissions { self.config.new_device_permissions }
+    fn sharing_allowed(&self) -> bool { !self.paused.load(Ordering::Acquire) }
     fn capabilities(&self) -> DesktopCapabilities {
-        let mut extensions = if self.config.displays.is_empty() { vec![] } else { vec![streetlight_proto::control::DISPLAY_SELECTION] };
+        let selection = !self.config.displays.is_empty() || self.platform.supports_display_selection();
+        let mut extensions = if selection { vec![streetlight_proto::control::DISPLAY_SELECTION] } else { vec![] };
         extensions.extend([SESSION_CHAT, streetlight_proto::control::SEALED_PROBE]);
         if self.config.hardware_video.is_some() { extensions.push(streetlight_proto::control::VIDEO_CAPABILITIES); }
         if self.config.hdr_metadata.is_some() { extensions.push(streetlight_proto::control::HDR10_CAPTURE); }
@@ -620,6 +655,12 @@ impl Host for State {
     }
 
     fn displays(&self) -> Result<streetlight_proto::control::DisplayList> {
+        if self.platform.supports_display_selection() {
+            let mut list = self.platform.display_list().map_err(anyhow::Error::msg)?;
+            list.max_width = list.max_width.min(self.config.max_width);
+            list.max_height = list.max_height.min(self.config.max_height);
+            return Ok(list);
+        }
         let displays = self.config.displays.clone();
         Ok(streetlight_proto::control::DisplayList { default_id: displays.first().map(|d| d.id.clone()),
             all: displays.len() > 1, displays, max_width: self.config.max_width, max_height: self.config.max_height })
@@ -647,6 +688,7 @@ impl Host for State {
     fn start_input_only(&self, owner: u64, client: String, fingerprint: &str, peer: SocketAddr) -> Result<(u64, Permissions)> {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(self.platform.supports_input_only(), "input-only sessions are not supported");
+        ensure!(!self.paused.load(Ordering::Acquire), "sharing is paused on the host");
         let saved = self.input_only_access(fingerprint).context("this device is not allowed to control the desktop")?;
         let access = Permissions::basic(true, true, false)
             .with_clipboard(saved, self.platform.clipboard_available());
@@ -771,19 +813,62 @@ impl Host for State {
         }
     }
     fn feedback(&self, id: u64, fb: Feedback) {
-        if let Some(video) = self.session.lock().unwrap().as_mut().filter(|s| s.owner == id).and_then(|s| s.video.as_mut())
-            && !video.play_quality
+        let mut session = self.session.lock().unwrap();
+        let Some(video) = session.as_mut().filter(|s| s.owner == id).and_then(|s| s.video.as_mut()) else { return };
+        *self.feedback.lock().unwrap() = Some(fb.clone());
+        if self.config.adaptive_bitrate && !video.play_quality
             && let Some(value) = video.adaptive.observe(fb, Instant::now()) {
             self.bitrate.store(value, Ordering::Release);
         }
     }
     fn spawn_platform_tasks(self: Arc<Self>, conn: quinn::Connection, owner: u64) {
+        if self.platform.supports_cursor_metadata() {
+            tokio::spawn(cursor_task(self.clone(), conn.clone(), owner));
+        }
         tokio::spawn(async move {
             // The stock viewer opens one reliable input stream per connection.
             if let Ok(mut input) = conn.accept_uni().await {
                 while let Ok(Some(event)) = net::recv_msg(&mut input).await { self.handle_input(owner, event); }
             }
         });
+    }
+}
+
+/// Sends this connection's cursor while it owns a stream with cursor metadata: positions as
+/// datagrams when they change (and every 250 ms, as a lost one is not resent), each new shape
+/// once on a reliable stream.
+async fn cursor_task(state: Arc<State>, conn: quinn::Connection, owner: u64) {
+    use streetlight_proto::cursor::Datagram;
+    let mut tick = tokio::time::interval(Duration::from_millis(4));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut stream, mut sent_serial, mut sent_shape, mut sent_epoch, mut sent_at) = (None, None, None, 0, Instant::now());
+    loop {
+        tokio::select! { _ = conn.closed() => return, _ = tick.tick() => {} }
+        let current = {
+            let session = state.session.lock().unwrap();
+            let epoch = session.as_ref().filter(|s| s.owner == owner && s.ready
+                && s.video.as_ref().is_some_and(|video| video.format.cursor_metadata)).map(|s| s.epoch);
+            epoch.and_then(|epoch| state.cursor.lock().unwrap().clone().filter(|(e, _)| *e == epoch))
+        };
+        let Some((epoch, mut snapshot)) = current else { continue };
+        if epoch != sent_epoch { (sent_serial, sent_shape, sent_epoch) = (None, None, epoch); }
+        snapshot.position.epoch = epoch;
+        if let Some(bitmap) = snapshot.bitmap.as_ref().filter(|b| sent_shape != Some(b.id)) {
+            if stream.is_none() {
+                match conn.open_uni().await { Ok(s) => stream = Some(s), Err(_) => return }
+            }
+            let mut bitmap = bitmap.as_ref().clone();
+            bitmap.epoch = epoch;
+            if net::send_msg(stream.as_mut().unwrap(), &bitmap).await.is_err() { return; }
+            sent_shape = Some(bitmap.id);
+        }
+        let serial = snapshot.position.serial;
+        if sent_serial != Some(serial) || sent_at.elapsed() >= Duration::from_millis(250) {
+            let datagram = streetlight_proto::control::encode(&Datagram::Cursor(snapshot.position));
+            if conn.send_datagram(datagram[4..].to_vec().into()).is_ok() {
+                (sent_serial, sent_at) = (Some(serial), Instant::now());
+            }
+        }
     }
 }
 
@@ -811,6 +896,7 @@ impl State {
     fn start_capture(&self, req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<CurtainMode>, owner: u64, client: String, fingerprint: &str, peer: SocketAddr, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(!self.closed.load(Ordering::Acquire), "sharing is stopped");
+        ensure!(!self.paused.load(Ordering::Acquire), "sharing is paused on the host");
         ensure!(curtain.is_none() || self.curtain_allowed(fingerprint), "this device is not allowed to use curtain mode");
         let app = if let Some(id) = req.app.as_deref().filter(|&id| id != "desktop") {
             ensure!(Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint), "this device is not allowed to launch apps");
@@ -898,7 +984,9 @@ impl State {
             })
         } else { None };
         let audio_channels = audio.as_ref().map_or(0, |audio| audio.channels as u8);
-        let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain };
+        // A game's own display draws its cursor into the picture.
+        let cursor_metadata = caps.cursor_metadata && app_limits.is_none() && self.platform.supports_cursor_metadata();
+        let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain, cursor_metadata };
         let audio_enabled = format.audio;
         self.stop_locked(Some(owner), SessionEnd::Replaced);
         let keys = SessionKeys::new(&req);
@@ -940,18 +1028,56 @@ impl State {
         self.platform.session_ready(epoch, peer);
         self.pairing.notify();
         Ok((StreamInfo { codec, color: req.color, width, height, fps, media_port: self.media.port,
-            key, token, cursor_metadata: false, audio_channels, audio_sample_rate: 48_000 }, granted))
+            key, token, cursor_metadata, audio_channels, audio_sample_rate: 48_000 }, granted))
     }
 
     fn stream_info(&self, format: &StreamFormat, keys: &SessionKeys) -> StreamInfo {
         StreamInfo { codec: format.codec, color: format.color, width: format.width, height: format.height,
             fps: format.fps, media_port: self.media.port, key: keys.key, token: keys.token,
-            cursor_metadata: false, audio_channels: format.audio_channels, audio_sample_rate: 48_000 }
+            cursor_metadata: format.cursor_metadata, audio_channels: format.audio_channels, audio_sample_rate: 48_000 }
     }
 
     fn codecs(&self) -> &[Codec] {
         if !self.config.codecs.is_empty() { &self.config.codecs }
         else if self.config.hevc { &[Codec::H264, Codec::Hevc] } else { &[Codec::H264] }
+    }
+}
+
+/// `clients.json`: the service's list, or the KDE host's `{"clients": [...]}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TrustFile {
+    List(Vec<PairedClient>),
+    Wrapped {
+        clients: Vec<PairedClient>,
+        #[serde(default)]
+        grants_migrated: bool,
+    },
+}
+
+impl TrustFile {
+    /// The devices, whether the file was the KDE host's, and whether this changed them.
+    ///
+    /// The KDE host let any device with control use controllers and launch apps. The service has
+    /// a grant for each, so the first read of a KDE file grants both to those devices, once.
+    /// An older KDE host rewriting the file drops the mark, and the next read grants them again.
+    fn decode(data: &[u8]) -> Result<(Vec<PairedClient>, bool, bool)> {
+        Ok(match serde_json::from_slice(data).context("invalid host trust store")? {
+            TrustFile::List(clients) => (clients, false, false),
+            TrustFile::Wrapped { clients, grants_migrated: true } => (clients, true, false),
+            TrustFile::Wrapped { mut clients, grants_migrated: false } => {
+                for client in clients.iter_mut().filter(|c| c.permissions.view && c.permissions.control) {
+                    (client.gamepad, client.apps) = (true, true);
+                }
+                (clients, true, true)
+            }
+        })
+    }
+
+    fn encode(clients: &[PairedClient], wrapped: bool) -> Result<Vec<u8>> {
+        Ok(if wrapped {
+            serde_json::to_vec_pretty(&serde_json::json!({ "clients": clients, "grants_migrated": true }))?
+        } else { serde_json::to_vec(clients)? })
     }
 }
 
@@ -986,9 +1112,14 @@ impl Service {
         ensure!(config.width > 0 && config.height > 0 && !config.name.trim().is_empty(), "choose a display and host name");
         std::fs::create_dir_all(&config.data_dir)?;
         let identity = Identity::load_or_create(&config.data_dir, "host")?;
-        let trust = match std::fs::read(config.data_dir.join("clients.json")) {
-            Ok(data) => serde_json::from_slice(&data).context("invalid host trust store")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let trust_path = config.data_dir.join("clients.json");
+        let (trust, trust_wrapped) = match std::fs::read(&trust_path) {
+            Ok(data) => {
+                let (trust, wrapped, migrated) = TrustFile::decode(&data)?;
+                if migrated { crate::storage::write_private(&trust_path, &TrustFile::encode(&trust, wrapped)?)?; }
+                (trust, wrapped)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(e) => return Err(e.into()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -1012,12 +1143,12 @@ impl Service {
                 .map_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok())
             .flatten();
         let control = config.control;
-        let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), media,
+        let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
             session: Mutex::new(None), lifecycle: Mutex::new(()), audio: Mutex::new(None),
-            closed: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
-            force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
+            closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
+            force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });
         runtime.spawn(control::serve(state.clone(), endpoint.clone()));
         Ok(Self { endpoint, state, runtime: Some(runtime), discovery })
@@ -1029,6 +1160,19 @@ impl Service {
         self.endpoint.close(0u32.into(), b"sharing stopped on host");
         let _gate = self.state.lifecycle.lock().unwrap();
         self.state.stop_locked(None, SessionEnd::Shutdown);
+    }
+
+    /// Pauses or resumes sharing. Pausing ends every connection and stream, and refuses pairing
+    /// and new streams until resumed; unlike [`Service::halt`], the listener stays open.
+    pub fn set_sharing(&self, enabled: bool) {
+        let state = &self.state;
+        if state.paused.swap(!enabled, Ordering::AcqRel) == !enabled { return; }
+        if !enabled {
+            state.pairing.disconnect_all(b"sharing paused on host");
+            let _gate = state.lifecycle.lock().unwrap();
+            state.stop_locked(None, SessionEnd::Stopped);
+        }
+        state.pairing.notify();
     }
 
     /// Runs an action while there is no stream or capture in transition. A start or stop
@@ -1058,6 +1202,7 @@ impl Service {
         let session = state.session.lock().unwrap();
         Status {
             port: self.port(),
+            sharing: !state.paused.load(Ordering::Acquire),
             pending: state.pairing.pending(),
             client: session.as_ref().map(|s| s.client.clone()),
             client_fingerprint: session.as_ref().map(|s| s.fingerprint.clone()),
@@ -1066,6 +1211,8 @@ impl Service {
                 format.fps = state.fps.load(Ordering::Acquire);
                 format
             }),
+            bitrate_kbps: session.as_ref().filter(|s| s.video.is_some()).map(|_| state.bitrate.load(Ordering::Acquire)),
+            feedback: state.feedback.lock().unwrap().clone(),
             audio_packets: state.audio_packets.load(Ordering::Relaxed),
             video_frames: state.video_frames.load(Ordering::Relaxed),
             access: session.as_ref().map(|s| s.access),
@@ -1163,6 +1310,18 @@ impl Service {
             serial: state.rumble_serial.fetch_add(1, Ordering::Relaxed),
         });
         state.pairing.send_datagram(s.owner, streetlight_proto::control::encode(&message)[4..].to_vec())
+    }
+
+    /// The cursor of a stream with [`StreamFormat::cursor_metadata`]: its position and, when the
+    /// shape changed, a new bitmap with a new id. Call it whenever either changes; a copy of the
+    /// same snapshot costs nothing. The service sends positions as datagrams and each shape once.
+    pub fn cursor(&self, epoch: u64, snapshot: streetlight_proto::cursor::Snapshot) {
+        let state = &self.state;
+        let session = state.session.lock().unwrap();
+        if session.as_ref().is_some_and(|s| s.epoch == epoch
+            && s.video.as_ref().is_some_and(|video| video.format.cursor_metadata)) {
+            *state.cursor.lock().unwrap() = Some((epoch, snapshot));
+        }
     }
 
     /// Asks for a keyframe, for example after the encoder was reconfigured.

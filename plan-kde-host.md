@@ -49,7 +49,7 @@ What the KDE host does today, and where it stands on the service path.
 | Mirror the main output | Yes | Yes | None |
 | Virtual monitor at the viewer's size | Yes, as a one-monitor layout | Yes, but only when `kscreen-doctor` is installed | Allow plain virtual displays without it; only curtain and multi-monitor layouts need it |
 | Choose one display, or **All** with input limited to real screens | Display list fixed in `Config` | No | **Service:** a `DesktopPlatform::displays()` hook, read on every request. **Platform:** `Source::Region` for All, input regions, and the watcher that disconnects when the layout changes |
-| Apps from `settings.json` on a KWin virtual output: window placement, focus on press, `stop_on_disconnect` | `Host::apps` returns only "desktop" | gamescope and Steam only | **Service:** list the platform's apps in `Host::apps` for older viewers (Linux, Pi). **Platform:** KWin apps with `placement.rs` and `app.rs` |
+| Apps from `settings.json` on a KWin virtual output: window placement, focus on press, `stop_on_disconnect` | Yes: older viewers' app list already includes the platform's apps for devices with the app grant | gamescope and Steam only | **Platform:** KWin apps with `placement.rs` and `app.rs` |
 | Cursor sent separately (`cursor_metadata`), so the viewer draws it without lag | Always off | Cursor drawn into the video | **Service:** add cursor support. The platform hands over snapshots, and the service sends the datagrams and bitmap stream (move `cursor_task`). **Platform:** `CursorMode::Metadata` |
 | Text clipboard (`clipboard.rs`) | Yes, through the platform | No | **Platform:** `clipboard_available` and `clipboard` |
 | Pause sharing from the web page, and resume | `halt()` closes for good | n/a | **Service:** `set_sharing(bool)`, which refuses starts and disconnects viewers while paused, but keeps the listener |
@@ -100,17 +100,22 @@ default, and the new one runs with `streetlight-host serve --service`.
 - Run `scripts/e2e.sh` and `scripts/loss-matrix.sh` on the current host and record the numbers in
   `docs/TESTING.md`. The loss matrix hasn't been run since the probe change.
 
-**Step 1 · Close the service's gaps (M).** All in `host-core`, tested with the fake platform in
-`tests/desktop_service.rs`:
-- the `displays()` hook
-- cursor metadata
-- `set_sharing`
-- the platform's apps in `Host::apps`
-- feedback and bitrate in `Status`
-- `Config::adaptive_bitrate`
-- reading both devices formats, with the one-time grant migration
+**Step 1 · Close the service's gaps (M). Done.** All in `host-core`, each with a test against the
+fake platform in `tests/desktop_service.rs`:
+- `DesktopPlatform::supports_display_selection` and `display_list`, read on every request and capped
+  at the configured maximum size
+- cursor metadata: `supports_cursor_metadata`, `StreamFormat::cursor_metadata` and
+  `Service::cursor`. The service sends positions and each new shape, as the KDE host's
+  `cursor_task` did. A game's own display keeps its cursor in the picture
+- `Service::set_sharing` and `Status::sharing`
+- `Status::bitrate_kbps` and `Status::feedback`
+- `Config::adaptive_bitrate`, on by default
+- both devices formats, with the one-time grant migration
 
-None of this changes the Mac host's behaviour; its tests must still pass.
+Older viewers' app list needed nothing: it already lists the platform's apps for a device with
+the app grant, which the migration gives. The Mac host's Swift code decodes only the status fields
+it knows, and its config keeps adaptive bitrate on. xv builds `StreamFormat` by hand, so it needs
+`cursor_metadata: false` when it moves to this version.
 
 **Step 2 · Bring in xv's platform (M).**
 - Copy `Kde`, `curtain.rs`, `window.rs`, the held-input tracker (`held.rs`) and the Steam library

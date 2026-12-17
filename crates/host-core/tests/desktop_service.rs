@@ -7,7 +7,7 @@ use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{
 
 use streetlight_client_core::{Client, ClientCaps, Codec, ColorSpace, ConnectOptions, DisplayRequest, MediaSink, StreamRequest, VideoFrame};
 use streetlight_host_core::desktop::{Config, DesktopPlatform, Service, StreamFormat};
-use streetlight_proto::control::{AppDetails, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, InputEvent, Permissions, WakeRelayReply, WakeTarget};
+use streetlight_proto::control::{AppDetails, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, DisplayInfo, DisplayList, DisplayTarget, InputEvent, Permissions, WakeRelayReply, WakeTarget};
 
 #[derive(Default)]
 struct Fake {
@@ -29,6 +29,8 @@ struct Fake {
     input_only_epochs: Mutex<Vec<u64>>,
     input_only_stops: Mutex<Vec<u64>>,
     gamepads: AtomicBool,
+    displays: Mutex<Option<DisplayList>>,
+    cursor: AtomicBool,
 }
 
 impl DesktopPlatform for Fake {
@@ -72,6 +74,9 @@ impl DesktopPlatform for Fake {
     }
     fn input(&self, epoch: u64, event: InputEvent) { self.input.lock().unwrap().push((epoch, event)); }
     fn accepts_gamepads(&self) -> bool { self.gamepads.load(Ordering::Relaxed) }
+    fn supports_display_selection(&self) -> bool { self.displays.lock().unwrap().is_some() }
+    fn display_list(&self) -> Result<DisplayList, String> { self.displays.lock().unwrap().clone().ok_or("none".into()) }
+    fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
     fn supports_dragged_file(&self) -> bool { true }
     fn supports_h264_444(&self) -> bool { self.h264_444.load(Ordering::Relaxed) }
     fn clipboard_available(&self) -> bool { self.text_clipboard.load(Ordering::Relaxed) }
@@ -518,6 +523,155 @@ fn rumble_reaches_the_viewer_once_and_needs_the_controller_grant() {
     }
 }
 
+/// A service on loopback with one paired device that may view, control and hear.
+fn paired(fake: &Arc<Fake>, configure: impl FnOnce(&mut Config)) -> (Service, tempfile::TempDir, tempfile::TempDir, String) {
+    let (host, viewer) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut config = Config::new("step one", host.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    configure(&mut config);
+    let service = Service::open(config, fake.clone()).unwrap();
+    let (port, dir) = (service.port(), viewer.path().to_path_buf());
+    let pairing = std::thread::spawn(move || connect(port, &dir).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.respond(service.status().pending.unwrap().owner, Some("4821"), true, false));
+    assert!(pairing.join().unwrap());
+    let fingerprint = service.status().devices.remove(0).fingerprint;
+    service.set_device_policy(&fingerprint, Some(Permissions::basic(true, true, true))).unwrap();
+    (service, host, viewer, fingerprint)
+}
+
+fn small_request() -> StreamRequest {
+    StreamRequest { display: DisplayRequest { width: 640, height: 360, fps: 30, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None }
+}
+
+fn device(fingerprint: &str, control: bool) -> serde_json::Value {
+    serde_json::json!({ "name": fingerprint, "fingerprint": fingerprint, "paired_at": 1,
+        "permissions": Permissions::basic(true, control, true) })
+}
+
+/// The KDE host writes `{"clients": [...]}` and had no controller or app grants: whoever had
+/// control could use both. The service reads that file, grants both once, and keeps its form.
+#[test]
+fn kde_devices_file_keeps_its_form_and_grants_controllers_and_apps_once() {
+    let host = tempfile::tempdir().unwrap();
+    let path = host.path().join("clients.json");
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({ "clients": [device("aa", true), device("bb", false)] })).unwrap()).unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.has_apps.store(true, Ordering::Relaxed);
+    fake.gamepads.store(true, Ordering::Relaxed);
+    let open = || {
+        let mut config = Config::new("kde file", host.path(), 640, 360);
+        (config.loopback_only, config.control_port, config.media_port, config.advertise) = (true, 0, 0, false);
+        Service::open(config, fake.clone()).unwrap()
+    };
+    let grants = |service: &Service| service.status().devices.iter().map(|d| (d.fingerprint.clone(), d.gamepad, d.apps)).collect::<Vec<_>>();
+    let service = open();
+    assert_eq!(grants(&service), [("aa".into(), true, true), ("bb".into(), false, false)]);
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(file["grants_migrated"], true);
+    assert_eq!(file["clients"].as_array().unwrap().len(), 2, "still the KDE host's form");
+
+    // Taking a grant away sticks: the migration ran once.
+    service.set_device_grants("aa", Permissions::basic(true, true, true), false, true).unwrap();
+    drop(service);
+    let service = open();
+    assert_eq!(grants(&service)[0], ("aa".into(), false, true));
+    drop(service);
+
+    // The service's own form stays a list.
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!([device("cc", true)])).unwrap()).unwrap();
+    let service = open();
+    assert_eq!(grants(&service), [("cc".into(), false, false)], "the service's own devices aren't migrated");
+    service.set_device_grants("cc", Permissions::basic(true, true, true), true, false).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap().is_array());
+}
+
+#[test]
+fn pausing_ends_the_stream_refuses_new_ones_and_resumes() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let epoch = fake.started.lock().unwrap().last().unwrap().0;
+    assert!(service.status().sharing);
+    service.set_sharing(false);
+    assert!(!service.status().sharing && service.status().client.is_none());
+    assert!(fake.stopped.lock().unwrap().contains(&epoch), "pausing stops the capture");
+    assert!(service.video_controls(epoch).is_none());
+    let error = connect(service.port(), viewer.path()).start(small_request(), Count(Default::default())).unwrap_err();
+    assert!(format!("{error:#}").contains("paused"), "{error:#}");
+    let starts = fake.started.lock().unwrap().len();
+    service.set_sharing(true);
+    connect(service.port(), viewer.path()).start(small_request(), Count(Default::default())).unwrap();
+    assert_eq!(fake.started.lock().unwrap().len(), starts + 1);
+}
+
+/// A desktop's monitors come and go, so the platform's list is read for every request.
+#[test]
+fn the_platform_display_list_is_read_for_every_request() {
+    let display = |id: &str, x: i32| DisplayInfo { id: id.into(), name: id.into(), x, y: 0, width: 1920, height: 1080,
+        pixel_width: 1920, pixel_height: 1080, rotation: 0 };
+    let list = |displays: Vec<DisplayInfo>| DisplayList { default_id: Some(displays[0].id.clone()), all: displays.len() > 1,
+        displays, max_width: 8192, max_height: 8192 };
+    let fake = Arc::new(Fake::default());
+    *fake.displays.lock().unwrap() = Some(list(vec![display("DP-1", 0)]));
+    let (service, _host, viewer, _) = paired(&fake, |c| (c.max_width, c.max_height) = (3840, 2160));
+    let (client, welcome) = connect_with_welcome(service.port(), viewer.path());
+    assert!(welcome.capabilities.unwrap().extensions.contains(&streetlight_proto::control::DISPLAY_SELECTION));
+    let first = client.displays().unwrap();
+    assert_eq!((first.displays.len(), first.max_width, first.max_height), (1, 3840, 2160), "capped at the configured size");
+    *fake.displays.lock().unwrap() = Some(list(vec![display("DP-1", 0), display("HDMI-A-1", 1920)]));
+    assert_eq!(client.displays().unwrap().displays.len(), 2, "a monitor plugged in since");
+    client.start_display(small_request(), Some(DisplayTarget::Display("HDMI-A-1".into())), Count(Default::default())).unwrap();
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.displays, ["HDMI-A-1"]);
+}
+
+#[test]
+fn status_has_the_bitrate_and_the_viewers_latest_report() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |c| c.adaptive_bitrate = false);
+    assert_eq!((service.status().bitrate_kbps, service.status().feedback.is_none()), (None, true));
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    assert_eq!(service.status().bitrate_kbps, Some(5000));
+    wait("viewer feedback", || service.status().feedback.is_some());
+    client.stop();
+    wait("stream end", || service.status().client.is_none());
+    assert_eq!((service.status().bitrate_kbps, service.status().feedback.is_none()), (None, true));
+}
+
+#[test]
+fn cursor_reaches_only_a_viewer_that_asked_for_it() {
+    use streetlight_proto::cursor::{Bitmap, Position, Snapshot};
+    let fake = Arc::new(Fake::default());
+    fake.cursor.store(true, Ordering::Relaxed);
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    for asks in [false, true] {
+        let caps = ClientCaps { cursor_metadata: asks, ..client_caps() };
+        let client = Client::connect(ConnectOptions { host: format!("127.0.0.1:{}", service.port()), client_name: "cursor".into(),
+            data_dir: viewer.path().into(), caps }).unwrap().0;
+        let info = client.start(small_request(), Count(Default::default())).unwrap();
+        let (epoch, format) = fake.started.lock().unwrap().last().unwrap().clone();
+        assert_eq!((info.cursor_metadata, format.cursor_metadata), (asks, asks));
+        let bitmap = Bitmap { epoch: 0, id: 7, width: 2, height: 2, hotspot_x: 1, hotspot_y: 1, rgba: vec![255; 16] };
+        let position = |x, serial| Position { epoch: 0, serial, shape_id: 7, x, y: 20, source_width: 640, source_height: 360, visible: true };
+        service.cursor(epoch, Snapshot { position: position(10, 1), bitmap: Some(Arc::new(bitmap)) });
+        if !asks {
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(client.stats().cursor_positions, 0, "a viewer that draws no cursor got one");
+            client.stop();
+            continue;
+        }
+        wait("cursor", || { let c = client.cursor(); c.position.x == 10 && c.bitmap.as_ref().is_some_and(|b| b.id == 7) });
+        service.cursor(epoch + 1, Snapshot { position: position(99, 2), bitmap: None });
+        service.cursor(epoch, Snapshot { position: position(30, 3), bitmap: client.cursor().bitmap });
+        wait("move", || client.cursor().position.x == 30);
+        assert_eq!(client.stats().cursor_bitmaps, 1, "a shape is sent once");
+        client.stop();
+    }
+}
+
 struct Count(Arc<AtomicU64>);
 impl MediaSink for Count {
     fn video(&mut self, frame: VideoFrame) {
@@ -588,7 +742,7 @@ fn rust_platform_pairs_streams_and_gets_typed_input() {
     assert_eq!((info.width, info.height, info.codec), (1280, 720, Codec::H264));
 
     let (epoch, format) = fake.started.lock().unwrap().last().cloned().expect("platform started");
-    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, color: ColorSpace::Sdr709, hdr_metadata: None, hardware_required: false, audio: false, audio_channels: 0, displays: vec![], layout: None, curtain: None });
+    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, color: ColorSpace::Sdr709, hdr_metadata: None, hardware_required: false, audio: false, audio_channels: 0, displays: vec![], layout: None, curtain: None, cursor_metadata: false });
     assert_eq!(service.status().format, Some(format));
     let controls = service.video_controls(epoch).expect("epoch is live");
     assert!(controls.keyframe && controls.bitrate_kbps == 5000);
