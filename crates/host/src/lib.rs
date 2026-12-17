@@ -8,6 +8,7 @@ pub mod audio;
 pub mod capture;
 mod clipboard;
 pub mod config;
+pub mod desktop;
 pub mod encode;
 mod files;
 mod gpu;

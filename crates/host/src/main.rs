@@ -9,6 +9,7 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 
 const USAGE: &str = "usage:
   streetlight-host [serve [--portal]]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
+  streetlight-host serve --service      run the host on the shared desktop service (in progress: plan-kde-host.md)
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
   streetlight-host files status         inspect the active file exchange
   streetlight-host files offer <path>   offer one local file or folder
@@ -27,6 +28,7 @@ fn main() -> Result<()> {
         None => serve(false),
         Some("serve") if args.len() == 1 => serve(false),
         Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve(true),
+        Some("serve") if args.get(1).is_some_and(|a| a == "--service") && args.len() == 2 => serve_service(),
         Some("pair") => {
             let pin = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
             if web::submit_pin_cli(pin, WEB_PORT)? {
@@ -63,6 +65,25 @@ fn serve(portal: bool) -> Result<()> {
             _ = tokio::signal::ctrl_c() => Ok(()),
         }
     })
+}
+
+/// The host on host-core's desktop service. The service has its own runtime, so it is opened
+/// before the web server's and stopped after it.
+fn serve_service() -> Result<()> {
+    let host = std::sync::Arc::new(streetlight_host::desktop::Host::open(config::Settings::load())?);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = rt.block_on(async {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            r = web::run_service(host.clone(), WEB_PORT) => r,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+            // A curtain must give the monitors back, so stop cleanly when asked to quit.
+            _ = terminate.recv() => Ok(()),
+        }
+    });
+    drop(rt);
+    host.service.halt();
+    result
 }
 
 fn advertise(name: &str) -> Option<mdns_sd::ServiceDaemon> {

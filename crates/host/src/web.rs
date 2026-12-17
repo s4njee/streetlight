@@ -375,3 +375,79 @@ fn local_post(port: u16, endpoint: &str, body: serde_json::Value) -> anyhow::Res
     let (_, response) = resp.split_once("\r\n\r\n").context("invalid host API response")?;
     Ok(serde_json::from_str(response)?)
 }
+
+/// The web API for `serve --service` (NOW-2): the status the page and test scripts read, PIN
+/// entry, pausing and disconnecting, in the same shapes as the KDE host's own API. The rest of
+/// the page's API moves over in step 4.
+pub async fn run_service(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let token = new_token();
+    write_token(&token_path()?, &token)?;
+    let token = Arc::new(token);
+    let api = LocalApi { token: token.clone(), authorities: [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")] };
+    let app = Router::new()
+        .route("/api/status", get(service_status))
+        .route("/api/pair", post(service_pin))
+        .route("/api/sharing", post(service_sharing))
+        .route("/api/viewer/disconnect", post(service_disconnect))
+        .fallback(get(static_file).with_state(token))
+        .with_state(host)
+        .layer(middleware::from_fn_with_state(api, guard));
+    tracing::info!("web UI on http://127.0.0.1:{port}/");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<serde_json::Value> {
+    use streetlight_host_core::desktop::DesktopPlatform;
+    let s = host.service.status();
+    let format = s.format.as_ref();
+    let pending = s.pending.as_ref().map(|p| json!({ "client_name": p.client_name, "fingerprint": p.fingerprint, "owner": p.owner }));
+    Json(json!({
+        "host_name": host.settings.host_name,
+        "host_fingerprint": host.service.fingerprint(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": {
+            "streaming": format.is_some(),
+            "client": s.client,
+            "client_fingerprint": s.client_fingerprint,
+            "permissions": s.access,
+            "chat_room": s.chat_room,
+            "files_room": s.files_room,
+            "output_name": host.kde.virtual_output(),
+            "width": format.map_or(0, |f| f.width),
+            "height": format.map_or(0, |f| f.height),
+            "fps": format.map_or(0, |f| f.fps),
+            "codec": format.map(|f| format!("{:?}", f.codec)),
+            "bitrate_kbps": s.bitrate_kbps.unwrap_or(0),
+            "last_feedback": s.feedback,
+            "capture_path": host.kde.capture_path(),
+        },
+        "pending": pending,
+        "clients": s.devices,
+        "clipboard_available": s.clipboard_available,
+        "files_available": s.files_available,
+        "sharing": s.sharing,
+    }))
+}
+
+/// A PIN approves the waiting request (the one named by `owner`, or the only one); `owner`
+/// without a PIN refuses it.
+async fn service_pin(State(host): State<Arc<crate::desktop::Host>>, Json(b): Json<PinBody>) -> Json<serde_json::Value> {
+    let owner = b.owner.or_else(|| host.service.status().pending.map(|p| p.owner));
+    let ok = owner.is_some_and(|owner| (b.pin.is_some() || b.owner.is_some())
+        && host.service.respond(owner, b.pin.as_deref(), b.remember.unwrap_or(true), b.guest_chat.unwrap_or(false)));
+    Json(json!({ "ok": ok }))
+}
+
+async fn service_sharing(State(host): State<Arc<crate::desktop::Host>>, Json(sharing): Json<Sharing>) -> StatusCode {
+    match tokio::task::spawn_blocking(move || host.service.set_sharing(sharing.enabled)).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn service_disconnect(State(host): State<Arc<crate::desktop::Host>>) -> StatusCode {
+    host.service.disconnect_viewer();
+    StatusCode::NO_CONTENT
+}

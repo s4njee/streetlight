@@ -117,13 +117,23 @@ the app grant, which the migration gives. The Mac host's Swift code decodes only
 it knows, and its config keeps adaptive bitrate on. xv builds `StreamFormat` by hand, so it needs
 `cursor_metadata: false` when it moves to this version.
 
-**Step 2 · Bring in xv's platform (M).**
-- Copy `Kde`, `curtain.rs`, `window.rs`, the held-input tracker (`held.rs`) and the Steam library
-  code (`steam.rs`) into `crates/host/src/desktop/`. It replaces xv's own crate paths with the
-  local modules.
-- Add `serve --service`. It opens `Service` with `Config` built from `Settings`, and the web page
-  and `pair` command talk to it.
-- Check: `e2e.sh`, video part, against `--service`.
+**Step 2 · Bring in xv's platform (M). Done.**
+- `crates/host/src/desktop/` holds xv's `Kde` with `curtain.rs`, `window.rs`, `held.rs` and the
+  Linux half of `steam.rs`, on the host crate's own modules. Names that said xv now say
+  Streetlight, including the Steam launch wrapper it recognises (`streetlight-host`); the
+  `steam-run` command itself is NOW-3.
+- `serve --service` opens the service from `settings.json` (`desktop::Host`): the encoders on the
+  render node, HDR metadata when there is a 10-bit encoder, 240 fps, the maximum bitrate, adaptive
+  bitrate, live frame-rate changes, and `Permissions::legacy()` for new devices. The service is
+  opened before the web server's runtime and halted after it, on Ctrl+C or SIGTERM, so a curtain
+  always gives the monitors back.
+- Its web API so far: `/api/status` in the KDE host's shape (with the virtual output's name),
+  `/api/pair`, `/api/sharing` and `/api/viewer/disconnect`. `streetlight-host pair` works
+  unchanged.
+- Checked on the live desktop (2026-12-17): the video part of `e2e.sh` against `serve --service`
+  gave 468 frames at 60 fps and 37 Mbit/s, none lost, a clean decode, sealed probes, and a status
+  with the stream and the viewer's report. The virtual monitor was gone afterwards. The step 0
+  run had 464.
 
 **Step 3 · KDE features in the platform (L).**
 - KWin apps with window placement and `stop_on_disconnect`
