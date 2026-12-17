@@ -159,12 +159,9 @@ pub fn run(command: &[OsString]) -> Result<()> {
     };
     let mut lease = match UnixStream::connect(&path) {
         Ok(socket) => socket,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
+        // No stream to join, whatever the reason (none waiting, or a runtime path too long for
+        // a socket). The note decides whether one asked for the game.
+        Err(_) => {
             let pending = path.with_extension("pending");
             if pending.try_exists()? {
                 let _lock = lock_launch(&path)?;
@@ -173,7 +170,6 @@ pub fn run(command: &[OsString]) -> Result<()> {
             }
             return Err(Command::new(program).args(args).exec().into());
         }
-        Err(error) => return Err(error.into()),
     };
     lease.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     lease.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;

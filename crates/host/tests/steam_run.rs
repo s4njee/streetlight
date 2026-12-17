@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,17 @@ fn with_no_stream_waiting_the_game_runs_as_usual_with_its_exact_arguments() {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.starts_with("two words|") && stdout.trim_end().ends_with("ff"), "{stdout}");
+}
+
+/// A runtime directory too long for a Unix socket path means no stream can be waiting.
+#[test]
+fn a_runtime_path_too_long_for_a_socket_still_runs_the_game() {
+    let scratch = Scratch::new();
+    let runtime = scratch.runtime.join("r".repeat(120));
+    std::fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let output = scratch.wrapper(["echo", "played"]).env("XDG_RUNTIME_DIR", &runtime).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "played");
 }
 
 /// The host left its note, but its stream ended before Steam started the game: the game must
