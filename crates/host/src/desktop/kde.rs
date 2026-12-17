@@ -56,8 +56,8 @@ pub struct Kde {
     can_arrange: bool,
     window: Option<Window>,
     /// `settings.embed_cursor`: show the cursor, in the picture or apart from it. Off hides it.
-    embed_cursor: bool,
-    rc_mode: String,
+    embed_cursor: AtomicBool,
+    rc_mode: Mutex<String>,
     clipboard: Option<DesktopClipboard>,
     service: OnceLock<Weak<Service>>,
     session: Mutex<Option<Session>>,
@@ -347,8 +347,8 @@ impl Kde {
                 std::env::split_paths(&path).any(|dir| dir.join("kscreen-doctor").is_file())
             }),
             window: None,
-            embed_cursor: true,
-            rc_mode: "VBR".into(),
+            embed_cursor: AtomicBool::new(true),
+            rc_mode: Mutex::new("VBR".into()),
             clipboard: None,
             service: OnceLock::new(),
             session: Mutex::new(None),
@@ -356,12 +356,17 @@ impl Kde {
         })
     }
 
-    /// Applies the host's settings: the cursor, the rate control, and the clipboard.
+    /// Applies the host's settings and finds the clipboard tools.
     pub fn configure(mut self, settings: &Settings) -> Self {
-        self.embed_cursor = settings.embed_cursor;
-        self.rc_mode = settings.rc_mode.clone();
+        self.apply(settings);
         self.clipboard = DesktopClipboard::probe();
         self
+    }
+
+    /// The settings that apply from the next stream: the cursor and the rate control.
+    pub fn apply(&self, settings: &Settings) {
+        self.embed_cursor.store(settings.embed_cursor, Ordering::Relaxed);
+        *self.rc_mode.lock().unwrap() = settings.rc_mode.clone();
     }
 
     /// For the person at the host using a file picker: lets go of all remote input held down and
@@ -476,7 +481,7 @@ impl Kde {
             source,
             cursor: if format.cursor_metadata {
                 CursorMode::Metadata
-            } else if game.is_some() || self.window.is_some() || !self.embed_cursor {
+            } else if game.is_some() || self.window.is_some() || !self.embed_cursor.load(Ordering::Relaxed) {
                 CursorMode::Hidden
             } else {
                 CursorMode::Embedded
@@ -491,7 +496,7 @@ impl Kde {
                 hdr_metadata: format.hdr_metadata.clone(),
                 color: format.color,
                 render_node: self.render_node.clone(),
-                rc_mode: self.rc_mode.clone(),
+                rc_mode: self.rc_mode.lock().unwrap().clone(),
             },
             force_idr: force_idr.clone(),
         };
@@ -1018,7 +1023,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_cursor_metadata(&self) -> bool {
-        self.embed_cursor && self.window.is_none()
+        self.embed_cursor.load(Ordering::Relaxed) && self.window.is_none()
     }
 
     fn clipboard_available(&self) -> bool {

@@ -6,7 +6,18 @@ use serde::{Deserialize, Serialize};
 use streetlight_host_core::transfer::{LocalTransfer, SessionFiles};
 use streetlight_proto::transfer::{Action, Direction, Failure, Reply};
 
-use crate::server::AppState;
+/// What the local file page and command need from a host.
+pub(crate) trait LocalFiles: Send + Sync + 'static {
+    /// The active session's file room, if its id is `room`.
+    fn host_files(&self, room: &str) -> Option<Arc<SessionFiles>>;
+    fn host_file_room(&self) -> Option<String>;
+    /// Holds remote input while a picker on the host is open: it is the local person's consent,
+    /// not something a viewer may click. Waits for input being delivered.
+    fn hold_input_for_picker(self: Arc<Self>) -> impl std::future::Future<Output = PickerHold> + Send;
+}
+
+/// Remote input is held while the box lives; `Busy` while another picker is open.
+pub(crate) type PickerHold = std::result::Result<Box<dyn Send>, Failure>;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
@@ -95,7 +106,7 @@ impl Snapshot {
     }
 }
 
-pub(crate) async fn dialog(state: Arc<AppState>, request: DialogRequest) -> Result {
+pub(crate) async fn dialog(state: Arc<impl LocalFiles>, request: DialogRequest) -> Result {
     let id = match &request {
         DialogRequest::Status { room }
         | DialogRequest::OfferFile { room }
@@ -133,7 +144,7 @@ pub(crate) async fn dialog(state: Arc<AppState>, request: DialogRequest) -> Resu
     }
 }
 
-pub(crate) async fn cli(state: Arc<AppState>, request: CliRequest) -> Result {
+pub(crate) async fn cli(state: Arc<impl LocalFiles>, request: CliRequest) -> Result {
     match request {
         CliRequest::Status => match state.host_file_room().and_then(|id| state.host_files(&id)) {
             Some(room) => read(room).await,
@@ -204,13 +215,13 @@ fn cancel(room: &SessionFiles, id: &str, incoming: bool) -> std::result::Result<
 }
 
 async fn pick(
-    state: Arc<AppState>,
+    state: Arc<impl LocalFiles>,
     directory: bool,
     destination: bool,
 ) -> std::result::Result<PathBuf, FileError> {
     // Keep the input lease until the dialog closes, even if the browser is closed.
     tokio::spawn(async move {
-        let _pause = state.begin_file_picker().await?;
+        let _pause = state.hold_input_for_picker().await?;
         let chooser = SelectedFiles::open_file()
             .title(if destination {
                 "Choose where Streetlight should save the incoming item"

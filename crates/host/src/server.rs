@@ -968,6 +968,20 @@ fn _codec_names(c: Codec) -> &'static str {
     }
 }
 
+impl crate::files::LocalFiles for AppState {
+    fn host_files(&self, room: &str) -> Option<Arc<SessionFiles>> {
+        AppState::host_files(self, room)
+    }
+
+    fn host_file_room(&self) -> Option<String> {
+        AppState::host_file_room(self)
+    }
+
+    async fn hold_input_for_picker(self: Arc<Self>) -> crate::files::PickerHold {
+        self.begin_file_picker().await.map(|picker| Box::new(picker) as Box<dyn Send>)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

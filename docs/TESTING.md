@@ -465,3 +465,26 @@ newly paired devices had no controller grant, and touch never reached the platfo
 
 Within a few percent of the baseline. Reorder delivered 891 frames this time, so the baseline's 855 was the slow
 run. The longer max gaps are again in the first second.
+
+### With the whole web API on the service (step 4, 2026-12-17)
+
+`scripts/web-api.sh` checks the host page's API against `serve --service` while a viewer streams: status, PIN
+entry, host chat, the file room, settings (which apply at once and which need a restart, and that new app commands
+need confirming), device grants, and that mutations need the token. It runs itself in a private network
+namespace, so it can run beside an installed host, and opens no file picker. All 15 checks passed, with no
+warnings in the host log.
+
+`STREETLIGHT_SERVE=--service scripts/e2e.sh`: `PASS: video, gated input, gamepad, audio, webview UI`. 465 frames
+at 59.9 fps and 37.0 Mbit/s, none lost; the tone arrived at −31.0 dBFS.
+
+`STREETLIGHT_SERVE=--service scripts/loss-matrix.sh` (artifacts `/tmp/streetlight-loss.CbH88Jjh`):
+
+| Impairment | Frames | Lost | FEC recovered | IDR requests | Keyframes | Dropped packets | Max gap ms | Max recovery ms | Decode errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| none | 889 | 0 | 0 | 1 | 1 | 0 | 161.89 | 0.00 | 0 |
+| random2 | 888 | 0 | 492 | 1 | 1 | 1040 | 198.52 | 0.00 | 0 |
+| random10 | 861 | 25 | 854 | 26 | 26 | 5409 | 183.01 | 29.93 | 0 |
+| burst | 524 | 379 | 39 | 236 | 106 | 9260 | 299.95 | 263.34 | 0 |
+| reorder | 892 | 0 | 3 | 1 | 1 | 0 | 150.26 | 0.00 | 0 |
+
+Against the baseline, every row is within a few percent; reorder is back to a full run.

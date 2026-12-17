@@ -165,9 +165,21 @@ it knows, and its config keeps adaptive bitrate on. xv builds `StreamFormat` by 
 - **Checked on the live desktop (2026-12-17):** `e2e.sh` passed in full against
   `serve --service`, and the loss matrix matched the baseline (docs/TESTING.md).
 
-**Step 4 · Web page and scripts on the service (M).**
-- Point `web.rs` at the service: status, PIN, devices, sharing, chat, files and settings.
-- Run all of `e2e.sh` and `loss-matrix.sh` against `--service`, and compare with step 0.
+**Step 4 · Web page and scripts on the service (M). Done.**
+- `web.rs` serves the whole page API from the service: status, PIN, devices, sharing,
+  disconnect, chat, files (the page's picker and the `files` command) and settings.
+- `files.rs` works with either host through a small `LocalFiles` trait. On the service, the
+  picker holds remote input with `Kde::hold_input`.
+- **Device grants.** The page shows Controllers, Launch apps and Curtain mode for each device on
+  a host that offers them (status `grants`). Without these switches, turning control off and on
+  would leave a device without controllers, because the service drops that grant with control.
+- **Settings** are saved at once. Apps, the cursor and the rate control apply from the next
+  stream. The name, GPU, bitrate cap, adaptive bitrate and HDR metadata need a restart, and the
+  page says so.
+- `scripts/web-api.sh` checks the API live in a private network namespace.
+- **Checked on the live desktop (2026-12-17):** `web-api.sh` passed, `e2e.sh` passed in full
+  against `--service`, and the loss matrix matched step 0 (docs/TESTING.md).
+- Switching `serve` and the installed unit to the service is still step 6.
 
 **Step 5 · Portal mode (M).** A `Portal` platform for `serve --portal --service`. Check it on a GNOME
 or wlroots session, as the portal path was checked before.

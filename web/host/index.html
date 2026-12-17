@@ -341,7 +341,7 @@ async function refresh() {
   }
 
   $("noclients").hidden = s.clients.length > 0;
-  const nextVersion = JSON.stringify([s.clients, s.clipboard_available, s.files_available]);
+  const nextVersion = JSON.stringify([s.clients, s.clipboard_available, s.files_available, s.grants]);
   if (devicesVersion === nextVersion) return;
   devicesVersion = nextVersion;
   $("clients").replaceChildren(...s.clients.map(c => {
@@ -354,11 +354,18 @@ async function refresh() {
     const grants = [["view", "View"], ["control", "Control"], ["audio", "Audio"], ["chat", "Chat"]];
     if (s.clipboard_available) grants.push(["clipboard_read", "Read host clipboard"], ["clipboard_write", "Write host clipboard"]);
     if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
+    // Grants beyond permissions, on hosts that have them; controllers also need control.
+    const extra = {};
+    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Curtain mode"]]) {
+      if (s.grants?.[key]) { grants.push([key, name]); extra[key] = !!c[key]; }
+    }
+    const current = {...rules, ...extra};
     for (const [key, name] of grants) {
       const label = document.createElement("label"), input = document.createElement("input");
-      input.type = "checkbox"; input.checked = !!rules[key]; input.disabled = key !== "view" && !rules.view;
+      input.type = "checkbox"; input.checked = !!current[key];
+      input.disabled = (key !== "view" && !rules.view) || (key === "gamepad" && !rules.control);
       input.onchange = async () => {
-        const next = {...rules, [key]:input.checked};
+        const next = {...current, [key]:input.checked};
         await api("/api/clients/" + c.fingerprint, { method: "PUT", body: JSON.stringify(next) });
         refresh();
       };
@@ -421,9 +428,9 @@ async function saveSettings() {
     await loadSettings();
     return;
   }
-  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, confirm: changed }) });
+  const saved = await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, confirm: changed }) });
   savedCommands = commands();
-  text($("savemsg"), "Saved.");
+  text($("savemsg"), saved?.restart ? "Saved. Restart the host to apply the name, GPU and bitrate settings." : "Saved.");
   renderApps();
 }
 

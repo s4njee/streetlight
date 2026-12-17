@@ -291,18 +291,7 @@ async fn put_settings(
     Json(update): Json<SettingsUpdate>,
 ) -> StatusCode {
     let mut current = s.settings.lock().unwrap();
-    // Keep ordering within duplicate IDs: launch selects the first matching app,
-    // so moving/removing a commandless shadow entry can change what gets executed.
-    let commands = |settings: &Settings| {
-        // Where it runs counts too: gamescope wraps the command in another program
-        type Launch = (Option<String>, crate::config::Compositor, Vec<String>);
-        let mut by_id = std::collections::BTreeMap::<String, Vec<Launch>>::new();
-        for app in &settings.apps {
-            by_id.entry(app.id.clone()).or_default().push((app.command.clone(), app.compositor, app.gamescope_args.clone()));
-        }
-        by_id.retain(|_, commands| commands.iter().any(|c| c.0.is_some()));
-        by_id
-    };
+    let commands = app_commands;
     let changed = commands(&current) != commands(&update.settings);
     if changed && !update.confirm {
         return StatusCode::CONFLICT;
@@ -317,6 +306,20 @@ async fn put_settings(
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+type Launch = (Option<String>, crate::config::Compositor, Vec<String>);
+
+/// What each app id runs. Ordering within duplicate IDs counts: launch selects the first
+/// matching app, so moving or removing a commandless shadow entry can change what runs. Where
+/// it runs counts too: gamescope wraps the command in another program.
+fn app_commands(settings: &Settings) -> std::collections::BTreeMap<String, Vec<Launch>> {
+    let mut by_id = std::collections::BTreeMap::<String, Vec<Launch>>::new();
+    for app in &settings.apps {
+        by_id.entry(app.id.clone()).or_default().push((app.command.clone(), app.compositor, app.gamescope_args.clone()));
+    }
+    by_id.retain(|_, commands| commands.iter().any(|c| c.0.is_some()));
+    by_id
 }
 
 /// `streetlight-host pair 1234` — submit a PIN to a running host without a browser.
@@ -376,9 +379,9 @@ fn local_post(port: u16, endpoint: &str, body: serde_json::Value) -> anyhow::Res
     Ok(serde_json::from_str(response)?)
 }
 
-/// The web API for `serve --service` (NOW-2): the status the page and test scripts read, PIN
-/// entry, pausing and disconnecting, in the same shapes as the KDE host's own API. The rest of
-/// the page's API moves over in step 4.
+/// The web API for `serve --service` (NOW-2), in the same shapes as the KDE host's own API, so
+/// the page, `streetlight-host pair` and `files`, and the test scripts work with either. Device
+/// changes may also carry the controller, app and curtain grants, which only the service has.
 pub async fn run_service(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let token = new_token();
@@ -388,8 +391,13 @@ pub async fn run_service(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
     let app = Router::new()
         .route("/api/status", get(service_status))
         .route("/api/pair", post(service_pin))
+        .route("/api/chat", post(service_chat))
+        .route("/api/files", post(service_file_dialog))
+        .route("/api/files/terminal", post(service_file_terminal))
+        .route("/api/clients/{fp}", delete(service_unpair).put(service_device))
         .route("/api/sharing", post(service_sharing))
         .route("/api/viewer/disconnect", post(service_disconnect))
+        .route("/api/settings", get(service_settings).put(service_save_settings))
         .fallback(get(static_file).with_state(token))
         .with_state(host)
         .layer(middleware::from_fn_with_state(api, guard));
@@ -405,7 +413,7 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
     let app = host.kde.app();
     let pending = s.pending.as_ref().map(|p| json!({ "client_name": p.client_name, "fingerprint": p.fingerprint, "owner": p.owner }));
     Json(json!({
-        "host_name": host.settings.host_name,
+        "host_name": host.settings().host_name,
         "host_fingerprint": host.service.fingerprint(),
         "version": env!("CARGO_PKG_VERSION"),
         "status": {
@@ -428,7 +436,12 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
             "app_running": app.as_ref().is_some_and(|a| a.2),
         },
         "pending": pending,
-        "clients": s.devices,
+        "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
+            "paired_at": d.paired_at, "permissions": d.permissions, "gamepad": d.gamepad, "apps": d.apps,
+            "curtain": d.curtain })).collect::<Vec<_>>(),
+        // The grants beyond `permissions` this host offers
+        "grants": { "gamepad": host.kde.accepts_gamepads(), "apps": host.kde.supports_apps(),
+            "curtain": host.kde.supports_curtain() },
         "clipboard_available": s.clipboard_available,
         "files_available": s.files_available,
         "sharing": s.sharing,
@@ -454,4 +467,79 @@ async fn service_sharing(State(host): State<Arc<crate::desktop::Host>>, Json(sha
 async fn service_disconnect(State(host): State<Arc<crate::desktop::Host>>) -> StatusCode {
     host.service.disconnect_viewer();
     StatusCode::NO_CONTENT
+}
+
+type ServiceHost = State<Arc<crate::desktop::Host>>;
+
+async fn service_chat(State(host): ServiceHost, Json(request): Json<streetlight_host_core::chat::LocalRequest>)
+    -> Json<streetlight_proto::control::ChatReply> {
+    Json(tokio::task::spawn_blocking(move || host.service.local_chat(request)).await
+        .unwrap_or(streetlight_proto::control::ChatReply::Denied))
+}
+
+async fn service_file_dialog(State(host): ServiceHost, Json(request): Json<files::DialogRequest>) -> Json<serde_json::Value> {
+    file_response(files::dialog(host, request).await)
+}
+
+async fn service_file_terminal(State(host): ServiceHost, headers: axum::http::HeaderMap,
+                               Json(request): Json<files::CliRequest>) -> Response {
+    // As `local_file_terminal`: paths come only from the command line, never a browser.
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    file_response(files::cli(host, request).await).into_response()
+}
+
+/// A device's permissions, and optionally its controller, app and curtain grants.
+#[derive(Deserialize)]
+struct DevicePolicy {
+    #[serde(flatten)]
+    permissions: streetlight_proto::control::Permissions,
+    gamepad: Option<bool>,
+    apps: Option<bool>,
+    curtain: Option<bool>,
+}
+
+async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(policy): Json<DevicePolicy>) -> StatusCode {
+    let Some(device) = host.service.status().devices.into_iter().find(|d| d.fingerprint == fp) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let result = tokio::task::spawn_blocking(move || host.service.set_device_extended_grants(&fp, policy.permissions,
+        policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), device.wake,
+        policy.curtain.unwrap_or(device.curtain))).await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn service_unpair(State(host): ServiceHost, Path(fp): Path<String>) -> StatusCode {
+    if !host.service.status().devices.iter().any(|d| d.fingerprint == fp) {
+        return StatusCode::NOT_FOUND;
+    }
+    match tokio::task::spawn_blocking(move || host.service.set_device_policy(&fp, None)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn service_settings(State(host): ServiceHost) -> Json<Settings> {
+    Json(host.settings())
+}
+
+/// As `put_settings`, which this shares its app-command check with. Replies with whether the
+/// change needs a restart.
+async fn service_save_settings(State(host): ServiceHost, Json(update): Json<SettingsUpdate>) -> Response {
+    let changed = app_commands(&host.settings()) != app_commands(&update.settings);
+    if changed && !update.confirm {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let next = update.settings;
+    if changed {
+        tracing::warn!(old = ?app_commands(&host.settings()), new = ?app_commands(&next), "app command configuration changed via web API");
+    }
+    match tokio::task::spawn_blocking(move || host.save_settings(next)).await {
+        Ok(Ok(restart)) => Json(json!({ "restart": restart })).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }

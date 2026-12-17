@@ -10,20 +10,23 @@ mod kde;
 mod steam;
 mod window;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use streetlight_host_core::desktop::{Config, Service};
 use streetlight_proto::control::Permissions;
 
 use crate::config::{Settings, config_dir};
+use streetlight_proto::transfer::Failure;
 pub use kde::{Kde, hardware_encode_profiles};
 
-/// The service, its platform and the settings it was opened with.
+/// The service, its platform and the host's settings.
 pub struct Host {
     pub service: Arc<Service>,
     pub kde: Arc<Kde>,
-    pub settings: Settings,
+    settings: Mutex<Settings>,
+    /// What the service was opened with: changes to these apply after a restart.
+    opened: serde_json::Value,
 }
 
 impl Host {
@@ -35,7 +38,45 @@ impl Host {
         let service = Arc::new(Service::open(config, kde.clone())?);
         kde.attach(&service);
         tracing::info!(control = service.port(), media = service.media_port(), output = kde.output(), "desktop service ready");
-        Ok(Self { service, kde, settings })
+        let opened = restart_settings(&settings);
+        Ok(Self { service, kde, settings: Mutex::new(settings), opened })
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    /// Saves the settings. Apps, the cursor and the rate control apply from the next stream;
+    /// returns whether the rest needs the host restarted.
+    pub fn save_settings(&self, next: Settings) -> std::io::Result<bool> {
+        let mut current = self.settings.lock().unwrap();
+        next.save()?;
+        self.kde.apply(&next);
+        let restart = restart_settings(&next) != self.opened;
+        *current = next;
+        Ok(restart)
+    }
+}
+
+/// The settings the service is opened with.
+fn restart_settings(settings: &Settings) -> serde_json::Value {
+    serde_json::json!([settings.host_name, settings.render_node, settings.max_bitrate_kbps,
+        settings.adaptive_bitrate, settings.hdr_metadata])
+}
+
+impl crate::files::LocalFiles for Host {
+    fn host_files(&self, room: &str) -> Option<Arc<streetlight_host_core::transfer::SessionFiles>> {
+        self.service.session_files(room)
+    }
+
+    fn host_file_room(&self) -> Option<String> {
+        self.service.status().files_room
+    }
+
+    async fn hold_input_for_picker(self: Arc<Self>) -> crate::files::PickerHold {
+        let kde = self.kde.clone();
+        let hold = tokio::task::spawn_blocking(move || kde.hold_input()).await.map_err(|_| Failure::Io)?;
+        hold.map(|hold| Box::new(hold) as Box<dyn Send>).ok_or(Failure::Busy)
     }
 }
 
@@ -63,5 +104,6 @@ fn config(settings: &Settings, kde: &Kde) -> Result<Config> {
     config.new_device_permissions = Permissions::legacy();
     config.new_device_controllers_and_apps = true;
     config.mdns_txt.insert("v".into(), env!("CARGO_PKG_VERSION").into());
+    config.files = true;
     Ok(config)
 }
