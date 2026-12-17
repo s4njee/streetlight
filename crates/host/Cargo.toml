@@ -42,5 +42,8 @@ steam-vdf-parser = "0.1.2"
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
 bindgen = "0.72"

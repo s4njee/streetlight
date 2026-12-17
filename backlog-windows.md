@@ -270,7 +270,7 @@ reason to do them now.
 
 **WIN-501: As a player, Steam games start into a stream while desktop Steam is open.**
 Acceptance: finish **gamescope G3** (docs/GAMESCOPE.md §2B).
-- `streetlight-run %command%` in a game's launch options runs the game in a headless
+- `streetlight-host steam-run %command%` in a game's launch options runs the game in a headless
   gamescope sized to the stream when a stream asked for it, and runs it normally
   otherwise.
 - Forza Horizon and Cyberpunk start from the Windows app list and never appear on
@@ -412,7 +412,7 @@ Acceptance, recorded in `docs/WINDOWS-DEVICE-MATRIX.md` and docs/TESTING.md:
 **WIN-704: As a maintainer, the docs cover Windows.**
 Acceptance: README gets a "Windows viewer" section (install, first pairing, Steam
 recipe, shortcuts). ARCHITECTURE.md gets the Windows decode/present path. APPS.md
-gets the Steam import and `streetlight-run` recipe. plan-desktop.md DT-401 links
+gets the Steam import and `streetlight-host steam-run` recipe. plan-desktop.md DT-401 links
 here and is marked done when W7 passes.
 
 ---

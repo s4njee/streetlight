@@ -72,9 +72,10 @@ meet, every feature is built twice or is missing on KDE.
 `scripts/e2e.sh` and the loss matrix match their earlier results.
 *Plan:* [plan-kde-host.md](plan-kde-host.md). xv already has most of the KDE platform.
 
-**NOW-3 · Finish Steam games with Steam already open (M).**
-`capture/gamescope/steam.rs` has the launch handshake, but nothing calls it and there's no
-`streetlight-run` command.
+**NOW-3 · Finish Steam games with Steam already open (M). Built 2026-12-17; not yet tried
+with real games.**
+The host side came with NOW-2, and `streetlight-host steam-run %command%` is the wrapper for a
+game's launch options. Tests run it against a fake host and a fake gamescope.
 *Done when:* GAMESCOPE.md G3 passes with two real games. Same as WIN-501.
 
 **NOW-4 · Clipboard and chat in the Linux/Pi and Mac viewers (M).**

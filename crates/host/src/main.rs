@@ -11,6 +11,8 @@ const USAGE: &str = "usage:
   streetlight-host [serve]              run the host on KDE Plasma (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host serve --portal       run the host through the XDG desktop portal, for other desktops
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
+  streetlight-host steam-run %command%  Steam launch options for a game the host may stream: runs it in the
+                                        stream's headless gamescope, or as usual when no stream asked for it
   streetlight-host files status         inspect the active file exchange
   streetlight-host files offer <path>   offer one local file or folder
   streetlight-host files approve <id> <folder> [--as <name>]
@@ -23,7 +25,8 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args()` would panic on a game argument that isn't UTF-8; `steam-run` reads the originals.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         None => serve(),
         Some("serve") if args.len() == 1 => serve(),
@@ -38,6 +41,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("capture-test") => capture_test(&args[1..]),
+        // Steam's own argument vector, which need not be UTF-8
+        Some("steam-run") => {
+            let command: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+            capture::gamescope::steam::run(&command)
+        }
         Some("files") => web::files_cli(&args[1..], WEB_PORT),
         _ => {
             eprintln!("{USAGE}");

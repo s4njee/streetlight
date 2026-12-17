@@ -48,9 +48,13 @@ running* (`-e -- steam -gamepadui`). If Steam is running, the host refuses
 with "quit Steam on the PC first", rather than letting the game open on
 the desktop.
 
-**B. Steam starts gamescope, streetlight finds it (G3).** A small wrapper,
-`streetlight-run`, goes in a game's Steam launch options:
-`streetlight-run %command%`.
+**B. Steam starts gamescope, streetlight finds it (G3).** The host's own
+wrapper goes in a game's Steam launch options:
+`streetlight-host steam-run %command%`. If Steam can't find `streetlight-host` on its
+`PATH`, give the full path, such as `"/home/you/.cargo/bin/streetlight-host" steam-run %command%`.
+The host streams a Steam game this way only when the active Steam account's launch
+options for it have exactly this form; otherwise it starts the game in its own gamescope
+(section A), which needs Steam closed on the PC.
 - When no streetlight stream is waiting, it just `exec`s `%command%`, so playing on the PC is unchanged.
 - When an app stream asked for that game (the host leaves a short-lived note at `$XDG_RUNTIME_DIR/streetlight/launch`), it `exec`s `gamescope --backend headless -W … -H … -r … -- %command%` and reports its PID to the host over a Unix socket.
 
@@ -75,7 +79,7 @@ they're actually run, with Steam open.
   - Ask for BT.709 limited range, so the colour signalling matches the encoder's.
 - **`input.rs`:** an `InputSink` trait with two implementations, `Uinput` (now) and `Libei`. The session picks `Libei` for keyboard, mouse and touch-as-pointer while the source is gamescope; gamepads always go through uinput. `kwin_set` and placement aren't called for gamescope streams.
 - **`server.rs`:** no KWin virtual output and no `placement::Placement` for a gamescope app. `/api/status` reports `compositor`, the gamescope PID and the node.
-- **`bin/streetlight-run` (new, G3):** the wrapper in section 2B, plus the host's launch note and socket.
+- **`streetlight-host steam-run` (G3):** the wrapper in section 2B (`capture/gamescope/steam.rs`), plus the host's launch note and socket.
 - **Docs:** APPS.md gets the `compositor` field, the Steam rule and the launch-option recipe; ARCHITECTURE.md gets the second source.
 
 ## 4. Stories
@@ -117,9 +121,10 @@ and wheel from the iPad and the Linux client reach the game. During the
 stream, nothing typed on the client reaches the desktop (checked with a
 focused text field on the desktop). Gamepads behave as before.
 
-**G3 — Steam games with Steam open (M).** `streetlight-run`, the launch
-note and the attach path.
-- [ ] Forza and Cyberpunk, with `streetlight-run %command%` as launch options, start from the iPad's app list into gamescope.
+**G3 — Steam games with Steam open (M).** `streetlight-host steam-run`, the launch
+note and the attach path. In place since 2026-12-17; `crates/host/tests/steam_run.rs` checks
+the wrapper against a fake host and a fake gamescope. Not yet checked with real games:
+- [ ] Forza and Cyberpunk, with `streetlight-host steam-run %command%` as launch options, start from the iPad's app list into gamescope.
 - [ ] Started from the PC with no stream, they play on the desktop as before.
 
 **G4 — NV12 straight through (S).** Skip VPP when gamescope sends NV12.

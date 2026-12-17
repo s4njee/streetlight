@@ -3014,6 +3014,7 @@ dependencies = [
  "steamlocate",
  "streetlight-host-core",
  "streetlight-proto",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
