@@ -2,8 +2,8 @@
 //!
 //! [`Kde`] is the platform: KWin capture, VA-API encoding, PipeWire audio and uinput or gamescope
 //! input, from xv's Linux backend. The service runs sessions, pairing and permissions as it does
-//! for the Mac host. `streetlight-host serve --service` runs this path; `serve` still runs the
-//! KDE host's own session code in `server.rs` until the move is finished.
+//! for the Mac host. `streetlight-host serve` runs this; `serve --portal` still runs the older
+//! session code in `server.rs`.
 mod curtain;
 mod held;
 mod kde;

@@ -58,7 +58,7 @@ Streetlight does it the other way round:
 
 | Host | Shares | Needs |
 |---|---|---|
-| **KDE Plasma 6, Wayland** | New monitors, existing monitors, apps and games, with sound and all input | An AMD GPU with VA-API |
+| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 and all input. Curtain mode hides the PC's own monitors | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 
@@ -256,7 +256,7 @@ Streetlight is at version 0.1.0. It is tested on a small set of hardware, so exp
 
 | Part | State |
 |---|---|
-| KDE host, video, sound and recovery from loss | Working |
+| KDE host, video, sound and recovery from loss | Working, on the shared session engine since December 2026 |
 | Linux viewer | Working |
 | Raspberry Pi 5 viewer | Working. Checked for 30 minutes at 4K60 |
 | iPhone and iPad viewer | Working at 720p30. Checked on an iPad Air. Not on a physical iPhone |

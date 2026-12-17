@@ -379,10 +379,11 @@ fn local_post(port: u16, endpoint: &str, body: serde_json::Value) -> anyhow::Res
     Ok(serde_json::from_str(response)?)
 }
 
-/// The web API for `serve --service` (NOW-2), in the same shapes as the KDE host's own API, so
-/// the page, `streetlight-host pair` and `files`, and the test scripts work with either. Device
-/// changes may also carry the controller, app and curtain grants, which only the service has.
-pub async fn run_service(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::Result<()> {
+/// The web API for `serve`, on the desktop service. It has the same shapes as portal mode's
+/// API (`run`), so the page, `streetlight-host pair` and `files`, and the test scripts work with
+/// either. Device changes may also carry the controller, app and curtain grants, which only the
+/// service has.
+pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let token = new_token();
     write_token(&token_path()?, &token)?;

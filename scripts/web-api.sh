@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The host page's web API against `streetlight-host serve --service`: status, PIN, chat, the file
+# The host page's web API against `streetlight-host serve`: status, PIN, chat, the file
 # room, settings and device grants, while a viewer streams. Runs itself in a private network
 # namespace, so it can run beside an installed host. Opens no file picker and sends no input.
 # Needs a KDE Wayland session and a release build.
@@ -21,7 +21,7 @@ HP= CP=
 cleanup() { for p in "$CP" "$HP"; do [[ -n $p ]] && { kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; }; done; }
 trap cleanup EXIT
 echo "Artifacts: $S"
-timeout 90 ./target/release/streetlight-host serve --service > "$S/host.log" 2>&1 & HP=$!
+timeout 90 ./target/release/streetlight-host serve > "$S/host.log" 2>&1 & HP=$!
 for _ in {1..150}; do [[ -f "$XDG_RUNTIME_DIR/streetlight/token" ]] && break; kill -0 "$HP" || { cat "$S/host.log"; exit 1; }; sleep .1; done
 # Pair with a short stream, grant chat and files, then stream again for the checks.
 timeout 40 ./target/release/streetlight-client 127.0.0.1 --windowed --no-input --no-audio --dump "$S/video.hevc" --seconds 3 --size 1920x1080 --fps 60 --bitrate 30000 --report json --report json > "$S/video.log" 2>&1 & CP=$!

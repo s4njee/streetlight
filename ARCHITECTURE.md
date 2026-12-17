@@ -42,9 +42,11 @@ flowchart TB
 The two network paths are the main design decision. Video and audio use UDP, where a late packet is worthless.
 Everything that must arrive uses QUIC.
 
-Streetlight has two host engines. `streetlight-host` is the KDE host described here. The Mac host uses
-`desktop::Service` in `host-core`, which runs the same protocol and lets each platform bring its own capture and
-encoder. Moving the KDE host onto it is [planned](backlog.md).
+Both hosts share one session engine, `desktop::Service` in `host-core`. It runs pairing, permissions, the control
+protocol, adaptive bitrate, audio encoding and the encrypted media. Each platform brings its own capture, encoder and
+input through the `DesktopPlatform` trait. On KDE that is [`Kde`](crates/host/src/desktop/kde.rs), described here; on
+the Mac it is the Swift app, through a C bridge. `serve --portal`, for other desktops, still runs older session code
+in [server.rs](crates/host/src/server.rs) until it moves too.
 
 ## One rule
 
@@ -292,8 +294,8 @@ address changes, so nobody else may be able to send a valid probe:
 Each paired device has its own rights for viewing, control, audio, clipboard, chat and files. The host checks them
 when a feature is used and not only at the start. Only the connection that owns the stream can send input.
 
-On the KDE host, a device that you approve and remember can **view, listen and control** at once. Clipboard, chat and
-files stay off until you allow them. A device that you approve for one connection only can view.
+On the KDE host, a device that you approve and remember can **view, listen and control** at once, and use controllers
+and start apps. Clipboard, chat and files stay off until you allow them. A device that you approve for one connection only can view.
 
 ### What it does not protect
 

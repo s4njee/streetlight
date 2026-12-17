@@ -30,16 +30,19 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | App and game launch | Yes | Yes | **Linux/Pi only** |
 | Game controllers | Yes | Yes | Linux/Pi, iOS. Not Mac or Android |
 | Controller rumble | Yes | Yes | Linux/Pi, iOS. Not tried on real pads (NOW-1) |
-| App details and artwork | Yes | No | None |
+| App details and artwork | Yes | Yes (Steam library, from xv) | None |
 | Images and HTML on the clipboard | Yes | No | None |
 | Wake-on-LAN, and wake through another host | Yes | No | None |
-| Live frame-rate change, resize without restarting | Yes | Bitrate only | Bitrate only |
-| Curtain mode (privacy screen) | Yes | No | None |
-| Input-only sessions | Yes | No | None |
-| Virtual monitors matching the viewer's layout | Yes | No | None |
-| H.264 4:4:4 for sharp text | Yes | Encoder exists, not offered | None |
+| Live frame-rate change, resize without restarting | Yes | Yes | Bitrate only |
+| Curtain mode (privacy screen) | Yes | Yes (from xv) | None |
+| Input-only sessions | Yes | Yes (from xv) | None |
+| Virtual monitors matching the viewer's layout | Yes | Yes (from xv) | None |
+| H.264 4:4:4 for sharp text | Yes | Offered when the encoder has it (from xv) | None |
 | HDR10 | Yes | Guarded; capture blocked | None verified |
-| 5.1 and 7.1 audio | Yes | Capture supports it; streams are stereo | Stereo only |
+| 5.1 and 7.1 audio | Yes | Yes (from xv) | Stereo only |
+
+"From xv": `streetlight-host` has offered these since NOW-2 moved it onto the shared service with xv's KDE
+code. This repository's tests don't exercise them yet.
 
 ## Suggested order
 
@@ -60,7 +63,8 @@ with virtual controllers only.
 *Done when:* an Xbox pad and a DualSense rumble in a real game from the Pi and an iPad, and
 stop promptly when the stream ends. Windows still needs playback (WIN-504).
 
-**NOW-2 · Move `streetlight-host` onto the shared desktop service (L).**
+**NOW-2 · Move `streetlight-host` onto the shared desktop service (L). Done for `serve`
+(2026-12-17); `serve --portal` still runs the old code until plan step 5.**
 The KDE host has its own session code in [server.rs](crates/host/src/server.rs). The Mac
 host uses `host-core`'s `desktop::Service`, where most new features land. Until the two
 meet, every feature is built twice or is missing on KDE.

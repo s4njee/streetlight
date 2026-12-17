@@ -181,15 +181,28 @@ it knows, and its config keeps adaptive bitrate on. xv builds `StreamFormat` by 
   against `--service`, and the loss matrix matched step 0 (docs/TESTING.md).
 - Switching `serve` and the installed unit to the service is still step 6.
 
-**Step 5 · Portal mode (M).** A `Portal` platform for `serve --portal --service`. Check it on a GNOME
-or wlroots session, as the portal path was checked before.
+**Step 5 · Portal mode (M). Not started; step 6 went first.** A `Portal` platform for
+`serve --portal`. Check it on a GNOME or wlroots session, as the portal path was checked before.
+Since step 6 went first, this step also finishes the deletion:
+- `AppState` and the rest of `server.rs`, with its tests
+- the old web router (`web::run`)
+- `tests/web_api.rs`: port its security test to the desktop router
+- `examples/desktop_lab.rs`: move it to `desktop::Host`, or drop it
 
-**Step 6 · Switch over and delete (M).**
-- Make the service the default.
-- Delete `AppState`, the session code and its tests from `server.rs`, and the `--service` flag.
-- Update `ARCHITECTURE.md`, the host-service section of `docs/PROTOCOL.md`, the README's feature
+**Step 6 · Switch over (M). Done, apart from the deletion, which moved to step 5.**
+- `serve` runs the desktop service; `--service` is gone. `serve --portal` still runs `server.rs`,
+  which is now portal mode's code, its tests and the lab example. Trimming it before step 5
+  replaces it would mean editing portal code this KDE desktop can't run.
+- One gap from xv's code is closed. KScreen can reset a new monitor's scale, or KWin move it,
+  just after it appears. For a single virtual monitor, the platform now puts it back each
+  second, up to five times, as the old host did.
+- Updated: `ARCHITECTURE.md`, the host-service section of `docs/PROTOCOL.md`, the README's host
   table and `backlog.md`.
-- Final runs: `e2e.sh`, `loss-matrix.sh`, the Pi viewer launching Steam, and a gamescope game.
+- **Checked on the live desktop (2026-12-17):** `web-api.sh`, `e2e.sh` and `loss-matrix.sh` on
+  plain `serve` all passed and matched step 0 (docs/TESTING.md).
+- **Not run:** the Pi viewer launching Steam, and a gamescope game. Both start games on the
+  desktop.
+- The installed `streetlight-host` (`~/.cargo/bin`) switches when it is reinstalled.
 
 **Afterwards, in xv:** drop its copy of `Kde` and use `streetlight-host`'s.
 

@@ -8,8 +8,8 @@ use anyhow::Result;
 use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, WEB_PORT};
 
 const USAGE: &str = "usage:
-  streetlight-host [serve [--portal]]              run the host (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
-  streetlight-host serve --service      run the host on the shared desktop service (in progress: plan-kde-host.md)
+  streetlight-host [serve]              run the host on KDE Plasma (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
+  streetlight-host serve --portal       run the host through the XDG desktop portal, for other desktops
   streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
   streetlight-host files status         inspect the active file exchange
   streetlight-host files offer <path>   offer one local file or folder
@@ -25,10 +25,9 @@ fn main() -> Result<()> {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => serve(false),
-        Some("serve") if args.len() == 1 => serve(false),
-        Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve(true),
-        Some("serve") if args.get(1).is_some_and(|a| a == "--service") && args.len() == 2 => serve_service(),
+        None => serve(),
+        Some("serve") if args.len() == 1 => serve(),
+        Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve_portal(),
         Some("pair") => {
             let pin = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
             if web::submit_pin_cli(pin, WEB_PORT)? {
@@ -47,17 +46,17 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve(portal: bool) -> Result<()> {
+/// Portal mode still runs the KDE host's original session code (`server.rs`) until it moves to
+/// the desktop service too (step 5 of plan-kde-host.md).
+fn serve_portal() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async {
         let settings = config::Settings::load();
         let identity = streetlight_proto::net::Identity::load_or_create(&config::config_dir(), "host")?;
         let media = media::MediaServer::bind(MEDIA_PORT)?;
-        let state = if portal {
-            let support = capture::portal::Support::probe().await?;
-            tracing::info!(control = support.keyboard_mouse, "XDG portal backend ready; each session requires local approval");
-            server::AppState::new_portal(identity, settings, media, support)
-        } else { server::AppState::new(identity, settings, media) };
+        let support = capture::portal::Support::probe().await?;
+        tracing::info!(control = support.keyboard_mouse, "XDG portal backend ready; each session requires local approval");
+        let state = server::AppState::new_portal(identity, settings, media, support);
         let _mdns = advertise(&state.settings.lock().unwrap().host_name);
         tokio::select! {
             r = server::run(state.clone(), CONTROL_PORT) => r,
@@ -67,15 +66,15 @@ fn serve(portal: bool) -> Result<()> {
     })
 }
 
-/// The host on host-core's desktop service. The service has its own runtime, so it is opened
-/// before the web server's and stopped after it.
-fn serve_service() -> Result<()> {
+/// The host on host-core's desktop service, with the KDE platform. The service has its own
+/// runtime, so it is opened before the web server's and stopped after it.
+fn serve() -> Result<()> {
     let host = std::sync::Arc::new(streetlight_host::desktop::Host::open(config::Settings::load())?);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = rt.block_on(async {
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            r = web::run_service(host.clone(), WEB_PORT) => r,
+            r = web::run_desktop(host.clone(), WEB_PORT) => r,
             _ = tokio::signal::ctrl_c() => Ok(()),
             // A curtain must give the monitors back, so stop cleanly when asked to quit.
             _ = terminate.recv() => Ok(()),

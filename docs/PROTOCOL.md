@@ -103,8 +103,8 @@ a media packet's, which has stream 0 or 1.
 encode natively. It runs QUIC control, pairing, device trust, per-session grants, adaptive bitrate,
 Opus and the encrypted media; the platform implements `desktop::DesktopPlatform` (start/stop a
 capture epoch, typed `InputEvent`s, optional clipboard) and feeds back encoded access units
-(`Service::video`) and stereo PCM (`Service::pcm`). `Service::changes` ticks on pairing prompts,
-session changes and trust changes. The Swift Mac host uses the same service through the C ABI in
-`desktop_ffi.rs` (feature `desktop-ffi`). `Config` sets the ports, limits, codecs, mDNS service type
+(`Service::video`) and PCM in the negotiated channel layout (`Service::pcm`). `Service::changes` ticks on pairing prompts,
+session changes and trust changes. `streetlight-host serve` runs on it with the KDE platform in `crates/host/src/desktop/`, and
+the Swift Mac host uses it through the C ABI in `desktop_ffi.rs` (feature `desktop-ffi`). `Config` sets the ports, limits, codecs, mDNS service type
 and TXT records, so other hosts (xv) can run beside `streetlight-host`. Session file transfer is
 Linux and macOS only; elsewhere it is not offered.

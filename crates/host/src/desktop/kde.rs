@@ -325,7 +325,7 @@ impl Kde {
     /// Finds the output to mirror (the first named one, as Streetlight does) and checks that
     /// KWin and the encoder are there. `render_node` is the VA-API device.
     pub fn probe(render_node: &str) -> Result<Self> {
-        std::env::var_os("WAYLAND_DISPLAY").context("no Wayland session here (WAYLAND_DISPLAY is not set); run `streetlight-host serve --service` inside the KDE session")?;
+        std::env::var_os("WAYLAND_DISPLAY").context("no Wayland session here (WAYLAND_DISPLAY is not set); run `streetlight-host serve` inside the KDE session")?;
         let (output, map) = layout::mirror_target()
             .context("cannot list KWin's outputs (is this KDE Plasma on Wayland?)")?;
         let inventory = layout::inventory().context("cannot read the output layout")?;
@@ -552,6 +552,18 @@ impl Kde {
             // One KWin output, mirrored or ours: absolute input follows it when it moves.
             let followed = (game.is_none() && !target.name.is_empty() && target.regions.is_empty())
                 .then(|| target.name.clone());
+            // KScreen may reset a new monitor's scale, or KWin move it, just after it appears:
+            // put one virtual monitor of ours back beside the others, a few times at most.
+            let mut arrange = match (&format.layout, &followed) {
+                (Some(layout), Some(name)) if game.is_none() && format.curtain.is_none() && self.can_arrange
+                    && let [monitor] = layout.monitors[..]
+                    && let Some(rect) = monitor.logical_rect() =>
+                {
+                    Some((name.clone(), (rect.width as i32, rect.height as i32), monitor.scale()))
+                }
+                _ => None,
+            };
+            let mut arrangements = 0;
             std::thread::Builder::new()
                 .name("sl-controls".into())
                 .spawn(move || {
@@ -613,6 +625,19 @@ impl Kde {
                             let changed = watched.as_ref().is_some_and(|list| {
                                 layout::inventory().is_ok_and(|now| now != *list)
                             });
+                            if let Some((name, size, scale)) = &arrange {
+                                match layout::arrange(name, *size, *scale) {
+                                    Ok(true) => arrangements += 1,
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        tracing::warn!("arranging {name}: {error:#}");
+                                        arrangements = 5;
+                                    }
+                                }
+                                if arrangements >= 5 {
+                                    arrange = None;
+                                }
+                            }
                             let gone = !changed
                                 && followed.as_ref().is_some_and(|name| !follow(&input, name));
                             if (changed || gone)

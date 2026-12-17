@@ -488,3 +488,22 @@ at 59.9 fps and 37.0 Mbit/s, none lost; the tone arrived at −31.0 dBFS.
 | reorder | 892 | 0 | 3 | 1 | 1 | 0 | 150.26 | 0.00 | 0 |
 
 Against the baseline, every row is within a few percent; reorder is back to a full run.
+
+### `serve` on the service by default (step 6, 2026-12-17)
+
+Plain `serve` now runs the desktop service, so the scripts need no `STREETLIGHT_SERVE`. `scripts/web-api.sh` passed.
+`scripts/e2e.sh`: `PASS: video, gated input, gamepad, audio, webview UI`, 466 frames at 60.0 fps and 37.2 Mbit/s, none
+lost; the tone at −30.9 dBFS. `SL_SKIP_BUILD=1 scripts/loss-matrix.sh` (artifacts `/tmp/streetlight-loss.eEus6p0h`):
+
+| Impairment | Frames | Lost | FEC recovered | IDR requests | Keyframes | Dropped packets | Max gap ms | Max recovery ms | Decode errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| none | 879 | 0 | 0 | 1 | 1 | 0 | 211.04 | 0.00 | 0 |
+| random2 | 890 | 0 | 512 | 1 | 1 | 1042 | 168.67 | 0.00 | 0 |
+| random10 | 862 | 29 | 852 | 30 | 30 | 5445 | 171.92 | 15.15 | 0 |
+| burst | 528 | 362 | 41 | 237 | 108 | 9220 | 316.90 | 264.88 | 0 |
+| reorder | 886 | 0 | 5 | 1 | 1 | 0 | 218.03 | 0.00 | 0 |
+
+In line with the baseline. random10 lost 29 frames to the baseline's 22, about 1% of the run; the three service runs
+lost 22, 25 and 29, so that is run-to-run spread. No run logged a warning or left a virtual monitor behind.
+
+Not run: the Pi viewer launching a Steam game, and a gamescope game. Both start games on the host's desktop.
