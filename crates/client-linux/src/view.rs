@@ -12,7 +12,7 @@ use gtk4::{gdk, glib};
 use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace};
 use anyhow::Context;
 
-use crate::decode::DmabufFrame;
+use crate::decode::Picture;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Viewport { x: f64, y: f64, w: f64, h: f64 }
@@ -95,8 +95,50 @@ fn display_scale(widget: &impl IsA<gtk4::Widget>) -> f64 {
     widget.native().and_then(|n| n.surface()).map_or_else(|| f64::from(widget.scale_factor()), |s| s.scale()).max(1.0)
 }
 
+type PlaneSetter = unsafe extern "C" fn(*mut gdk::ffi::GdkMemoryTextureBuilder, u32, usize);
+
+/// GTK 4.20's per-plane setters, looked up at run time: the viewer still starts on an older GTK.
+fn plane_setters() -> Option<(PlaneSetter, PlaneSetter)> {
+    static SETTERS: std::sync::OnceLock<Option<(PlaneSetter, PlaneSetter)>> = std::sync::OnceLock::new();
+    *SETTERS.get_or_init(|| unsafe {
+        let offset = libc::dlsym(libc::RTLD_DEFAULT, c"gdk_memory_texture_builder_set_offset".as_ptr());
+        let stride = libc::dlsym(libc::RTLD_DEFAULT, c"gdk_memory_texture_builder_set_stride_for_plane".as_ptr());
+        (!offset.is_null() && !stride.is_null()).then(|| (std::mem::transmute::<*mut libc::c_void, PlaneSetter>(offset),
+            std::mem::transmute::<*mut libc::c_void, PlaneSetter>(stride)))
+    })
+}
+
+/// Whether GTK takes 4:4:4 planes itself, converting them on the GPU (DESK-5).
+pub fn planar_444() -> bool {
+    std::env::var_os("SL_RGB_444").is_none() && plane_setters().is_some()
+}
+
+/// GDK_MEMORY_G8_B8_R8_444: Y, Cb and Cr planes, 8 bits each, GTK 4.20 and newer.
+const MEMORY_G8_B8_R8_444: i32 = 50;
+
+/// A Sharp text picture as a texture GTK converts itself; None on a GTK older than 4.20.
+pub fn yuv_texture(yuv: crate::decode::YuvFrame, color: &gdk::ColorState) -> Option<gdk::Texture> {
+    let (set_offset, set_stride) = plane_setters()?;
+    let plane = yuv.stride * yuv.height as usize;
+    let builder = gdk::MemoryTextureBuilder::new()
+        .set_width(yuv.width as i32)
+        .set_height(yuv.height as i32)
+        .set_format(gdk::MemoryFormat::__Unknown(MEMORY_G8_B8_R8_444))
+        .set_bytes(Some(&glib::Bytes::from_owned(yuv.planes)))
+        .set_stride(yuv.stride)
+        .set_color_state(color);
+    let raw: *mut gdk::ffi::GdkMemoryTextureBuilder = glib::translate::ToGlibPtr::to_glib_none(&builder).0;
+    for index in 0..3u32 {
+        unsafe {
+            set_offset(raw, index, plane * index as usize);
+            set_stride(raw, index, yuv.stride);
+        }
+    }
+    Some(builder.build())
+}
+
 pub struct FrameMailbox {
-    slot: Mutex<Option<(DmabufFrame, u64, u64)>>,
+    slot: Mutex<Option<(Picture, u64, u64)>>,
 }
 
 impl FrameMailbox {
@@ -106,11 +148,11 @@ impl FrameMailbox {
 
     /// Called from the media thread. Replaces any not-yet-shown frame (never queues).
     /// Returns true if the UI needs to be woken.
-    pub fn put(&self, f: DmabufFrame, decoded_us: u64, capture_local_us: u64) -> bool {
+    pub fn put(&self, f: Picture, decoded_us: u64, capture_local_us: u64) -> bool {
         self.slot.lock().unwrap().replace((f, decoded_us, capture_local_us)).is_none()
     }
 
-    fn take(&self) -> Option<(DmabufFrame, u64, u64)> {
+    fn take(&self) -> Option<(Picture, u64, u64)> {
         self.slot.lock().unwrap().take()
     }
 }
@@ -309,8 +351,27 @@ impl StreamView {
 
     /// Main thread: show the newest decoded frame.
     pub fn present(&self, mailbox: &FrameMailbox) {
-        let Some((f, decoded_us, capture_local_us)) = mailbox.take() else { return };
+        let Some((picture, decoded_us, capture_local_us)) = mailbox.take() else { return };
         if self.client.borrow().is_none() { return; }
+        let f = match picture {
+            Picture::Dmabuf(f) => f,
+            Picture::Yuv(yuv) => {
+                let Some(tex) = yuv_texture(yuv, &self.color.borrow()) else { return };
+                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
+                else { self.picture.set_paintable(Some(&tex)); }
+                *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
+                return;
+            }
+            Picture::Rgb(rgb) => {
+                // Sharp text, already RGB: GTK uploads it as it is.
+                let bytes = glib::Bytes::from_owned(rgb.pixels);
+                let tex = gdk::MemoryTexture::new(rgb.width as i32, rgb.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, rgb.stride);
+                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
+                else { self.picture.set_paintable(Some(&tex)); }
+                *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
+                return;
+            }
+        };
         let display = self.picture.display();
         let mut b = gdk::DmabufTextureBuilder::new()
             .set_display(&display)

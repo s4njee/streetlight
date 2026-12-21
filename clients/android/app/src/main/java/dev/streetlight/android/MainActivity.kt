@@ -506,9 +506,19 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                         HorizontalDivider(color = Rule)
                         listOf(false to "H.264 compatibility", true to "Prefer HEVC").forEach { (hevc, label) ->
                             DropdownMenuItem(text = { Text(label +
-                                if (model.preferHevc != hevc || model.videoNotice != null) " (restart)" else " (selected)") },
+                                if (model.preferred != (if (hevc) VideoCodec.HEVC else VideoCodec.AVC) || model.videoNotice != null) " (restart)"
+                                else " (selected)") },
                                 onClick = { options = false; model.chooseVideo(model.videoMode, hevc) })
                         }
+                    }
+                    if (model.canChooseSharp) {
+                        // Full colour detail for text, from the host's CPU (DESK-5).
+                        val sharp = model.preferred == VideoCodec.SHARP
+                        HorizontalDivider(color = Rule)
+                        DropdownMenuItem(
+                            text = { Text(if (sharp) "Standard video (restart)" else "Sharp text (restart)") },
+                            onClick = { options = false; model.chooseVideo(model.videoMode, if (sharp) VideoCodec.AVC else VideoCodec.SHARP) },
+                        )
                     }
                 }
             }

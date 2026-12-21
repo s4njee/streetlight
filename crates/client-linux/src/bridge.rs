@@ -295,6 +295,8 @@ fn handle(msg: Value) {
         }
         "getSettings" => {
             let mut settings=json!(Settings::load());settings["hdr_supported"]=json!(crate::decode::supports_hdr());
+            // Sharp text needs the host's H.264 4:4:4 too: a host without it streams plain H.264.
+            settings["sharp_supported"]=json!(crate::decode::supports_full_chroma() && !crate::drm::has_request_decoder());
             resolve(id,Ok(settings));
         },
         "setSettings" => {

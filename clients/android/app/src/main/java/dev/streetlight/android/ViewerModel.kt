@@ -106,6 +106,8 @@ internal data class HostDisplay(val id: String?, val label: String, val detail: 
 
 /** The host moves files with viewers (DESK-4). */
 private const val FILE_TRANSFER = 4
+/** H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5) */
+private const val FULL_CHROMA = 8
 
 internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     enum class Phase { Idle, Connecting, Pairing, Starting, ChooseDisplay, Viewing, Reconnecting, Stopping }
@@ -160,13 +162,16 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     internal fun videoDelivery(): DeliveryStats? = liveDelivery
     var videoMode by mutableStateOf(VideoMode.STANDARD)
         private set
-    var preferHevc by mutableStateOf(false)
+    /** The codec asked for first; H.264 when it doesn't play. */
+    var preferred by mutableStateOf(VideoCodec.AVC)
         private set
+    val preferHevc get() = preferred == VideoCodec.HEVC
     var videoNotice by mutableStateOf<String?>(null)
         private set
     val canChooseSmooth get() = sharedVideo.any { it.mode == VideoMode.SMOOTH }
     val canChooseHevc get() = VideoProfile(videoMode, VideoCodec.HEVC) in sharedVideo
     val canChooseAvc get() = VideoProfile(videoMode, VideoCodec.AVC) in sharedVideo
+    val canChooseSharp get() = VideoProfile(videoMode, VideoCodec.SHARP) in sharedVideo
     var controlling by mutableStateOf(false)
         private set
     var directTouch by mutableStateOf(false)
@@ -310,7 +315,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         metrics = VideoMetrics()
         videoNotice = null
         videoMode = VideoMode.STANDARD
-        preferHevc = false
+        preferred = VideoCodec.AVC
         liveDelivery = null
         wantedApp = null
         val endpoint = try { Endpoint.parse(raw) } catch (invalid: IllegalArgumentException) {
@@ -374,7 +379,11 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
         filesSupported = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FILE_TRANSFER }
         val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
-        sharedVideo = localVideo.filter { it.codec.wire in wireNames }.toSet()
+        // Sharp text needs the host's 4:4:4 encoder, and H.264 to fall back to.
+        val fullChroma = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FULL_CHROMA }
+        sharedVideo = localVideo.filter {
+            if (it.codec == VideoCodec.SHARP) fullChroma && VideoCodec.AVC.wire in wireNames else it.codec.wire in wireNames
+        }.toSet()
         check(sharedVideo.isNotEmpty()) { "This computer and Android device do not share a hardware video codec." }
         var default: HostDisplay? = null
         displays = emptyList()
@@ -441,7 +450,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private suspend fun startStream(
         peer: NativeSession,
         target: HostDisplay?,
-        plans: List<VideoProfile> = VideoProfile.candidates(sharedVideo, videoMode, preferHevc),
+        plans: List<VideoProfile> = VideoProfile.candidates(sharedVideo, videoMode, preferred),
         fellBack: Boolean = false,
     ) {
         check(plans.isNotEmpty()) { "No supported video settings for this computer." }
@@ -478,8 +487,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             }
             activeVideo = plan
             recoveryVideo = plans.drop(index + 1)
-            val desiredCodec = if (preferHevc) VideoCodec.HEVC else VideoCodec.AVC
-            videoNotice = if (fellBack || index > 0 || plan.mode != videoMode || plan.codec != desiredCodec && preferHevc)
+            videoNotice = if (fellBack || index > 0 || plan.mode != videoMode || plan.codec != preferred && preferred != VideoCodec.AVC)
                 "Using ${info.label} instead." else null
             hadPicture = false
             liveDelivery = null
@@ -505,8 +513,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseVideoMode(mode: VideoMode) {
-        val next = VideoProfile.candidates(sharedVideo, mode, preferHevc).firstOrNull { it.mode == mode } ?: return
-        chooseVideo(mode, next.codec == VideoCodec.HEVC)
+        val next = VideoProfile.candidates(sharedVideo, mode, preferred).firstOrNull { it.mode == mode } ?: return
+        chooseVideo(mode, next.codec)
     }
 
     private fun ownMonitorSize(mode: VideoMode) =
@@ -518,7 +526,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val old = stream ?: return
         if (phase != Phase.Viewing || on == ownMonitor || (on && !canChooseOwnMonitor)) return
         ownMonitor = on
-        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferHevc), fallback = false)
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferred), fallback = false)
     }
 
     /**
@@ -558,16 +566,17 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun chooseVideo(mode: VideoMode, hevc: Boolean) {
+    fun chooseVideo(mode: VideoMode, hevc: Boolean) = chooseVideo(mode, if (hevc) VideoCodec.HEVC else VideoCodec.AVC)
+
+    fun chooseVideo(mode: VideoMode, codec: VideoCodec) {
         val peer = session ?: return
         val old = stream ?: return
-        if (phase != Phase.Viewing || VideoProfile(mode, if (hevc) VideoCodec.HEVC else VideoCodec.AVC) !in sharedVideo)
-            return
-        if (videoMode == mode && preferHevc == hevc && videoNotice == null) return
+        if (phase != Phase.Viewing || VideoProfile(mode, codec) !in sharedVideo) return
+        if (videoMode == mode && preferred == codec && videoNotice == null) return
         videoMode = mode
-        preferHevc = hevc
+        preferred = codec
         videoNotice = null
-        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, mode, hevc), fallback = false)
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, mode, codec), fallback = false)
     }
 
     private fun recoverVideo(peer: NativeSession, info: VideoSpec): Boolean {
@@ -638,7 +647,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val old = stream ?: return
         if (phase != Phase.Viewing || app?.id == runningApp || (app != null && app !in apps)) return
         wantedApp = app?.id
-        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferHevc), fallback = false)
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferred), fallback = false)
     }
 
     fun selectDisplay(target: HostDisplay) {
@@ -1148,7 +1157,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private fun viewerCaps(): JSONObject {
         val mode = if (localVideo.any { it.mode == VideoMode.SMOOTH }) VideoMode.SMOOTH else VideoMode.STANDARD
         val codecs = JSONArray()
-        localVideo.map { it.codec.wire }.distinct().forEach { codecs.put(it) }
+        // Sharp text is asked for by name; hosts offer it as an extension, not a codec.
+        localVideo.filter { it.codec != VideoCodec.SHARP }.map { it.codec.wire }.distinct().forEach { codecs.put(it) }
         return JSONObject().put("codecs", codecs).put("hdr", false)
             .put("max_width", mode.width).put("max_height", mode.height).put("max_fps", mode.fps)
             .put("cursor_metadata", false).put("audio_channels", AudioPlayback.channelsToAsk(getApplication<Application>()))

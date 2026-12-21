@@ -17,6 +17,40 @@ use crate::gpu::va::drm_fourcc;
 const SWS_BILINEAR: c_int = 2;
 const SWS_FULL_CHR_H_INP: c_int = 0x4000;
 
+struct Band {
+    scale: *mut ff::SwsContext,
+    first: c_int,
+    rows: c_int,
+}
+
+/// One band's conversion, run on its own thread.
+struct Conversion {
+    scale: *mut ff::SwsContext,
+    source: *const u8,
+    stride: c_int,
+    rows: c_int,
+    planes: [*mut u8; 3],
+    linesizes: [c_int; 3],
+    expect: c_int,
+}
+
+// Each band has its own context, reads its own rows and writes its own rows.
+unsafe impl Send for Conversion {}
+unsafe impl Sync for Conversion {}
+
+impl Conversion {
+    fn run(&self) -> bool {
+        let source = [self.source, ptr::null(), ptr::null(), ptr::null()];
+        let strides = [self.stride, 0, 0, 0];
+        let planes = [self.planes[0], self.planes[1], self.planes[2], ptr::null_mut()];
+        let linesizes = [self.linesizes[0], self.linesizes[1], self.linesizes[2], 0];
+        let rows = unsafe {
+            ff::sws_scale(self.scale, source.as_ptr(), strides.as_ptr(), 0, self.rows, planes.as_ptr(), linesizes.as_ptr())
+        };
+        rows == self.expect
+    }
+}
+
 pub(super) fn available() -> bool {
     !unsafe { ff::avcodec_find_encoder_by_name(c"libx264".as_ptr()) }.is_null()
 }
@@ -176,7 +210,9 @@ struct SoftwareEncoder {
     context: *mut ff::AVCodecContext,
     frame: *mut ff::AVFrame,
     packet: *mut ff::AVPacket,
-    scale: *mut ff::SwsContext,
+    /// RGB to 4:4:4, one context for each band of rows converted side by side
+    bands: Vec<Band>,
+    threads: usize,
     source: Option<(c_int, c_int, ff::AVPixelFormat)>,
     source_pixels: Vec<u8>,
     pts: i64,
@@ -195,7 +231,8 @@ impl SoftwareEncoder {
                 context: ff::avcodec_alloc_context3(codec),
                 frame: ff::av_frame_alloc(),
                 packet: ff::av_packet_alloc(),
-                scale: ptr::null_mut(),
+                bands: Vec::new(),
+                threads: std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2).clamp(2, 8)),
                 source: None,
                 source_pixels: Vec::new(),
                 pts: 0,
@@ -219,8 +256,9 @@ impl SoftwareEncoder {
             context.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
             context.gop_size = fps * 2;
             context.max_b_frames = 0;
-            context.thread_count =
-                std::thread::available_parallelism().map_or(2, |n| n.get().min(4) as c_int);
+            // Half the machine, up to 8, as slices of each picture: zerolatency keeps no frame
+            // back. x264 takes 12 ms of CPU for a 1080p frame (DESK-5).
+            context.thread_count = encoder.threads as c_int;
             let mut opts = ptr::null_mut();
             opt(&mut opts, "preset", "ultrafast");
             opt(&mut opts, "tune", "zerolatency");
@@ -262,12 +300,11 @@ impl SoftwareEncoder {
             drm_fourcc::ABGR8888 => Pixel::AV_PIX_FMT_RGBA,
             _ => bail!("KDE returned an unsupported RGB format"),
         };
-        let (width, height) = (desc.width.try_into()?, desc.height.try_into()?);
-        // SIMD conversion may read beyond the last source pixel into padding.
-        self.source_pixels.clear();
-        self.source_pixels.extend_from_slice(pixels);
-        self.source_pixels
-            .resize(pixels.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize, 0);
+        let (width, height): (c_int, c_int) = (desc.width.try_into()?, desc.height.try_into()?);
+        ensure!(
+            pixels.len() >= stride * (height as usize - 1) + width as usize * 4,
+            "the RGB capture is smaller than its size"
+        );
         unsafe {
             ck(
                 ff::av_frame_make_writable(self.frame),
@@ -275,61 +312,96 @@ impl SoftwareEncoder {
             )?;
             let frame = &mut *self.frame;
             if self.source != Some((width, height, format)) {
-                self.scale = ff::sws_getCachedContext(
-                    self.scale,
-                    width,
-                    height,
-                    format,
-                    frame.width,
-                    frame.height,
-                    Pixel::AV_PIX_FMT_YUV444P,
-                    SWS_BILINEAR | SWS_FULL_CHR_H_INP,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                );
-                ensure!(
-                    !self.scale.is_null(),
-                    "could not prepare RGB to 4:4:4 conversion"
-                );
-                let coefficients = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
-                ck(
-                    ff::sws_setColorspaceDetails(
-                        self.scale,
-                        coefficients,
-                        1,
-                        coefficients,
-                        0,
-                        0,
-                        1 << 16,
-                        1 << 16,
-                    ),
-                    "setting the BT.709 matrix",
-                )?;
+                self.free_bands();
+                // At the stream's size, bands of rows convert side by side: nothing is scaled, so
+                // each reads only its own rows. During a resize the capture is scaled whole.
+                let same = (width, height) == (frame.width, frame.height);
+                let count = if same { (self.threads as c_int).min(height / 64).max(1) } else { 1 };
+                for band in 0..count {
+                    let first = height * band / count;
+                    let rows = height * (band + 1) / count - first;
+                    let (out_w, out_h) = if same { (width, rows) } else { (frame.width, frame.height) };
+                    let scale = ff::sws_getContext(
+                        width,
+                        rows,
+                        format,
+                        out_w,
+                        out_h,
+                        Pixel::AV_PIX_FMT_YUV444P,
+                        SWS_BILINEAR | SWS_FULL_CHR_H_INP,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null(),
+                    );
+                    ensure!(!scale.is_null(), "could not prepare RGB to 4:4:4 conversion");
+                    self.bands.push(Band { scale, first, rows });
+                    let coefficients = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
+                    ck(
+                        ff::sws_setColorspaceDetails(
+                            scale,
+                            coefficients,
+                            1,
+                            coefficients,
+                            0,
+                            0,
+                            1 << 16,
+                            1 << 16,
+                        ),
+                        "setting the BT.709 matrix",
+                    )?;
+                }
                 self.source = Some((width, height, format));
             }
-            let planes = [
-                self.source_pixels.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-            ];
-            let strides = [stride.try_into()?, 0, 0, 0];
-            let rows = ff::sws_scale(
-                self.scale,
-                planes.as_ptr(),
-                strides.as_ptr(),
-                0,
-                height,
-                frame.data.as_ptr(),
-                frame.linesize.as_ptr(),
-            );
-            ensure!(
-                rows == frame.height,
-                "did not convert the whole RGB capture"
-            );
+            // SIMD conversion may read past the last source pixel, so the last band reads from a
+            // padded copy; the others read KDE's buffer in place.
+            let last = self.bands.last().expect("a band");
+            let tail = &pixels[last.first as usize * stride..];
+            self.source_pixels.clear();
+            self.source_pixels.extend_from_slice(tail);
+            self.source_pixels
+                .resize(tail.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize, 0);
+            let same = self.bands.len() > 1 || (width, height) == (frame.width, frame.height);
+            let jobs: Vec<Conversion> = self
+                .bands
+                .iter()
+                .enumerate()
+                .map(|(index, band)| {
+                    let source = if index + 1 == self.bands.len() {
+                        self.source_pixels.as_ptr()
+                    } else {
+                        pixels.as_ptr().add(band.first as usize * stride)
+                    };
+                    let row = if same { band.first as isize } else { 0 };
+                    let planes = [0, 1, 2].map(|p| frame.data[p].offset(row * frame.linesize[p] as isize));
+                    Conversion {
+                        scale: band.scale,
+                        source,
+                        stride: stride as c_int,
+                        rows: band.rows,
+                        planes,
+                        linesizes: [frame.linesize[0], frame.linesize[1], frame.linesize[2]],
+                        expect: if same { band.rows } else { frame.height },
+                    }
+                })
+                .collect();
+            let converted = std::thread::scope(|scope| {
+                let (here, others) = jobs.split_last().expect("a band");
+                let others: Vec<_> = others.iter().map(|job| scope.spawn(move || job.run())).collect();
+                let mut all = here.run();
+                for other in others {
+                    all &= other.join().unwrap_or(false);
+                }
+                all
+            });
+            ensure!(converted, "did not convert the whole RGB capture");
         }
         Ok(())
+    }
+
+    fn free_bands(&mut self) {
+        for band in self.bands.drain(..) {
+            unsafe { ff::sws_freeContext(band.scale) };
+        }
     }
 
     fn encode(&mut self, kbps: u32, key: bool, mut sink: impl FnMut(&[u8], bool)) -> Result<()> {
@@ -367,10 +439,81 @@ impl SoftwareEncoder {
 impl Drop for SoftwareEncoder {
     fn drop(&mut self) {
         unsafe {
-            ff::sws_freeContext(self.scale);
+            self.free_bands();
             ff::av_packet_free(&mut self.packet);
             ff::av_frame_free(&mut self.frame);
             ff::avcodec_free_context(&mut self.context);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(width: u32, height: u32) -> EncoderConfig {
+        EncoderConfig {
+            codec: streetlight_proto::control::Codec::H264444,
+            width,
+            height,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            ten_bit: false,
+            hdr_metadata: None,
+            color: streetlight_proto::control::ColorSpace::Sdr709,
+            render_node: String::new(),
+            rc_mode: "CBR".into(),
+        }
+    }
+
+    fn planes(encoder: &SoftwareEncoder) -> Vec<u8> {
+        let frame = unsafe { &*encoder.frame };
+        let mut out = Vec::new();
+        for plane in 0..3 {
+            for row in 0..frame.height as usize {
+                let line = unsafe { frame.data[plane].add(row * frame.linesize[plane] as usize) };
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(line, frame.width as usize) });
+            }
+        }
+        out
+    }
+
+    /// Sharp text (DESK-5): bands of rows converted side by side give exactly the picture one
+    /// conversion of the whole gives, edges included, and a capture of another size still scales.
+    #[test]
+    fn rgb_converts_to_444_in_bands_as_it_does_whole() {
+        if !available() {
+            return eprintln!("no libx264: skipped");
+        }
+        let (width, height, stride) = (333u32, 517u32, 333 * 4 + 52);
+        let pixels: Vec<u8> = (0..stride * height as usize)
+            .map(|i| {
+                let (x, y) = ((i % stride) / 4, i / stride);
+                (x * 7 + y * 13 + (i % 4) * 61 + (x ^ y)) as u8
+            })
+            .collect();
+        let desc = |width, height| va::DmabufDesc {
+            width,
+            height,
+            drm_format: drm_fourcc::XRGB8888,
+            modifier: 0,
+            planes: Vec::new(),
+        };
+        let mut banded = SoftwareEncoder::new(&config(width, height)).unwrap();
+        banded.threads = 8;
+        banded.load(&desc(width, height), &pixels, stride).unwrap();
+        assert_eq!(banded.bands.len(), 8);
+        let mut whole = SoftwareEncoder::new(&config(width, height)).unwrap();
+        whole.threads = 1;
+        whole.load(&desc(width, height), &pixels, stride).unwrap();
+        assert_eq!(whole.bands.len(), 1);
+        assert!(planes(&banded) == planes(&whole), "the bands differ from the whole");
+        // A capture still at its old size while the stream changes: one band that scales.
+        let mut scaled = SoftwareEncoder::new(&config(320, 240)).unwrap();
+        scaled.load(&desc(width, height), &pixels, stride).unwrap();
+        assert_eq!(scaled.bands.len(), 1);
+        let mut produced = false;
+        scaled.encode(20_000, true, |data, key| produced = !data.is_empty() && key).unwrap();
+        assert!(produced, "no keyframe from the scaled capture");
     }
 }

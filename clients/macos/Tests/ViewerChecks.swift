@@ -468,6 +468,25 @@ struct ViewerChecks {
         print("Controller checks passed: buttons, sticks, triggers, motion axes, touchpad and player lights.")
     }
 
+    /// Sharp text (DESK-5): this Mac decodes H.264 4:4:4, and the stream's layer shows it as it
+    /// shows H.264.
+    private static func sharpTextChecks() {
+        precondition(Codec(rawValue: "H264444") == .sharp && Codec.sharp.label == "Sharp text")
+        precondition(FullChroma.decode(Data([0, 0, 0, 1, 0x67])) == .noFormat)
+        precondition(FullChroma.decodes, "this Mac should decode H.264 4:4:4")
+        let info = try! JSONDecoder().decode(StreamInfo.self, from: Data(#"""
+            {"width":64,"height":64,"fps":60,"codec":"H264444","audio_channels":0,"audio_sample_rate":48000}
+            """#.utf8))
+        let media = DesktopMedia(muted: true) {}
+        precondition(media.configure(info))
+        [UInt8](FullChroma.clip).withUnsafeBufferPointer { media.video($0, keyframe: true) }
+        precondition(media.counts.video == 1 && media.counts.recovery == 0, "the 4:4:4 picture was not queued")
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
+        let renderer = media.layer.sampleBufferRenderer
+        precondition(renderer.status != .failed, "the layer failed on 4:4:4: \(String(describing: renderer.error))")
+        print("Sharp text: this Mac decodes H.264 4:4:4, and the stream's layer takes it.")
+    }
+
     private static func unit() {
         let bounds = CGRect(x: 0, y: 0, width: 500, height: 400)
         let picture = VideoGeometry.picture(in: bounds, width: 1920, height: 1080)!
@@ -509,6 +528,7 @@ struct ViewerChecks {
             precondition(AnnexB.sample($0, ranges: ranges, codec: .hevc) == Data([0,0,0,3,0x26,1,0xab]))
         }
         precondition(DesktopKeys.evdev[0] == 30 && DesktopKeys.evdev[123] == 105 && DesktopKeys.evdev[62] == 97)
+        sharpTextChecks()
         var wheel = DesktopScroll()
         precondition(wheel.add(x: -1, y: 1, precise: false) == (-120, 120))
         precondition(wheel.add(x: 0, y: 0.075, precise: true) == (0, 0))

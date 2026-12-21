@@ -63,6 +63,8 @@ final class ViewerModel: ObservableObject {
     /// The Mac's controllers, forwarded while this Mac controls the host
     let controllers = ControllerInput()
     let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    /// Sharp text: this Mac decodes H.264 4:4:4 (DESK-5).
+    let canSharp = FullChroma.decodes
     private let work = DispatchQueue(label: "dev.streetlight.connection", qos: .userInitiated)
     private var generation = UUID()
     private var peer: CorePeer?
@@ -251,7 +253,11 @@ final class ViewerModel: ObservableObject {
         var chosen = codec
         var useVirtual = virtualDisplay
         if let capabilities {
-            if !capabilities.codecs.contains(chosen.rawValue) {
+            // Sharp text needs the host's 4:4:4 encoder; without it, plain H.264.
+            if chosen == .sharp && !(capabilities.fullChroma && capabilities.codecs.contains(Codec.h264.rawValue)) {
+                chosen = .h264
+            }
+            if chosen != .sharp && !capabilities.codecs.contains(chosen.rawValue) {
                 guard let shared = [Codec.h264, .hevc].first(where: { ($0 == .h264 || canHEVC) && capabilities.codecs.contains($0.rawValue) }) else {
                     end("This host and Mac have no video codec in common."); return nil
                 }

@@ -595,11 +595,18 @@ struct ViewerRoot: View {
                 }
                 .accessibilityIdentifier("ownMonitor")
             }
-            if model.canChooseHEVC {
+            if model.canChooseHEVC && model.codec != .sharp {
                 Button(model.codec == .h264 ? "Try HEVC (restarts video)" : "Use H.264 (restarts video)") {
                     model.selectCodec(model.codec == .h264 ? .hevc : .h264)
                 }
                 .accessibilityIdentifier("changeVideoCodec")
+            }
+            if model.canChooseSharp {
+                // Full colour detail for text, from the host's CPU: up to 1440p60 or 4K30 (DESK-5).
+                Button(model.codec == .sharp ? "Use standard video (restarts video)" : "Sharp text (restarts video)") {
+                    model.selectCodec(model.codec == .sharp ? .h264 : .sharp)
+                }
+                .accessibilityIdentifier("sharpText")
             }
             if model.grant?.control == true && model.trackpadAvailable && model.directTouchAvailable {
                 Menu("Input mode", systemImage: "hand.tap") {

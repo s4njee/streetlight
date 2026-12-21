@@ -675,6 +675,53 @@ final class ViewerSessionTests: XCTestCase {
         }
     }
 
+    /// Sharp text (DESK-5): offered only when this iPad decodes 4:4:4 and the host encodes it.
+    func testSharpTextRequiresLocalDecodeAndTheHostsFullChroma() async {
+        for (local, extensions) in [(false, [UInt16(8)]), (true, []), (true, [8])] {
+            let peer = FakePeer(paused: false)
+            let model = ViewerModel(backend: .init(connect: { _, _, _ in
+                (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                             capabilities: .init(extensions: extensions, codecs: ["H264"])))
+            }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}), localSharp: local)
+            model.setForeground(true)
+            model.connect(address: "desktop.local")
+            let viewing = await until { model.phase == .viewing }
+            XCTAssertTrue(viewing)
+            let offered = local && extensions == [8]
+            XCTAssertEqual(model.canChooseSharp, offered)
+            model.selectCodec(.sharp)
+            if offered {
+                let restarted = await until { peer.codecs.count == 2 }
+                XCTAssertTrue(restarted)
+                XCTAssertEqual(peer.codecs, [.h264, .sharp])
+            } else {
+                XCTAssertEqual(peer.codecs, [.h264])
+            }
+            model.disconnect()
+        }
+    }
+
+    /// A Sharp text stream that shows no picture falls back to H.264 once, on the same peer.
+    func testFailedSharpTextStartupFallsBackToH264OnSamePeer() async {
+        let peer = FakePeer(paused: false)
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                         capabilities: .init(extensions: [8], keyboard_mouse: true, codecs: ["H264"])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}),
+                                hevcStartupNS: 100_000_000, localSharp: true)
+        model.setForeground(true)
+        model.connect(address: "desktop.local")
+        let viewing = await until { model.phase == .viewing }
+        XCTAssertTrue(viewing)
+        model.selectCodec(.sharp)
+        let fellBack = await until { model.phase == .viewing && model.codecNotice != nil }
+        XCTAssertTrue(fellBack)
+        XCTAssertEqual(model.codec, .h264)
+        XCTAssertEqual(model.format?.codec, "H264")
+        XCTAssertEqual(peer.codecs, [.h264, .sharp, .h264])
+        model.disconnect()
+    }
+
     func testClipboardIsExplicitDirectionalAndDropsARevokedRead() async {
         let peer = FakePeer(paused: false)
         peer.setGrant(.init(view: true, control: false, audio: false, clipboard_read: true, clipboard_write: false))

@@ -564,7 +564,10 @@ async function showSettings() {
       h("label", { for: "bitrate_kbps" }, "Bitrate"),
       sel("bitrate_kbps", [[20000, "20 Mbit/s"], [40000, "40 Mbit/s"], [80000, "80 Mbit/s"], [120000, "120 Mbit/s"], [150000, "150 Mbit/s"], [200000, "200 Mbit/s"], [300000, "300 Mbit/s"]]),
       h("label", { for: "codec" }, "Codec"),
-      sel("codec", [["Auto", "Automatic (best shared hardware codec)"], ["Hevc", "HEVC (Pi 5 hardware)"], ["Av1", "AV1"], ["H264", "H.264"]]),
+      sel("codec", [["Auto", "Automatic (best shared hardware codec)"], ["Hevc", "HEVC (Pi 5 hardware)"], ["Av1", "AV1"], ["H264", "H.264"],
+        // Sharp text (DESK-5): full colour detail for text, encoded and decoded on the CPU, so the host
+        // limits it to 1440p at 60 or 4K at 30. A host without it streams plain H.264.
+        ...(s.sharp_supported ? [["H264444", "Sharp text (H.264 4:4:4, up to 1440p60 or 4K30)"]] : [])]),
       ...("hdr" in s ? [h("label", { for:"hdr" }, "HDR10 (requires host metadata and supported capture/display)"),
         h("input", {id:"hdr",type:"checkbox",checked:!!s.hdr,disabled:s.hdr_supported===false,onchange:e=>s.hdr=e.target.checked})] : []),
       h("label", { for: "fec_percent" }, "Error correction"),

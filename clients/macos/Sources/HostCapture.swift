@@ -320,6 +320,7 @@ private final class NativeHostEncoder: @unchecked Sendable {
 
     init(format: HostFormat, output: @escaping (Data, Bool, UInt32) -> Void) throws {
         self.output = output
+        guard format.codec != .sharp else { throw ViewerError("This Mac does not encode H.264 4:4:4.") }
         codec = format.codec
         var vt: VTCompressionSession?
         let spec = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true] as CFDictionary

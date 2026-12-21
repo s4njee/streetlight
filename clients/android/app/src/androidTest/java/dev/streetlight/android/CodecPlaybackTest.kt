@@ -29,6 +29,12 @@ class CodecPlaybackTest {
         assertEquals(listOf(hevc, avc), VideoProfile.candidates(setOf(avc, hevc, smooth), VideoMode.STANDARD, true))
         assertEquals(listOf(smooth, avc), VideoProfile.candidates(setOf(avc, hevc, smooth), VideoMode.SMOOTH, true))
         assertEquals(listOf(smooth, hevc), VideoProfile.candidates(setOf(hevc, smooth), VideoMode.SMOOTH, true))
+        // Sharp text (DESK-5) first where it plays, then H.264; never asked for where it doesn't.
+        val sharp = VideoProfile(VideoMode.STANDARD, VideoCodec.SHARP)
+        assertEquals(listOf(sharp, avc), VideoProfile.candidates(setOf(avc, hevc, sharp), VideoMode.STANDARD, VideoCodec.SHARP))
+        assertEquals(listOf(avc), VideoProfile.candidates(setOf(avc, hevc), VideoMode.STANDARD, VideoCodec.SHARP))
+        assertEquals(VideoCodec.SHARP, VideoCodec.fromWire("H264444"))
+        assertEquals("H264444", sharp.request(8000).getString("codec"))
         assertEquals(12_000, smooth.request(8_000).getInt("bitrate_kbps"))
         assertFalse(smooth.request(8_000).getJSONObject("display").getBoolean("virtual_display"))
 

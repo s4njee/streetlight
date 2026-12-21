@@ -297,7 +297,9 @@ struct ViewerWindow: View {
                     Picker("Video", selection: $model.codec) {
                         Text("H.264").tag(Codec.h264)
                         if model.canHEVC { Text("HEVC").tag(Codec.hevc) }
+                        if model.canSharp { Text("Sharp text").tag(Codec.sharp) }
                     }.frame(maxWidth: 165)
+                    .help("Sharp text keeps coloured text crisp. The host encodes it on its CPU, so it runs at up to 1440p60 or 4K30; a host without it sends H.264.")
                     Spacer()
                     Text(model.virtualDisplay ? "Virtual output · up to 60 Hz" : "Mirror · up to 1920 × 1080 · 60 Hz").font(.system(size: 11)).foregroundStyle(Chrome.muted)
                 }

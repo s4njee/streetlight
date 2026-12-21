@@ -108,6 +108,7 @@ final class ViewerModel: ObservableObject {
     var trackpadAvailable: Bool { hasKeyboardMouse }
     var directTouchAvailable: Bool { hasTouch }
     var canChooseHEVC: Bool { localHEVC && hostAllowsHEVC }
+    var canChooseSharp: Bool { localSharp && hostAllowsSharp }
     var canChooseHighMotion: Bool { localHighMotion && hostAllowsHighMotion && codec == .h264 }
     var requestedBitrate: UInt32 { quality.bitrate(for: pictureMode) }
     var controlAvailable: Bool {
@@ -140,6 +141,8 @@ final class ViewerModel: ObservableObject {
     private var resizeJob: DispatchWorkItem?
     private weak var appsLoaded: ViewerAttempt?
     private var hostAllowsHEVC = false
+    private var hostAllowsSharp = false
+    private let localSharp: Bool
     private var hostAllowsHighMotion = false
     private let localHEVC: Bool
     private let localHighMotion: Bool
@@ -170,10 +173,11 @@ final class ViewerModel: ObservableObject {
 
     init(backend: ViewerBackend = .live, retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)],
          localHEVC: Bool = ViewerCodec.canDecodeHEVC, hevcStartupNS: UInt64 = 5_000_000_000,
-         localHighMotion: Bool = ViewerPictureMode.canTryHighMotion) {
+         localHighMotion: Bool = ViewerPictureMode.canTryHighMotion, localSharp: Bool = FullChroma.decodes) {
         self.backend = backend
         self.retryDelays = retryDelays
         self.localHEVC = localHEVC
+        self.localSharp = localSharp
         self.hevcStartupNS = hevcStartupNS
         self.localHighMotion = localHighMotion
     }
@@ -295,6 +299,7 @@ final class ViewerModel: ObservableObject {
         let codecs = Set(welcome.capabilities?.codecs ?? [])
         hostAllowsHEVC = codecs.contains(ViewerCodec.h264.rawValue) && codecs.contains(ViewerCodec.hevc.rawValue)
         hostAllowsHighMotion = codecs.contains(ViewerCodec.h264.rawValue)
+        hostAllowsSharp = codecs.contains(ViewerCodec.h264.rawValue) && welcome.capabilities?.fullChroma == true
         if pictureMode == .highMotion && !canChooseHighMotion {
             pictureMode = .standard
             motionNotice = "This route does not offer higher-motion playback. Using standard playback."
@@ -302,6 +307,10 @@ final class ViewerModel: ObservableObject {
         if codec == .hevc && !canChooseHEVC {
             codec = .h264
             codecNotice = "This route no longer offers HEVC with H.264 fallback. Using H.264."
+        }
+        if codec == .sharp && !canChooseSharp {
+            codec = .h264
+            codecNotice = "This host no longer offers Sharp text. Using H.264."
         }
         hasKeyboardMouse = welcome.capabilities?.keyboard_mouse == true
         hasTouch = welcome.capabilities?.touch == true
@@ -417,7 +426,7 @@ final class ViewerModel: ObservableObject {
                 case let .failure(error):
                     if self.recovery != nil, attempt.peer?.reconnectable == true {
                         self.scheduleRecovery()
-                    } else if !self.fallbackFromHEVC(attempt, media, reason: "HEVC rejected the negotiated format.")
+                    } else if !self.fallbackToH264(attempt, media, reason: "\(media.codec.label) rejected the negotiated format.")
                                 && !self.fallbackFromHighMotion(attempt, media, reason: "The higher-motion format was not supported.") {
                         self.end(error.localizedDescription)
                     }
@@ -483,9 +492,10 @@ final class ViewerModel: ObservableObject {
                         return
                     }
                 }
-                if media.codec == .hevc && (media.formatRejected || (!self.hasPicture && now - streamStarted >= self.hevcStartupNS)) {
-                    let reason = media.formatRejected ? "The HEVC picture format is unsupported." : "No usable HEVC picture arrived."
-                    if !self.fallbackFromHEVC(attempt, media, reason: reason, confirmedStartupFailure: true) {
+                if media.codec != .h264 && (media.formatRejected || (!self.hasPicture && now - streamStarted >= self.hevcStartupNS)) {
+                    let reason = media.formatRejected ? "The \(media.codec.label) picture format is unsupported."
+                        : "No usable \(media.codec.label) picture arrived."
+                    if !self.fallbackToH264(attempt, media, reason: reason, confirmedStartupFailure: true) {
                         self.end(reason)
                     }
                     return
@@ -509,10 +519,11 @@ final class ViewerModel: ObservableObject {
     }
 
     func selectCodec(_ requested: ViewerCodec) {
-        guard phase == .viewing, requested != codec, requested == .h264 || canChooseHEVC, let current else { return }
+        guard phase == .viewing, requested != codec, let current else { return }
+        guard requested == .h264 || (requested == .hevc && canChooseHEVC) || (requested == .sharp && canChooseSharp) else { return }
         codecNotice = nil
         codec = requested
-        if requested == .hevc {
+        if requested != .h264 {
             pictureMode = .standard
             motionNotice = nil
         }
@@ -576,12 +587,12 @@ final class ViewerModel: ObservableObject {
 
     /// One replacement on the same authenticated peer. Never retry a host stop,
     /// a revoked grant, or an unrelated negotiation failure as a video fallback.
-    private func fallbackFromHEVC(_ attempt: ViewerAttempt, _ media: ViewerMedia, reason: String,
+    private func fallbackToH264(_ attempt: ViewerAttempt, _ media: ViewerMedia, reason: String,
                                   confirmedStartupFailure: Bool = false) -> Bool {
-        guard codec == .hevc, media.codec == .hevc, self.media === media, current === attempt,
+        guard codec != .h264, media.codec == codec, self.media === media, current === attempt,
               foreground, let peer = attempt.peer, peer.stopReason == nil, peer.grant?.view != false,
               confirmedStartupFailure || media.formatRejected else { return false }
-        log.info("HEVC playback failed. Restarting video with H.264.")
+        log.info("\(media.codec.label) playback failed. Restarting video with H.264.")
         codecNotice = "\(reason) Switched to H.264."
         codec = .h264
         start(attempt, replacing: true)

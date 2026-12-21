@@ -64,7 +64,7 @@ internal object AnnexB {
 
         fun codecBuffers(): List<ByteBuffer>? {
             val ordered = codec.parameterTypes.map { sets[it] ?: return null }
-            if (codec == VideoCodec.AVC) return ordered.map { ByteBuffer.wrap(it) }
+            if (codec != VideoCodec.HEVC) return ordered.map { ByteBuffer.wrap(it) }
             // H.265 uses one Android codec initialization buffer in VPS/SPS/PPS order.
             return listOf(ByteBuffer.allocate(ordered.sumOf { it.size }).apply {
                 ordered.forEach { put(it) }

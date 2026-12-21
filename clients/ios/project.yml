@@ -19,6 +19,7 @@ targets:
       - path: ../apple/SpeakerLayout.swift
       - path: ../apple/RichClipboard.swift
       - path: ../apple/FileJobs.swift
+      - path: ../apple/FullChroma.swift
       - path: ../../web/client/index.html
         buildPhase: resources
     dependencies:

@@ -40,10 +40,38 @@ impl Drop for DmabufFrame {
     }
 }
 
+/// A decoded picture in memory, as GDK's B8G8R8X8: Sharp text, decoded on the CPU (DESK-5).
+pub struct RgbFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub pixels: Vec<u8>,
+}
+
+/// A decoded 4:4:4 picture as it came, three planes one after another, each `stride` wide: GTK
+/// 4.20 converts it on the GPU, which saves 8 ms a frame at 1440p and 24 at 4K (DESK-5).
+pub struct YuvFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub planes: Vec<u8>,
+}
+
+/// What the decoder hands the view.
+pub enum Picture {
+    Dmabuf(DmabufFrame),
+    Rgb(RgbFrame),
+    Yuv(YuvFrame),
+}
+
 pub struct Decoder {
     ctx: *mut ff::AVCodecContext,
     pkt: *mut ff::AVPacket,
     hw: HwKind,
+    /// For Sharp text: full-chroma YUV to RGB, made for the first picture's size.
+    scale: *mut ff::SwsContext,
+    /// Sharp text goes to GTK as planes, which it converts on the GPU; else RGB from here.
+    planar: bool,
     pub description: String,
 }
 
@@ -53,11 +81,20 @@ unsafe impl Send for Decoder {}
 enum HwKind {
     Vaapi,
     Drm,
+    /// H.264 4:4:4, which video hardware rarely decodes
+    Software,
+}
+
+/// Whether this viewer decodes Sharp text: FFmpeg's own H.264 decoder does 4:4:4.
+pub fn supports_full_chroma() -> bool {
+    !unsafe { ff::avcodec_find_decoder_by_name(c"h264".as_ptr()) }.is_null()
 }
 
 const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24
 }
+// libswscale exposes its flags as macros before FFmpeg 9 and an enum in FFmpeg 9.
+const SWS_POINT: c_int = 0x10;
 const DRM_FORMAT_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
 const DRM_FORMAT_P010: u32 = fourcc(b'P', b'0', b'1', b'0');
 const DRM_FORMAT_R8: u32 = fourcc(b'R', b'8', b' ', b' ');
@@ -80,6 +117,7 @@ unsafe extern "C" fn get_format(ctx: *mut ff::AVCodecContext, fmts: *const ff::A
 
 impl Decoder {
     pub fn new(codec: Codec) -> Result<Self> {
+        if codec == Codec::H264444 { return unsafe { Self::software() }; }
         let mut errors = Vec::new();
         for hw in [HwKind::Drm, HwKind::Vaapi] {
             if hw == HwKind::Drm && !crate::drm::has_request_decoder() && std::env::var_os("SL_DRM_DEVICE").is_none() {
@@ -100,7 +138,7 @@ impl Decoder {
             // The generic AV1 lookup can choose libdav1d (software). Select the
             // native decoder, whose get_format callback exposes VA-API/DRM.
             let name = match codec { Codec::Hevc=>c"hevc", Codec::Av1=>c"av1", Codec::H264=>c"h264",
-                Codec::Auto=>bail!("decoder requires a negotiated codec"), Codec::H264444=>bail!("this viewer does not support H.264 4:4:4") };
+                Codec::Auto=>bail!("decoder requires a negotiated codec"), Codec::H264444=>unreachable!("decoded on the CPU") };
             let dec = ff::avcodec_find_decoder_by_name(name.as_ptr());
             if dec.is_null() {
                 bail!("no decoder for {codec:?}");
@@ -109,6 +147,7 @@ impl Decoder {
             let ty = match hw {
                 HwKind::Vaapi => ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
                 HwKind::Drm => ff::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM,
+                HwKind::Software => unreachable!(),
             };
             let node_name = CString::new(node.as_os_str().as_encoded_bytes())?;
             let r = ff::av_hwdevice_ctx_create(&mut dev, ty, node_name.as_ptr(), ptr::null_mut(), 0);
@@ -120,6 +159,7 @@ impl Decoder {
             (*ctx).opaque = match hw {
                 HwKind::Vaapi => 1usize,
                 HwKind::Drm => 2usize,
+                HwKind::Software => unreachable!(),
             } as *mut _;
             (*ctx).get_format = Some(get_format);
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
@@ -134,12 +174,36 @@ impl Decoder {
             }
             let description = format!("{} via {:?} ({})", std::ffi::CStr::from_ptr((*dec).name).to_string_lossy(), hw, node.display());
             tracing::info!("decoder: {description}");
-            Ok(Self { ctx, pkt: ff::av_packet_alloc(), hw, description })
+            Ok(Self { ctx, pkt: ff::av_packet_alloc(), hw, scale: ptr::null_mut(), planar: false, description })
+        }
+    }
+
+    /// H.264 4:4:4 on the CPU. The host's encoder cuts each picture into slices, so slice threads
+    /// share the work without holding frames back.
+    unsafe fn software() -> Result<Self> {
+        unsafe {
+            let dec = ff::avcodec_find_decoder_by_name(c"h264".as_ptr());
+            if dec.is_null() { bail!("FFmpeg has no H.264 decoder"); }
+            let ctx = ff::avcodec_alloc_context3(dec);
+            (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
+            (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST as c_int;
+            (*ctx).thread_type = ff::FF_THREAD_SLICE as c_int;
+            (*ctx).thread_count = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8) as c_int);
+            let r = ff::avcodec_open2(ctx, dec, ptr::null_mut());
+            if r < 0 {
+                let mut c = ctx;
+                ff::avcodec_free_context(&mut c);
+                bail!("avcodec_open2: {r}");
+            }
+            let planar = crate::view::planar_444();
+            let description = format!("h264 4:4:4 on the CPU, {}", if planar { "converted by GTK" } else { "converted to RGB here" });
+            tracing::info!("decoder: {description}");
+            Ok(Self { ctx, pkt: ff::av_packet_alloc(), hw: HwKind::Software, scale: ptr::null_mut(), planar, description })
         }
     }
 
     /// Decode one access unit. Returns the picture if one is ready.
-    pub fn decode(&mut self, au: &[u8]) -> Result<Option<DmabufFrame>> {
+    pub fn decode(&mut self, au: &[u8]) -> Result<Option<Picture>> {
         unsafe {
             ff::av_new_packet(self.pkt, au.len() as c_int);
             ptr::copy_nonoverlapping(au.as_ptr(), (*self.pkt).data, au.len());
@@ -158,9 +222,56 @@ impl Decoder {
                     break;
                 }
                 // Keep only the newest picture (never queue latency).
-                out = Some(self.to_dmabuf(f)?);
+                out = Some(if self.hw == HwKind::Software {
+                    let picture = if self.planar { Self::to_yuv(f).map(Picture::Yuv) } else { self.convert_rgb(f).map(Picture::Rgb) };
+                    ff::av_frame_free(&mut f);
+                    picture?
+                } else { Picture::Dmabuf(self.to_dmabuf(f)?) });
             }
             Ok(out)
+        }
+    }
+
+    /// The three planes, copied together for GTK.
+    unsafe fn to_yuv(f: *const ff::AVFrame) -> Result<YuvFrame> {
+        unsafe {
+            let (width, height) = ((*f).width as usize, (*f).height as usize);
+            let format: ff::AVPixelFormat = std::mem::transmute((*f).format);
+            if !matches!(format, ff::AVPixelFormat::AV_PIX_FMT_YUV444P | ff::AVPixelFormat::AV_PIX_FMT_YUVJ444P) {
+                bail!("expected 8-bit 4:4:4, got {format:?}");
+            }
+            let stride = width.next_multiple_of(64);
+            let mut planes = vec![0u8; stride * height * 3];
+            for (plane, out) in planes.chunks_exact_mut(stride * height).enumerate() {
+                let (data, line) = ((*f).data[plane], (*f).linesize[plane] as usize);
+                for row in 0..height {
+                    let from = std::slice::from_raw_parts(data.add(row * line), width);
+                    out[row * stride..row * stride + width].copy_from_slice(from);
+                }
+            }
+            Ok(YuvFrame { width: width as u32, height: height as u32, stride, planes })
+        }
+    }
+
+    /// BT.709 limited-range YUV, as the host sends it, to full-range RGB at the same size: no
+    /// scaling, so text stays as sharp as it was sent.
+    unsafe fn convert_rgb(&mut self, f: *const ff::AVFrame) -> Result<RgbFrame> {
+        unsafe {
+            let (width, height) = ((*f).width, (*f).height);
+            let format: ff::AVPixelFormat = std::mem::transmute((*f).format);
+            self.scale = ff::sws_getCachedContext(self.scale, width, height, format, width, height,
+                ff::AVPixelFormat::AV_PIX_FMT_BGR0, SWS_POINT, ptr::null_mut(), ptr::null_mut(), ptr::null());
+            if self.scale.is_null() { bail!("can't convert {format:?} to RGB"); }
+            let coefficients = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
+            ff::sws_setColorspaceDetails(self.scale, coefficients, 0, coefficients, 1, 0, 1 << 16, 1 << 16);
+            let stride = (width as usize * 4).next_multiple_of(64);
+            let mut pixels = vec![0u8; stride * height as usize];
+            let destination = [pixels.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
+            let strides = [stride as c_int, 0, 0, 0];
+            let rows = ff::sws_scale(self.scale, (*f).data.as_ptr() as *const *const u8, (*f).linesize.as_ptr(), 0, height,
+                destination.as_ptr(), strides.as_ptr());
+            if rows != height { bail!("converted {rows} of {height} rows"); }
+            Ok(RgbFrame { width: width as u32, height: height as u32, stride, pixels })
         }
     }
 
@@ -214,6 +325,7 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe {
+            ff::sws_freeContext(self.scale);
             ff::av_packet_free(&mut self.pkt);
             ff::avcodec_free_context(&mut self.ctx);
         }
@@ -262,4 +374,58 @@ pub fn supports_hdr() -> bool {
     static HDR:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *HDR.get_or_init(|| gtk4::minor_version()>=20 && !crate::drm::has_request_decoder()
         && crate::drm::decoder_candidates(false).iter().any(|node|va_decode_profiles(node,true).is_ok_and(|c|c.contains(&Codec::Hevc))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(planar: bool) -> Picture {
+        let mut decoder = Decoder::new(Codec::H264444).unwrap();
+        decoder.planar = planar;
+        decoder.decode(include_bytes!("../tests/data/sharp-48x32.h264")).unwrap()
+            .or_else(|| unsafe { ff::avcodec_send_packet(decoder.ctx, ptr::null()); decoder.decode(&[]).ok().flatten() })
+            .expect("a picture")
+    }
+
+    /// Sharp text (DESK-5): FFmpeg decodes 4:4:4 on the CPU, and GTK's conversion of its planes
+    /// gives the same colours as converting here.
+    #[test]
+    fn sharp_text_decodes_on_the_cpu_and_gtk_converts_its_planes_alike() {
+        let Picture::Rgb(rgb) = decode(false) else { panic!("expected RGB") };
+        assert_eq!((rgb.width, rgb.height), (48, 32));
+        if !crate::view::planar_444() { return eprintln!("GTK older than 4.20: no planar check"); }
+        let Picture::Yuv(yuv) = decode(true) else { panic!("expected planes") };
+        assert_eq!((yuv.width, yuv.height, yuv.planes.len()), (48, 32, yuv.stride * 32 * 3));
+        // The stream's colours: BT.709 YUV in limited range.
+        let stream = gtk4::gdk::CicpParams::new();
+        stream.set_color_primaries(1);
+        stream.set_transfer_function(1);
+        stream.set_matrix_coefficients(1);
+        stream.set_range(gtk4::gdk::CicpRange::Narrow);
+        let texture = crate::view::yuv_texture(yuv, &stream.build_color_state().unwrap()).unwrap();
+        // Compare in BT.709 RGB, as FFmpeg's conversion leaves it.
+        let rgb709 = gtk4::gdk::CicpParams::new();
+        rgb709.set_color_primaries(1);
+        rgb709.set_transfer_function(1);
+        rgb709.set_matrix_coefficients(0);
+        rgb709.set_range(gtk4::gdk::CicpRange::Full);
+        let mut downloader = gtk4::gdk::TextureDownloader::new(&texture);
+        downloader.set_format(gtk4::gdk::MemoryFormat::B8g8r8a8);
+        downloader.set_color_state(&rgb709.build_color_state().unwrap());
+        let (bytes, stride) = downloader.download_bytes();
+        let (mut worst, mut close) = (0, 0);
+        for y in 0..32 {
+            for x in 0..48 {
+                for c in 0..3 {
+                    let difference = bytes[y * stride + x * 4 + c].abs_diff(rgb.pixels[y * rgb.stride + x * 4 + c]);
+                    worst = worst.max(difference);
+                    close += usize::from(difference <= 1);
+                }
+            }
+        }
+        // They clip saturated colours outside RGB a little differently; everything else matches.
+        assert!(close * 100 >= 48 * 32 * 3 * 98, "only {close} of {} colour values agree", 48 * 32 * 3);
+        assert!(worst <= 12, "GTK and FFmpeg differ by up to {worst}");
+    }
 }

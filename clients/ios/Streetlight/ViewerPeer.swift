@@ -29,6 +29,8 @@ struct ViewerCapabilities: Decodable {
     var resizableMonitor: Bool { extensions.contains(23) }
     /// Formatted text and pictures on the clipboard too (DESK-3)
     var richClipboard: Bool { extensions.contains(9) }
+    /// H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5)
+    var fullChroma: Bool { extensions.contains(8) }
     var fileExchange: Bool { extensions.contains(4) }
 
     init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
@@ -44,9 +46,17 @@ struct ViewerCapabilities: Decodable {
 enum ViewerCodec: String, Sendable {
     case h264 = "H264"
     case hevc = "Hevc"
+    /// Sharp text (DESK-5): H.264 High 4:4:4, full colour detail for text, encoded on the host's CPU
+    case sharp = "H264444"
 
-    var label: String { self == .h264 ? "H.264" : "HEVC" }
-    var rendererCodec: VideoRenderer.Codec { self == .h264 ? .h264 : .hevc }
+    var label: String {
+        switch self {
+        case .h264: "H.264"
+        case .hevc: "HEVC"
+        case .sharp: "Sharp text"
+        }
+    }
+    var rendererCodec: VideoRenderer.Codec { self == .hevc ? .hevc : .h264 }
 
     static var canDecodeHEVC: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -156,7 +166,7 @@ struct ViewerFormat: Decodable, Equatable {
     func isSupported(as expected: ViewerCodec) -> Bool {
         guard codec == expected.rawValue, color == "Sdr709", width > 0, height > 0, fps > 0 else { return false }
         switch expected {
-        case .h264: return max(width, height) <= 1920 && min(width, height) <= 1080 && fps <= 60
+        case .h264, .sharp: return max(width, height) <= 1920 && min(width, height) <= 1080 && fps <= 60
         case .hevc: return max(width, height) <= 1280 && min(width, height) <= 720 && fps <= 30
         }
     }

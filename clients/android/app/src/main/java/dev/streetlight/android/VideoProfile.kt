@@ -11,7 +11,9 @@ internal enum class VideoCodec(
     val parameterTypes: List<Int>, val randomAccessTypes: IntRange,
 ) {
     AVC("H264", MediaFormat.MIMETYPE_VIDEO_AVC, "H.264", 1, listOf(7, 8), 5..5),
-    HEVC("Hevc", MediaFormat.MIMETYPE_VIDEO_HEVC, "HEVC", 2, listOf(32, 33, 34), 16..21);
+    HEVC("Hevc", MediaFormat.MIMETYPE_VIDEO_HEVC, "HEVC", 2, listOf(32, 33, 34), 16..21),
+    /** Sharp text (DESK-5): H.264 High 4:4:4, full colour detail for text, encoded on the host's CPU. */
+    SHARP("H264444", MediaFormat.MIMETYPE_VIDEO_AVC, "Sharp text", 1, listOf(7, 8), 5..5);
 
     companion object {
         fun fromWire(name: String) = entries.firstOrNull { it.wire == name }
@@ -57,8 +59,11 @@ internal data class VideoProfile(val mode: VideoMode, val codec: VideoCodec) {
             minOf(info.width, info.height) <= mode.height && info.fps <= mode.fps
 
     companion object {
-        fun candidates(supported: Set<VideoProfile>, mode: VideoMode, preferHevc: Boolean): List<VideoProfile> {
-            val preferred = if (preferHevc) VideoCodec.HEVC else VideoCodec.AVC
+        fun candidates(supported: Set<VideoProfile>, mode: VideoMode, preferHevc: Boolean): List<VideoProfile> =
+            candidates(supported, mode, if (preferHevc) VideoCodec.HEVC else VideoCodec.AVC)
+
+        /** [preferred] first where it plays, then H.264, which every host and viewer share. */
+        fun candidates(supported: Set<VideoProfile>, mode: VideoMode, preferred: VideoCodec): List<VideoProfile> {
             val requested = VideoProfile(mode, preferred)
             val avc = VideoProfile(mode, VideoCodec.AVC)
             val hevc = VideoProfile(mode, VideoCodec.HEVC)
@@ -89,6 +94,9 @@ internal object HardwareVideo {
                 return@mapNotNull null
             val caps = runCatching { info.getCapabilitiesForType(codec.mime) }.getOrNull() ?: return@mapNotNull null
             if (codec == VideoCodec.HEVC && caps.profileLevels.none { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain })
+                return@mapNotNull null
+            // Few phones decode 4:4:4; those that do list the profile.
+            if (codec == VideoCodec.SHARP && caps.profileLevels.none { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444 })
                 return@mapNotNull null
             val fits = runCatching { caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true }
                 .getOrDefault(false)

@@ -86,7 +86,9 @@ fn parse() -> Args {
             "--hdr" => a.overrides.hdr=Some(true),
             "--codec" => a.overrides.codec = Some(match it.next().as_deref() {
                 Some("auto") => Codec::Auto, Some("hevc") => Codec::Hevc, Some("av1") => Codec::Av1, Some("h264") => Codec::H264,
-                _ => { eprintln!("--codec expects auto, hevc, av1 or h264"); std::process::exit(2); }
+                // Sharp text: H.264 4:4:4, decoded on the CPU (DESK-5)
+                Some("sharp") => Codec::H264444,
+                _ => { eprintln!("--codec expects auto, hevc, av1, h264 or sharp"); std::process::exit(2); }
             }),
             "--dump" => a.dump = it.next(),
             "--seconds" => { a.seconds = it.next().and_then(|s| s.parse().ok()).unwrap_or(10); a.timed = true; },
@@ -119,7 +121,7 @@ fn parse() -> Args {
             "--clicks" => a.clicks = true,
             "--no-input" => a.no_input = true,
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),

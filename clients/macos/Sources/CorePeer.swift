@@ -15,6 +15,8 @@ struct DesktopCapabilities: Decodable {
     var textClipboard: Bool { extensions.contains(2) }
     /// Formatted text and pictures too (DESK-3)
     var richClipboard: Bool { extensions.contains(9) }
+    /// H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5)
+    var fullChroma: Bool { extensions.contains(8) }
     var sessionChat: Bool { extensions.contains(3) }
     var fileTransfer: Bool { extensions.contains(4) }
     var appSessions: Bool { extensions.contains(21) }

@@ -3,9 +3,17 @@ import Foundation
 enum Codec: String, CaseIterable, Identifiable, Codable {
     case h264 = "H264"
     case hevc = "Hevc"
+    /// Sharp text (DESK-5): H.264 High 4:4:4, full colour detail for text, encoded on the host's CPU
+    case sharp = "H264444"
 
     var id: Self { self }
-    var label: String { self == .h264 ? "H.264" : "HEVC" }
+    var label: String {
+        switch self {
+        case .h264: "H.264"
+        case .hevc: "HEVC"
+        case .sharp: "Sharp text"
+        }
+    }
 }
 
 struct StreamInfo: Decodable {
@@ -119,16 +127,16 @@ enum AnnexB {
     }
 
     static func type(_ firstByte: UInt8, codec: Codec) -> UInt8 {
-        codec == .h264 ? firstByte & 0x1f : (firstByte >> 1) & 0x3f
+        codec == .hevc ? (firstByte >> 1) & 0x3f : firstByte & 0x1f
     }
 
     static func parameterTypes(_ codec: Codec) -> [UInt8] {
-        codec == .h264 ? [7, 8] : [32, 33, 34]
+        codec == .hevc ? [32, 33, 34] : [7, 8]
     }
 
     static func sample(_ bytes: UnsafeBufferPointer<UInt8>, ranges: [Range<Int>], codec: Codec) -> Data {
         var output = Data(capacity: bytes.count)
-        let excluded = parameterTypes(codec) + [codec == .h264 ? 9 : 35]
+        let excluded = parameterTypes(codec) + [codec == .hevc ? 35 : 9]
         for range in ranges where !excluded.contains(type(bytes[range.lowerBound], codec: codec)) {
             var length = UInt32(range.count).bigEndian
             withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }

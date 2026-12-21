@@ -357,6 +357,17 @@ struct Pcm {
 /// How long a dropped viewer's transfers wait for it: as long as a transfer may sit idle.
 const KEEP_FILES: Duration = Duration::from_secs(120);
 
+/// Sharp text (H.264 4:4:4) encodes on the CPU. A Ryzen 9 7950X keeps up with 1440p at about 85
+/// frames a second and 4K at about 45 while a whole page scrolls (DESK-5), so a stream gets at most
+/// this many pixels a second: 4K at 30, 1440p at 60, 1080p at 120.
+pub const FULL_CHROMA_PIXEL_RATE: u64 = 3840 * 2160 * 30;
+
+/// The frame rate a Sharp text stream of `width` by `height` gets, asking for `fps`.
+pub fn full_chroma_fps(width: u32, height: u32, fps: u32) -> u32 {
+    let most = FULL_CHROMA_PIXEL_RATE / (u64::from(width) * u64::from(height)).max(1);
+    fps.min(most.clamp(1, u64::from(u32::MAX)) as u32).max(1)
+}
+
 struct KeptFiles { viewer: String, files: Arc<SessionFiles>, since: Instant }
 
 struct State {
@@ -889,7 +900,8 @@ impl Host for State {
             let monitor = VirtualMonitor { pixel_width: width, pixel_height: height, ..layout.monitors[0] };
             let layout = DisplayLayout { monitors: vec![monitor] };
             ensure!(layout.frame_size() == Some((width, height)), "a display of {width}x{height} can't be made");
-            Ok(Some(StreamFormat { width, height, layout: Some(layout), ..video.format.clone() }))
+            let fps = if video.format.codec == Codec::H264444 { full_chroma_fps(width, height, video.format.fps) } else { video.format.fps };
+            Ok(Some(StreamFormat { width, height, fps, layout: Some(layout), ..video.format.clone() }))
         }, |old, new, format, previous| self.platform.resize_display(old, new, format, previous))
     }
     fn feedback(&self, id: u64, fb: Feedback) {
@@ -1120,7 +1132,8 @@ impl State {
         }
         else { fit(source_w, source_h, cap_w, cap_h) };
         ensure!(width >= 32 && height >= 32, "display does not fit the requested frame");
-        let fps = req.display.fps.min(caps.max_fps).clamp(1, self.config.max_fps.max(1));
+        let mut fps = req.display.fps.min(caps.max_fps).clamp(1, self.config.max_fps.max(1));
+        if codec == Codec::H264444 { fps = full_chroma_fps(width, height, fps); }
         let bitrate = req.bitrate_kbps.clamp(1_000, self.config.max_bitrate_kbps.max(1_000));
         let audio = if self.config.audio && access.audio && caps.audio_channels >= 2 {
             let capacity = if caps.audio_channels > 2 { self.platform.audio_channels().min(caps.audio_channels) } else { 2 };

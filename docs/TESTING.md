@@ -630,6 +630,36 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Sharp text (DESK-5, 2026-12-21)
+
+```bash
+cargo test -p streetlight-host-core --all-features --test desktop_service rust_platform_pairs_streams
+cargo test -p streetlight-host --release rgb_converts_to_444
+cargo test -p streetlight-client --features webview sharp_text
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/sharp-text.sh                # a scratch host; mpv scrolls on the stream's own monitor
+```
+
+The encoder was measured first with `ffmpeg` on a Ryzen 9 7950X: testsrc2 scrolling, 600 frames, x264 `ultrafast`,
+`zerolatency`, High 4:4:4, 40 Mbit/s. On 4 threads, 1440p ran at about 84 frames a second and 4K at about 46; on 8,
+113 and 54. Those figures overlap capture, conversion and encoding, which the host does one after another: there, x264
+alone takes about 12 ms of CPU for a 1080p frame and the RGB conversion about 5, before it was split into bands.
+
+| Check | Result |
+|---|---|
+| The cap: 1440p keeps 60 and gets 67 when 144 is asked for, 4K60 becomes 30, 1080p keeps 60; a stream asked for at 240 stays within the cap | Pass |
+| RGB to 4:4:4 in eight bands of rows matches one conversion of the whole, byte for byte; a capture of another size still scales | Pass |
+| Linux viewer: FFmpeg decodes a 48 × 32 4:4:4 picture; GTK's conversion of its planes matches FFmpeg's RGB (98 % of values within 1, saturated edges within 12) | Pass |
+| Live, the CLI viewer decoding: 1080p60 and 1440p60 kept, 4K60 becomes 30; every frame decoded, none in error | Pass |
+| Live frame rates, on a machine at load average 95 from other work: 48 a second at 1080p, 34 at 1440p, 15 at 4K; the host used 1.1 to 1.5 cores; the viewer decoded a 1080p frame in 5.7 ms | Measured |
+| The same machine and scroll with hardware H.264: 60 at every size, 0.1 core | Measured |
+| Live, the windowed viewer in a nested KWin: 309 frames of Sharp text shown at 1280 × 720, converted by GTK | Pass |
+| Mac (`build.sh --checks`): VideoToolbox decodes the 64 × 64 test picture; the stream's layer takes it as H.264 | Pass |
+| iPad: `testSharpTextRequiresLocalDecodeAndTheHostsFullChroma`, `testFailedSharpTextStartupFallsBackToH264OnSamePeer` | Built, not run: the MacBook's simulator support is out of date |
+| Android: Sharp text first then H.264 in `CodecPlaybackTest` | Built, not run: a test run uninstalls the app on the attached emulator |
+
+VideoToolbox decodes nothing smaller than 64 × 64: a 16 × 16 test picture failed on the M1 Max, which decodes 4:4:4.
+
 ## Files everywhere, dropped and resumed (DESK-4, 2026-12-21)
 
 ```bash

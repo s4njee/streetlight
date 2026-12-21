@@ -1148,10 +1148,20 @@ fn rust_platform_pairs_streams_and_gets_typed_input() {
     let capabilities = welcome.capabilities.unwrap();
     assert_eq!(capabilities.codecs, vec![Codec::H264]);
     assert!(capabilities.extensions.contains(&streetlight_proto::control::SEALED_PROBE), "viewers would send plain probes");
-    let request = client.compatible_request(full_chroma, &client_caps());
-    let info = client.start(request, Count(frames)).unwrap();
+    let request = client.compatible_request(full_chroma.clone(), &client_caps());
+    let info = client.start(request, Count(frames.clone())).unwrap();
     assert_eq!(info.codec, Codec::H264444);
     assert_eq!(fake.started.lock().unwrap().last().unwrap().1.codec, Codec::H264444);
+    client.stop();
+    // It encodes on the CPU: a large picture gets fewer frames (DESK-5).
+    assert_eq!(streetlight_host_core::desktop::full_chroma_fps(2560, 1440, 60), 60);
+    assert_eq!(streetlight_host_core::desktop::full_chroma_fps(2560, 1440, 144), 67);
+    assert_eq!(streetlight_host_core::desktop::full_chroma_fps(3840, 2160, 60), 30);
+    assert_eq!(streetlight_host_core::desktop::full_chroma_fps(1920, 1080, 60), 60);
+    let fast = StreamRequest { display: DisplayRequest { fps: 240, ..full_chroma.display.clone() }, ..full_chroma };
+    let info = client.start(client.compatible_request(fast, &client_caps()), Count(frames)).unwrap();
+    assert_eq!(info.fps, streetlight_host_core::desktop::full_chroma_fps(info.width, info.height, 60), "the viewer's 60 at most");
+    assert!(u64::from(info.width) * u64::from(info.height) * u64::from(info.fps) <= streetlight_host_core::desktop::FULL_CHROMA_PIXEL_RATE);
     client.stop();
     drop(client);
     drop(service);

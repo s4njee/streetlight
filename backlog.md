@@ -37,7 +37,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Curtain mode (privacy screen) | Yes | Yes (from xv) | None |
 | Input-only sessions | Yes | Yes (from xv) | None |
 | Virtual monitors matching the viewer's layout | Yes | Yes (from xv) | None |
-| H.264 4:4:4 for sharp text | Yes | Offered when the encoder has it (from xv) | None |
+| H.264 4:4:4 for sharp text | Yes | Yes, capped at 4K30 or 1440p60 | All, as Sharp text (DESK-5) |
 | HDR10 | Yes | Guarded; capture blocked | None verified |
 | 5.1 and 7.1 audio | Yes | Yes (from xv) | All viewers, from a KDE host (GAME-9) |
 
@@ -216,9 +216,15 @@ viewer's next stream with the same host goes on from the last chunk, either way.
 `scripts/viewer-files.sh` checks the Linux viewer live. *Left:* the Mac, iPad and Android are built
 but not yet tried with a host; Android receives single files only; one item per drop.
 
-**DESK-5 · Sharp text mode (M).** Normal video blurs coloured text. Offer the existing H.264
-4:4:4 path as **Sharp text** where the viewer can decode it. It encodes on the CPU, so
-measure the cost and limit size or frame rate if needed.
+**DESK-5 · Sharp text mode (M). Done 2026-12-21.** Every viewer offers **Sharp text**, H.264
+4:4:4 from a KDE host, where it can decode it: Linux in software, with GTK 4.20 converting the
+planes on the GPU (not the Pi); the Mac, iPhone and iPad where VideoToolbox decodes a test
+picture; Android where a hardware decoder lists the profile. Each falls back to H.264. The
+host's encoder costs about 12 ms of CPU per 1080p frame, so a stream gets at most
+3840 × 2160 × 30 pixels a second, and RGB becomes YUV on up to eight threads.
+`scripts/sharp-text.sh` checks the host and the Linux viewer live. *Left:* the Mac, iPad and
+Android are built but not tried with a host; frame rates on an idle machine; shrinking a window
+doesn't raise a capped frame rate again until the next stream.
 
 **DESK-6 · More than one viewer (L).** The host refuses a second viewer. Allow one person in
 control and others watching, with handoff. Same as DT-801.

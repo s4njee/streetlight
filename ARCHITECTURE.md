@@ -116,6 +116,24 @@ viewer we support can decode it too.
 | **HEVC** | Hardware decoding on every viewer we tested, including the Pi 5 | The default on Linux and the Pi |
 | **AV1** | Better compression | Chosen by **Automatic** when both ends have hardware for it. Not on the Pi |
 | **H.264** | Works nearly everywhere | The default in the phone, tablet and Mac viewers, and the fallback when HEVC fails |
+| **H.264 4:4:4** | Full colour detail: coloured text stays sharp | **Sharp text**, chosen in the viewer, from a KDE host with libx264 |
+
+### Sharp text
+
+Other video keeps colour at half the resolution in each direction, which blurs coloured text and thin coloured lines.
+Sharp text keeps all of it. GPUs don't encode that, so the KDE host captures RGB through shared memory and encodes it
+with libx264 (`ultrafast`, `zerolatency`, sliced threads, so no frame waits for another). RGB becomes YUV in bands of
+rows on up to eight threads, and x264 uses as many. A 1080p frame costs x264 about 12 ms of CPU. On a Ryzen 9 7950X,
+with a whole page scrolling, the stages alone run 1440p at about 85 frames a second and 4K at about 45, so the host
+gives each stream at most 3840 × 2160 × 30 pixels a second: 1080p at 120, 1440p at 60, 4K at 30.
+
+A viewer asks for it only where it decodes it, and falls back to H.264 when the host lacks it:
+
+| Viewer | Decoding |
+|---|---|
+| Linux | FFmpeg on the CPU (5.7 ms a 1080p frame). GTK 4.20 or newer takes the three planes and converts them on the GPU; older GTK gets RGB. Not on the Pi |
+| Mac, iPhone, iPad | VideoToolbox, where it decodes a 64 × 64 test picture at start. An M1 Max does, in hardware |
+| Android | MediaCodec, where a hardware AVC decoder lists the High 4:4:4 profile |
 
 ### Settings for delay, not for size
 
