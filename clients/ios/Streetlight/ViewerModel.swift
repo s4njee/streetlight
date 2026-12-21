@@ -156,6 +156,8 @@ final class ViewerModel: ObservableObject {
         return self.current?.peer?.takeRumble() ?? []
     })
     private var hasClipboard = false
+    /// Formatted text and pictures too (DESK-3)
+    @Published private(set) var hasRichClipboard = false
     private var hasChat = false
     private var hasFiles = false
     private var clipboardRequest: ClipboardFlight?
@@ -303,6 +305,7 @@ final class ViewerModel: ObservableObject {
         hasTouch = welcome.capabilities?.touch == true
         hasGamepad = welcome.capabilities?.gamepad == true
         hasClipboard = welcome.capabilities?.textClipboard == true
+        hasRichClipboard = hasClipboard && welcome.capabilities?.richClipboard == true
         hasChat = welcome.capabilities?.sessionChat == true
         hasAppSessions = welcome.capabilities?.appSessions == true
         hasResizableMonitor = welcome.capabilities?.resizableMonitor == true
@@ -683,6 +686,61 @@ final class ViewerModel: ObservableObject {
     }
 
     func exchangeClipboard(_ action: ViewerClipboardAction, copy: @escaping @MainActor (String) -> Void = { _ in }) {
+        clipboardFlight(action, { peer, _ in try peer.clipboard(action).map(ClipContent.text) }) { [weak self] result in
+            switch (action, result) {
+            case (.read, .success(.text(let value)?)):
+                copy(value)
+                self?.clipboardMessage = "Copied desktop text."
+            case (.read, .success): self?.clipboardMessage = "The desktop has no plain text to copy."
+            case (.write, .success): self?.clipboardMessage = "Sent text to the desktop clipboard."
+            case (_, .failure): self?.clipboardMessage = "Clipboard transfer did not complete."
+            }
+        }
+    }
+
+    /// The desktop's clipboard onto this device's: formatted text and pictures too, when the host
+    /// has them (DESK-3).
+    func copyFromDesktop() {
+        guard hasRichClipboard else {
+            return exchangeClipboard(.read) { UIPasteboard.general.string = $0 }
+        }
+        clipboardFlight(.read, { peer, epoch in try peer.copyClipboard(epoch: epoch) }) { [weak self] result in
+            switch result {
+            case .success(let content?):
+                content.put(on: .general)
+                self?.clipboardMessage = "Copied the desktop's \(content.kind)."
+            case .success(nil): self?.clipboardMessage = "The desktop clipboard has nothing to copy."
+            case .failure: self?.clipboardMessage = "Clipboard transfer did not complete."
+            }
+        }
+    }
+
+    /// What the system paste button handed over, onto the desktop's clipboard.
+    func pasteToDesktop(_ providers: [NSItemProvider]) {
+        guard hasRichClipboard, clipboardWritable, !clipboardBusy else { return }
+        clipboardBusy = true
+        Task { [weak self] in
+            let content = await ClipContent.pasted(providers)
+            guard let self else { return }
+            self.clipboardBusy = false
+            guard let content else {
+                self.clipboardMessage = "Choose text, formatted text or a picture to paste."
+                return
+            }
+            self.clipboardFlight(.write(""), { peer, epoch in try peer.sendClipboard(content, epoch: epoch); return nil }) { [weak self] result in
+                switch result {
+                case .success: self?.clipboardMessage = "Sent the \(content.kind) to the desktop clipboard."
+                case .failure(let error): self?.clipboardMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// One clipboard exchange at a time, for the stream it began on: its result is dropped if the
+    /// stream, the grant or the app's place in front changed meanwhile.
+    private func clipboardFlight(_ action: ViewerClipboardAction,
+                                 _ exchange: @escaping @Sendable (any ViewerPeer, UInt64) throws -> ClipContent?,
+                                 done: @escaping @MainActor (Result<ClipContent?, Error>) -> Void) {
         guard phase == .viewing, foreground, hasClipboard, !clipboardBusy, action.allowed(grant),
               let current, let media else { return }
         pauseControl()
@@ -690,22 +748,16 @@ final class ViewerModel: ObservableObject {
         clipboardRequest = request
         clipboardBusy = true
         clipboardMessage = nil
+        let epoch = media.epoch ?? 0
         work.async { [weak self] in
             guard request.isActive, !current.isCancelled, media.isActive, let peer = current.peer else { return }
-            let result = Result { try peer.clipboard(action) }
+            let result = Result { try exchange(peer, epoch) }
             DispatchQueue.main.async {
                 guard let self, self.clipboardRequest === request, self.current === current, self.media === media else { return }
                 self.clipboardRequest = nil
                 self.clipboardBusy = false
                 guard self.foreground, action.allowed(self.grant), action.allowed(peer.grant) else { return }
-                switch (action, result) {
-                case (.read, .success(let value?)):
-                    copy(value)
-                    self.clipboardMessage = "Copied desktop text."
-                case (.read, .success(nil)): self.clipboardMessage = "The desktop has no plain text to copy."
-                case (.write, .success): self.clipboardMessage = "Sent text to the desktop clipboard."
-                case (_, .failure): self.clipboardMessage = "Clipboard transfer did not complete."
-                }
+                done(result)
             }
         }
     }

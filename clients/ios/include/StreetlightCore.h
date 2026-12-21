@@ -59,6 +59,22 @@ char *sl_permissions_json(const SLClient *c);
 // On success, a null text value means there was no remote plain text.
 bool sl_clipboard_read(const SLClient *c, char **text, char **err);
 bool sl_clipboard_write(const SLClient *c, const uint8_t *text, size_t len, char **err);
+
+/* Formatted text and pictures (DESK-3). kind: 0 nothing, 1 plain text, 2 PNG, 3 HTML. data holds
+ * len bytes: UTF-8 text, the PNG or UTF-8 HTML; HTML may come with its plain text. Free what
+ * sl_clipboard_read_rich filled with sl_clipboard_content_free. Formatted text too large to send
+ * goes as its plain text. */
+typedef struct {
+    uint8_t kind;
+    uint8_t *data;
+    size_t len;
+    char *plain_text;
+} SLClipboardContent;
+bool sl_supports_rich_clipboard(const SLClient *c);
+bool sl_clipboard_read_rich(const SLClient *c, uint64_t epoch, SLClipboardContent *out, char **err);
+bool sl_clipboard_write_rich(const SLClient *c, uint64_t epoch, uint8_t kind, const uint8_t *data, size_t len,
+                             const char *plain_text, char **err);
+void sl_clipboard_content_free(SLClipboardContent *content);
 // Snapshot after a successful sl_start and use only for that stream.
 uint64_t sl_session_epoch(const SLClient *c);
 char *sl_chat_json(const SLClient *c, uint64_t epoch, const char *action_json, char **err);

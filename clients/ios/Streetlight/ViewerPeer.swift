@@ -27,6 +27,8 @@ struct ViewerCapabilities: Decodable {
     var appSessions: Bool { extensions.contains(21) }
     /// The host can give a stream a monitor of its own and resize it (DESK-2).
     var resizableMonitor: Bool { extensions.contains(23) }
+    /// Formatted text and pictures on the clipboard too (DESK-3)
+    var richClipboard: Bool { extensions.contains(9) }
     var fileExchange: Bool { extensions.contains(4) }
 
     init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
@@ -213,9 +215,18 @@ protocol ViewerPeer: AnyObject, Sendable {
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat
     var resizesDisplay: Bool { get }
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
+    /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
+    func copyClipboard(epoch: UInt64) throws -> ClipContent?
+    func sendClipboard(_ content: ClipContent, epoch: UInt64) throws
 }
 
 extension ViewerPeer {
+    func copyClipboard(epoch: UInt64) throws -> ClipContent? {
+        throw CoreError("This viewer cannot copy pictures or formatted text.")
+    }
+    func sendClipboard(_ content: ClipContent, epoch: UInt64) throws {
+        throw CoreError("This viewer cannot send pictures or formatted text.")
+    }
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat {
         throw CoreError("This viewer cannot give the desktop a monitor of its own.")
     }
@@ -483,6 +494,14 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
             guard ok else { throw CoreError(CoreClient.take(error) ?? "Could not send text to the desktop.") }
             return nil
         }
+    }
+
+    func copyClipboard(epoch: UInt64) throws -> ClipContent? {
+        try ClipContent.read(handle, epoch: epoch)
+    }
+
+    func sendClipboard(_ content: ClipContent, epoch: UInt64) throws {
+        try content.send(handle, epoch: epoch)
     }
 
     func chat(_ action: ViewerChatAction, epoch: UInt64) throws -> ViewerChatReply {

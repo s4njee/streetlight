@@ -131,6 +131,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private var keyboardMouse = false
     private var touchSupported = false
     private var clipboardSupported = false
+    /** Formatted text and pictures too (DESK-3) */
+    var richClipboard by mutableStateOf(false)
+        private set
     private var chatSupported = false
     private var windowFocused = false
     private var focusRevision = 0L
@@ -359,6 +362,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         clipboardSupported = extensions != null && (0 until extensions.length()).any {
             extensions.optInt(it) == ClipboardText.CAPABILITY
         }
+        richClipboard = clipboardSupported && (0 until extensions!!.length()).any { extensions.optInt(it) == RichClip.CAPABILITY }
         chatSupported = extensions != null && (0 until extensions.length()).any {
             extensions.optInt(it) == ChatUpdate.CAPABILITY
         }
@@ -1015,6 +1019,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             !(if (sendToHost) canWriteClipboard else canReadClipboard)) return
         pauseControl()
         val manager = getApplication<Application>().getSystemService(ClipboardManager::class.java) ?: return
+        if (richClipboard) return exchangeRichClipboard(peer, info, manager, sendToHost)
         val text: String? = if (sendToHost) {
             val value = runCatching { ClipboardText.extract(manager.primaryClip) }.getOrNull()
             if (value == null || !ClipboardText.valid(value)) {
@@ -1042,6 +1047,44 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             } catch (_: Exception) {
                 if (session === peer && stream?.generation == info.generation && focusRevision == focus && windowFocused)
                     clipboardStatus = "Could not exchange clipboard text. Check the host grant and try again."
+            } finally {
+                clipboardBusy = false
+            }
+        }
+    }
+
+    /** Formatted text and pictures as well as text, each way. */
+    private fun exchangeRichClipboard(peer: NativeSession, info: VideoSpec, manager: ClipboardManager, sendToHost: Boolean) {
+        val context = getApplication<Application>()
+        val outbound = if (sendToHost) {
+            runCatching { RichClip.extract(manager.primaryClip, context.contentResolver) }.getOrNull() ?: run {
+                clipboardStatus = "Copy text, formatted text or a picture, then try again."
+                return
+            }
+        } else null
+        val focus = focusRevision
+        clipboardBusy = true
+        clipboardStatus = null
+        viewModelScope.launch {
+            try {
+                val received = if (outbound != null) { peer.sendClipboard(info.generation, outbound); null }
+                    else peer.copyClipboard(info.generation)
+                if (session !== peer || stream?.generation != info.generation || focusRevision != focus || !windowFocused)
+                    return@launch
+                clipboardStatus = when {
+                    outbound != null -> "The ${outbound.kind} was sent to the host clipboard."
+                    received == null -> "There is nothing to copy on the host clipboard."
+                    else -> {
+                        manager.setPrimaryClip(RichClip.inbound(received, context))
+                        "The host's ${received.kind} was copied to the tablet clipboard."
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (session === peer && stream?.generation == info.generation && focusRevision == focus && windowFocused)
+                    clipboardStatus = error.message?.takeIf { "too large" in it }?.replaceFirstChar(Char::uppercase)
+                        ?: "Could not exchange the clipboard. Check the host grant and try again."
             } finally {
                 clipboardBusy = false
             }

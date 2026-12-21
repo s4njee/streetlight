@@ -14,19 +14,19 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use jni::{
     JNIEnv,
-    objects::{JByteBuffer, JObject, JString},
+    objects::{JByteArray, JByteBuffer, JObject, JString},
     sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 use serde_json::{Value, json};
 use streetlight_client_core::{
-    ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ConnectOptions, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
+    ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ClipboardContent, ConnectOptions, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
     StreamInfo, StreamRequest, VideoFrame,
 };
 
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 2;
+const ABI_VERSION: jint = 3;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -276,6 +276,20 @@ impl Session {
         let reply = peer.clipboard_at(epoch, action)?;
         self.live_peer(generation)?;
         Ok(reply)
+    }
+
+    fn clipboard_read_rich(&self, generation: i64) -> Result<Option<ClipboardContent>> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        let content = peer.clipboard_read_rich(epoch)?;
+        self.live_peer(generation)?;
+        Ok(content)
+    }
+
+    fn clipboard_write_rich(&self, generation: i64, content: ClipboardContent) -> Result<()> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        peer.clipboard_write_rich(epoch, content)?;
+        self.live_peer(generation)?;
+        Ok(())
     }
 
     fn chat(&self, generation: i64, action: ChatAction) -> Result<ChatReply> {
@@ -643,6 +657,69 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_clipboard(
     })
 }
 
+/// The host's clipboard in one array, as `RichClip.decode` reads it: the kind (1 plain text, 2 PNG,
+/// 3 HTML), the plain text's length as a big-endian u32 (all ones for none), the plain text, then
+/// the data: UTF-8 text, the PNG or UTF-8 HTML.
+fn framed_clip(content: ClipboardContent) -> Vec<u8> {
+    let (kind, data, plain) = match content {
+        ClipboardContent::Text(text) => (1, text.into_bytes(), None),
+        ClipboardContent::Png(bytes) => (2, bytes, None),
+        ClipboardContent::Html { html, plain_text } => (3, html.into_bytes(), plain_text),
+    };
+    let mut framed = vec![kind];
+    match plain {
+        Some(text) => {
+            framed.extend((text.len() as u32).to_be_bytes());
+            framed.extend(text.into_bytes());
+        }
+        None => framed.extend(u32::MAX.to_be_bytes()),
+    }
+    framed.extend(data);
+    framed
+}
+
+/// Null when the host's clipboard is empty or holds nothing it can send.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_clipboardReadRich(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+) -> jbyteArray {
+    call(env, std::ptr::null_mut(), |env| {
+        Ok(match lookup(handle)?.clipboard_read_rich(generation)? {
+            Some(content) => env.byte_array_from_slice(&framed_clip(content))?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_clipboardWriteRich(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    kind: jint,
+    data: JByteArray,
+    plain_text: JString,
+) {
+    call(env, (), |env| {
+        let bytes = env.convert_byte_array(&data)?;
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).context("clipboard text is not valid UTF-8");
+        let content = match kind {
+            1 => ClipboardContent::Text(text(bytes)?),
+            2 => ClipboardContent::Png(bytes),
+            3 => ClipboardContent::Html {
+                html: text(bytes)?,
+                plain_text: if plain_text.is_null() { None } else { Some(string(env, &plain_text)?) },
+            },
+            _ => anyhow::bail!("unknown kind of clipboard content"),
+        };
+        lookup(handle)?.clipboard_write_rich(generation, content)
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_chat(
     env: JNIEnv,
@@ -784,4 +861,16 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_setBitrate(
         peer.set_bitrate(kbps as u32);
         Ok(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_clips_carry_the_plain_text_only_with_formatted_text() {
+        assert_eq!(framed_clip(ClipboardContent::Text("hi".into())), [1, 255, 255, 255, 255, b'h', b'i']);
+        assert_eq!(framed_clip(ClipboardContent::Html { html: "<b>".into(), plain_text: Some("b".into()) }),
+            [3, 0, 0, 0, 1, b'b', b'<', b'b', b'>']);
+    }
 }

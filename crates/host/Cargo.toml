@@ -21,7 +21,7 @@ bytes.workspace = true
 wayland-client = "0.31"
 wayland-backend = "0.3"
 wayland-scanner = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 pipewire = { version = "0.10", features = ["v0_3_44"] }
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast", "remote_desktop", "file_chooser"] }
 futures-util = "0.3"

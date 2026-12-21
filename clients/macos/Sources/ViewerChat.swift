@@ -67,7 +67,9 @@ struct ViewerSessionPanel: View {
             Text("Clipboard").font(.headline)
             if model.canCopyHostText || model.canSendText {
                 HStack {
-                    if model.canCopyHostText { Button("Copy host text here") { model.copyHostText() } }
+                    if model.canCopyHostText {
+                        Button(model.richClipboard ? "Copy the host's clipboard here" : "Copy host text here") { model.copyHostText() }
+                    }
                     if model.canSendText { Button("Send my clipboard to the host") { model.sendClipboardText() } }
                 }.buttonStyle(ChromeButton()).disabled(model.clipboardBusy)
                 if let message = model.clipboardMessage {

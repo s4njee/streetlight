@@ -222,6 +222,13 @@ A datagram can be lost, so nothing may depend on one. Rumble is a good example. 
 and the host repeats it every 400 ms while a game keeps the motors on. If the command to stop is lost, the
 controller still stops by itself.
 
+**The clipboard** moves only when you press a button in the viewer, never by itself. A copy goes in the
+richest form the other side can paste: formatted text as HTML with its plain text, a picture as a PNG of up to
+4 MiB, or plain text. On the PC the host offers every form at once, as an app does, through KWin's
+[`ext-data-control`](https://wayland.app/protocols/ext-data-control-v1), so an editor pastes the formatting and a
+terminal pastes the text. `wl-copy` can offer only one form per copy. Formatted text too large to send goes as its
+plain text.
+
 Peers agree on `streetlight/4`, and fall back to `streetlight/3` with older versions. New features are numbered
 extensions. A viewer that does not know one ignores it.
 

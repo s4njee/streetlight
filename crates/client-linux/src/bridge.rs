@@ -10,7 +10,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use serde_json::{Value, json};
-use streetlight_client_core::{self as core, ChatAction, Client, ClipboardAction, ConnectOptions};
+use streetlight_client_core::{self as core, ChatAction, Client, ClipboardAction, ClipboardContent, ConnectOptions};
 use webkit6::prelude::*;
 
 use crate::session::{self, Session};
@@ -151,6 +151,8 @@ fn panel_features(client: &Client) -> Value {
     json!({
         "clipboard_read": clipboard && p.is_some_and(|p| p.clipboard_read),
         "clipboard_write": clipboard && p.is_some_and(|p| p.clipboard_write),
+        // Formatted text and pictures too
+        "rich": client.supports_rich_clipboard(),
         "chat": client.supports_chat() && p.is_some_and(|p| p.chat),
     })
 }
@@ -295,13 +297,18 @@ fn handle(msg: Value) {
         "clipboardToLocal" => {
             let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
             std::thread::spawn(move || {
-                let text = client.clipboard_at(epoch, ClipboardAction::Read).map_err(err);
-                glib::idle_add_once(move || resolve(id, text.and_then(|text| {
-                    let Some(text) = text else { return Ok(json!({ "copied": false })) };
+                let content = if client.supports_rich_clipboard() {
+                    client.clipboard_read_rich(epoch)
+                } else {
+                    client.clipboard_at(epoch, ClipboardAction::Read).map(|text| text.map(ClipboardContent::Text))
+                }.map_err(err);
+                glib::idle_add_once(move || resolve(id, content.and_then(|content| {
+                    let Some(content) = content else { return Ok(json!({ "copied": false })) };
                     if streaming_client().map(|(_, now)| now) != Ok(epoch) { return Err("the stream ended".into()); }
                     let display = gdk::Display::default().ok_or("no display")?;
-                    display.clipboard().set_text(&text);
-                    Ok(json!({ "copied": true }))
+                    let kind = crate::clip::kind(&content);
+                    crate::clip::set_local(&display.clipboard(), content)?;
+                    Ok(json!({ "copied": true, "kind": kind }))
                 })));
             });
         }
@@ -310,11 +317,20 @@ fn handle(msg: Value) {
             let Some(display) = gdk::Display::default() else { return resolve(id, Err("no display".into())) };
             let clipboard = display.clipboard();
             glib::spawn_future_local(async move {
+                if client.supports_rich_clipboard() {
+                    let content = match crate::clip::local(&clipboard).await {
+                        Ok(content) => content,
+                        Err(e) => return resolve(id, Err(e)),
+                    };
+                    let kind = crate::clip::kind(&content);
+                    return background(id, move || client.clipboard_write_rich(epoch, content)
+                        .map(|_| json!({ "kind": kind })).map_err(err));
+                }
                 let text = match clipboard.read_text_future().await {
                     Ok(Some(text)) if !text.is_empty() => text.to_string(),
                     _ => return resolve(id, Err("this computer's clipboard has no text to send".into())),
                 };
-                background(id, move || client.clipboard_at(epoch, ClipboardAction::Write(text)).map(|_| Value::Null).map_err(err));
+                background(id, move || client.clipboard_at(epoch, ClipboardAction::Write(text)).map(|_| json!({ "kind": "text" })).map_err(err));
             });
         }
         "chat" => {

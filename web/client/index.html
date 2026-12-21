@@ -427,14 +427,15 @@ sl.on("streamPanel", f => {
   if (f.clipboard_read) {
     const get = h("button", { class: "btn", onclick: () => run(get, async () => {
       const r = await sl.call("clipboardToLocal");
-      say(r.copied ? "Copied the host's text to this computer's clipboard." : "The host's clipboard has no text.");
-    }) }, "Copy host text here");
+      say(r.copied ? `Copied the host's ${r.kind ?? "text"} to this computer's clipboard.`
+        : f.rich ? "The host's clipboard has nothing to copy." : "The host's clipboard has no text.");
+    }) }, f.rich ? "Copy the host's clipboard here" : "Copy host text here");
     clipboard.push(get);
   }
   if (f.clipboard_write) {
     const put = h("button", { class: "btn", onclick: () => run(put, async () => {
-      await sl.call("clipboardToHost");
-      say("Sent this computer's text to the host's clipboard.");
+      const r = await sl.call("clipboardToHost");
+      say(`Sent this computer's ${r?.kind ?? "text"} to the host's clipboard.`);
     }) }, "Send my clipboard to the host");
     clipboard.push(put);
   }

@@ -527,6 +527,47 @@ impl ClipboardContent {
     }
 }
 
+impl ClipboardContent {
+    /// Ready to send: formatted text whose plain text is too large keeps its formatting, and
+    /// formatted text too large to send goes as its plain text. Otherwise why it can't go.
+    pub fn fitted(self) -> Result<Self, &'static str> {
+        if self.is_valid() {
+            return Ok(self);
+        }
+        match self {
+            Self::Html { html, plain_text: Some(text) } => {
+                let html = Self::Html { html, plain_text: None };
+                if html.is_valid() {
+                    Ok(html)
+                } else if valid_clipboard_text(&text) {
+                    Ok(Self::Text(text))
+                } else {
+                    Err("the text is too large to send: 64 KiB at most")
+                }
+            }
+            Self::Png(_) => Err("the picture is too large to send: 8 megapixels and a 4 MiB PNG at most"),
+            _ => Err("the text is too large to send: 64 KiB at most"),
+        }
+    }
+}
+
+/// HTML as apps put it on a clipboard: UTF-8, or UTF-16 with a byte order mark as some
+/// browsers write it, maybe ending in a NUL.
+pub fn clipboard_html(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], pair: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|p| pair(*p)).collect();
+        String::from_utf16(&units).ok()
+    };
+    let text = if let Some(rest) = bytes.strip_prefix(b"\xff\xfe") {
+        utf16(rest, u16::from_le_bytes)?
+    } else if let Some(rest) = bytes.strip_prefix(b"\xfe\xff") {
+        utf16(rest, u16::from_be_bytes)?
+    } else {
+        std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?.to_owned()
+    };
+    Some(text.trim_end_matches('\0').to_owned())
+}
+
 pub fn valid_clipboard_text(text: &str) -> bool {
     text.len() <= MAX_CLIPBOARD_BYTES && !text.contains('\0')
 }
@@ -717,6 +758,27 @@ pub const MAX_CONTROL_MSG: usize = 1 << 20;
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_html_from_any_app_and_copies_fitted_to_send() {
+        assert_eq!(clipboard_html(b"<b>hi</b>\0").as_deref(), Some("<b>hi</b>"));
+        assert_eq!(clipboard_html(b"\xef\xbb\xbf<p>").as_deref(), Some("<p>"));
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("<i>é</i>".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(clipboard_html(&utf16).as_deref(), Some("<i>é</i>"));
+        assert_eq!(clipboard_html(&[0xc3]), None);
+
+        let small = ClipboardContent::Html { html: "<b>x</b>".into(), plain_text: Some("x".into()) };
+        assert_eq!(small.clone().fitted(), Ok(small));
+        let long_text = "y".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert_eq!(ClipboardContent::Html { html: "<p>y</p>".into(), plain_text: Some(long_text.clone()) }.fitted(),
+            Ok(ClipboardContent::Html { html: "<p>y</p>".into(), plain_text: None }), "formatting kept");
+        let long_html = "<p>".repeat(MAX_CLIPBOARD_HTML);
+        assert_eq!(ClipboardContent::Html { html: long_html.clone(), plain_text: Some("z".into()) }.fitted(),
+            Ok(ClipboardContent::Text("z".into())), "the text goes without its formatting");
+        assert!(ClipboardContent::Html { html: long_html, plain_text: Some(long_text.clone()) }.fitted().is_err());
+        assert!(ClipboardContent::Text(long_text).fitted().is_err());
+        assert!(ClipboardContent::Png(vec![0; 40]).fitted().is_err());
+    }
 
     #[test]
     fn chat_tag_cannot_be_a_legacy_clipboard_request() {

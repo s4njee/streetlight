@@ -32,6 +32,8 @@ internal object RustBindings {
     external fun inputEnabled(handle: Long, generation: Long, enabled: Boolean): Boolean
     external fun input(handle: Long, generation: Long, event: String): Boolean
     external fun clipboard(handle: Long, generation: Long, text: String?): String?
+    external fun clipboardReadRich(handle: Long, generation: Long): ByteArray?
+    external fun clipboardWriteRich(handle: Long, generation: Long, kind: Int, data: ByteArray, plain: String?)
     external fun chat(handle: Long, generation: Long, after: Long, text: String?): String
     external fun refresh(handle: Long, generation: Long): Boolean
     external fun stop(handle: Long, generation: Long)
@@ -100,6 +102,18 @@ internal class NativeSession {
     suspend fun clipboard(token: Long, text: String?): String? = operation { owner ->
         check(clipboardForeground.get() && isCurrent(token)) { "Clipboard is only available in the foreground." }
         RustBindings.clipboard(owner, token, text)
+    }
+
+    /** The host's clipboard as formatted text, a picture or text; null when it has nothing to copy. */
+    suspend fun copyClipboard(token: Long): RichClip? = operation { owner ->
+        check(clipboardForeground.get() && isCurrent(token)) { "Clipboard is only available in the foreground." }
+        RustBindings.clipboardReadRich(owner, token)?.let { RichClip.decode(it) ?: error("The host sent a clipboard this viewer can't read.") }
+    }
+
+    suspend fun sendClipboard(token: Long, clip: RichClip) = operation { owner ->
+        check(clipboardForeground.get() && isCurrent(token)) { "Clipboard is only available in the foreground." }
+        val (kind, data, plain) = RichClip.encode(clip)
+        RustBindings.clipboardWriteRich(owner, token, kind, data, plain)
     }
 
     suspend fun chat(token: Long, after: Long, text: String?): ChatUpdate =

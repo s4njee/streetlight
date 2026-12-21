@@ -12,5 +12,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- A picture copied from the host, for the app that pastes it -->
+        <provider android:name=".ClipboardPictures" android:authorities="${applicationId}.clipboard"
+            android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

@@ -198,8 +198,14 @@ with the device. A viewer back from a dropout at another size gets its kept moni
 `scripts/resize-desk.sh` checks it live. *Left:* the iPad and Android resizes are built but
 untested on a device; layouts of several monitors and app streams keep their size.
 
-**DESK-3 · Images and formatted text on the clipboard (M).** Implemented in the shared
-protocol. Add it to the KDE host and each viewer.
+**DESK-3 · Images and formatted text on the clipboard (M). Done 2026-12-21.** The KDE host reads
+and writes formatted text and pictures, and offers each copy in every form it has, through
+`ext-data-control`. Every viewer sends and copies them: Linux through GTK, the Mac with RTF for
+TextEdit, the iPad through the system paste button, Android with a provider that serves the
+host's picture to the app that pastes it. The C and Android bindings gain rich calls (JNI ABI 3).
+`scripts/clipboard-host.sh` and `scripts/viewer-panel.sh` check the host and Linux viewer live.
+*Left:* the iPad and Android are built but untested on a device; the last hop into a Wayland
+viewer's own clipboard needs a real click, as before.
 
 **DESK-4 · File transfer everywhere (M).** Add it to the Mac, Android and Linux viewers,
 then drag and drop and resuming interrupted transfers.

@@ -1,5 +1,6 @@
 import AVFoundation
 import GameController
+import UniformTypeIdentifiers
 import XCTest
 import SwiftUI
 @testable import Streetlight
@@ -66,6 +67,32 @@ final class ViewerAddressTests: XCTestCase {
         motors.play(.init(id: 0, low: 40_000, high: 1_000, durationMs: 1000))
         motors.play(.init(id: 0, low: 0, high: 0, durationMs: 0))
         motors.stop()
+    }
+
+    /// Formatted text and pictures from the desktop (DESK-3) land as other apps paste them, and the
+    /// paste button's items come back as the richest thing in them.
+    func testRichClipboardPutsEachFormAndReadsThePasteButtonsItems() async throws {
+        let board = try XCTUnwrap(UIPasteboard.withUniqueName())
+        defer { UIPasteboard.remove(withName: board.name) }
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
+        ClipContent.formatted(html: "<b>Bold</b>", plain: "Bold").put(on: board)
+        XCTAssertEqual(board.string, "Bold")
+        XCTAssertEqual(board.value(forPasteboardType: UTType.html.identifier) as? String, "<b>Bold</b>")
+        ClipContent.picture(png).put(on: board)
+        XCTAssertEqual(board.data(forPasteboardType: UTType.png.identifier), png)
+
+        let formatted = NSItemProvider()
+        formatted.registerDataRepresentation(forTypeIdentifier: UTType.html.identifier, visibility: .all) { done in
+            done(Data("<i>x</i>".utf8), nil); return nil
+        }
+        formatted.registerObject("x" as NSString, visibility: .all)
+        let pasted = await ClipContent.pasted([formatted])
+        XCTAssertEqual(pasted, .formatted(html: "<i>x</i>", plain: "x"))
+        let picture = NSItemProvider(item: png as NSData, typeIdentifier: UTType.png.identifier)
+        let pastedPicture = await ClipContent.pasted([picture])
+        XCTAssertEqual(pastedPicture, .picture(png))
+        let none = await ClipContent.pasted([])
+        XCTAssertNil(none)
     }
 
     func testOwnMonitorTakesTheScreensShapeWithinThePictureMode() {

@@ -85,7 +85,7 @@ Streetlight does it the other way round:
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
 | The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
-| Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
+| Clipboard with formatted text and pictures, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
@@ -307,6 +307,7 @@ cargo test -p streetlight-host-core --all-features      # and those of the deskt
 scripts/loss-matrix.sh                                  # packet loss, bursts and reordering
 scripts/e2e.sh                                          # video, sound and input on a live KDE session
 scripts/viewer-panel.sh                                 # the Linux viewer's clipboard and chat
+scripts/clipboard-host.sh                               # the host's clipboard, on a hidden KWin of its own
 scripts/viewer-apps.sh                                  # the Linux viewer's app list, pictures and hiding
 scripts/game-resume.sh                                  # games kept after their stream, resumed and quit
 scripts/viewer-games.sh                                 # the Linux viewer back in its game after a dropout

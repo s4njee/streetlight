@@ -9,6 +9,7 @@
 # - with it, the panel's buttons move text each way between the two clipboards. The desktop
 #   clipboard is saved first and put back afterwards (one type of it: the text if there is some).
 #   The last hop, into the viewer's own clipboard, needs a real click (see below)
+# - with a host that has formatted text and pictures too (DESK-3), HTML and a PNG go each way
 # - without it, the viewer must refuse before touching any clipboard
 # Needs a KDE Wayland session and release builds of the host and the webview viewer.
 set -euo pipefail
@@ -36,7 +37,7 @@ if [[ -z ${SL_IN_NETNS:-} ]]; then
         rm -rf "$keep"
     }
     trap restore EXIT
-    timeout 170 unshare -rn "$0" "$@"
+    timeout 200 unshare -rn "$0" "$@"
     exit
 fi
 ip link set lo up
@@ -55,7 +56,7 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "Artifacts: $S"
-timeout 90 ./target/release/streetlight-host serve > "$S/host.log" 2>&1 & HP=$!
+timeout 120 ./target/release/streetlight-host serve > "$S/host.log" 2>&1 & HP=$!
 for _ in {1..150}; do [[ -f "$XDG_RUNTIME_DIR/streetlight/token" ]] && break; kill -0 "$HP" || { cat "$S/host.log"; exit 1; }; sleep .1; done
 # Pair with a short stream, then grant chat and the clipboard.
 timeout 40 ./target/release/streetlight-client 127.0.0.1 --windowed --no-input --no-audio --dump "$S/video.hevc" --seconds 2 --size 1280x720 --fps 30 > "$S/pair.log" 2>&1 & CP=$!
@@ -83,19 +84,23 @@ export SL_UI_EVAL='(async () => {
   const sl = streetlight, pause = ms => new Promise(r => setTimeout(r, ms));
   const say = async text => {
     for (let i = 0; i < 12; i++) {
-      if (await sl.call("chat", { text }).catch(() => null) !== "RateLimited") return;
+      // Past five messages in three seconds the host refuses, in more than one form.
+      if ((await sl.call("chat", { text }).catch(() => null))?.Posted) return;
       await pause(700);
     }
   };
   const heard = async text => {
     for (let i = 0; i < 80; i++) {
-      const r = await sl.call("chat", { after: 0 }).catch(() => null);
-      if (r?.Page?.some(m => m.author === "Host" && m.text === text)) return;
+      for (let after = 0, page; ; after = page.at(-1).id) {
+        page = (await sl.call("chat", { after }).catch(() => null))?.Page ?? [];
+        if (page.some(m => m.author === "Host" && m.text === text)) return;
+        if (!page.length) break;
+      }
       await pause(250);
     }
     throw Error("the host never said " + text);
   };
-  setTimeout(() => sl.call("quit"), 40000);
+  setTimeout(() => sl.call("quit"), 60000);
   try {
     const w = await sl.call("connect", { host: "127.0.0.1" });
     if (!w.paired) throw Error("not paired");
@@ -104,6 +109,7 @@ export SL_UI_EVAL='(async () => {
     const posted = await sl.call("chat", { text: "bridge post" });
     if (!posted.Posted) throw Error("post: " + JSON.stringify(posted));
     const clip = w.capabilities.extensions.includes(2);
+    const rich = clip && w.capabilities.extensions.includes(9);
     if (!clip) {
       let clip;
       try { await sl.call("clipboardToLocal"); clip = "copied"; } catch (e) { clip = e.message; }
@@ -111,7 +117,7 @@ export SL_UI_EVAL='(async () => {
     }
     await pause(800);
     // What the native side sends on Ctrl+Alt+Shift+C, which a script cannot press.
-    sl.__event("streamPanel", { clipboard_read: clip, clipboard_write: clip, chat: true });
+    sl.__event("streamPanel", { clipboard_read: clip, clipboard_write: clip, rich, chat: true });
     const input = document.querySelector("#panel input");
     input.value = "panel post";
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
@@ -128,11 +134,19 @@ export SL_UI_EVAL='(async () => {
         for (let i = 0; i < 40 && button.disabled; i++) await pause(250);
         return document.querySelector("#panel [role=status]").textContent;
       };
-      await say("clipboard ready");
+      await say("clipboard ready" + (rich ? " rich" : ""));
       await heard("send");
+      const fetch = rich ? "Copy the host\x27s clipboard here" : "Copy host text here";
       await say("sent: " + await press("Send my clipboard to the host"));
       await heard("fetch");
-      await say("fetched: " + await press("Copy host text here"));
+      await say("fetched: " + await press(fetch));
+      // Formatted text and pictures (DESK-3), when the host has them.
+      for (const step of rich ? ["formatted", "picture"] : []) {
+        await heard("send " + step);
+        await say(`sent ${step}: ` + await press("Send my clipboard to the host"));
+        await heard("fetch " + step);
+        await say(`fetched ${step}: ` + await press(fetch));
+      }
     }
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await say("after escape: " + JSON.stringify({ panel: document.body.className }));
@@ -143,26 +157,39 @@ cat > "$N/viewer.sh" <<SH
 #!/usr/bin/env bash
 export XDG_CONFIG_HOME="$S/config" RUST_LOG=info NO_COLOR=1
 ${SL_PANEL_DEBUG:+export WAYLAND_DEBUG=client}  # SL_PANEL_DEBUG=1 logs the viewer's Wayland traffic
-exec timeout 60 "$PWD/target/release/streetlight-client" --windowed --no-input --no-audio > "$S/ui.log" 2>&1
+exec timeout 80 "$PWD/target/release/streetlight-client" --windowed --no-input --no-audio > "$S/ui.log" 2>&1
 SH
 chmod +x "$N/viewer.sh"
 env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$N/run" XDG_CONFIG_HOME="$N/config" QT_QPA_PLATFORM=wayland \
-    timeout 75 dbus-run-session -- kwin_wayland --virtual --socket sl-viewer --width 1600 --height 1000 --no-lockscreen \
+    timeout 95 dbus-run-session -- kwin_wayland --virtual --socket sl-viewer --width 1600 --height 1000 --no-lockscreen \
     --no-global-shortcuts --no-kactivities --exit-with-session "$N/viewer.sh" > "$S/kwin.log" 2>&1 & CP=$!
 python3 - "$XDG_RUNTIME_DIR/streetlight/token" <<PY
 exec(open("$S/api.py").read())
 import os, secrets, subprocess
 def check(what, ok):
     print(("ok   " if ok else "FAIL ") + what)
-    if not ok: sys.exit(1)
+    if not ok:
+        if room: print("viewer said:", json.dumps([m["text"] for m in log() if m["author"] == "Viewer"]))
+        sys.exit(1)
 room = None
 for _ in range(200):
     st = call("GET", "/api/status")["status"]
     if st["streaming"] and st["chat_room"]: room = st["chat_room"]; break
     time.sleep(.1)
 check("viewer streaming with a chat room", room is not None)
+last_log = []
 def log():
-    return call("POST", "/api/chat", {"room": room, "action": {"Since": 0}})["Page"]
+    # The room closes with the stream: keep what the viewer last said.
+    # A page holds 16 messages: read them all.
+    global last_log
+    messages = []
+    while True:
+        page = call("POST", "/api/chat", {"room": room, "action": {"Since": messages[-1]["id"] if messages else 0}})
+        if not (isinstance(page, dict) and "Page" in page): return last_log
+        if not page["Page"]: break
+        messages += page["Page"]
+    last_log = messages
+    return last_log
 for _ in range(100):
     if any(m["text"] == "bridge post" for m in log()): break
     time.sleep(.1)
@@ -179,12 +206,22 @@ def said(prefix):
         time.sleep(.1)
     return None
 viewer, desktop = os.environ["SL_VIEWER_DISPLAY"], os.environ["WAYLAND_DISPLAY"]
-def put(display, text):
-    subprocess.run(["wl-copy"], input=text.encode(), env={**os.environ, "WAYLAND_DISPLAY": display}, check=True, timeout=5,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-def get(display):
-    return subprocess.run(["wl-paste", "-n"], env={**os.environ, "WAYLAND_DISPLAY": display}, capture_output=True, timeout=5).stdout.decode()
-if (said(("clipboard ready", "clipboard refused", "error")) or "").startswith("clipboard ready"):
+def put(display, text, mime=None):
+    data = text if isinstance(text, bytes) else text.encode()
+    subprocess.run(["wl-copy"] + (["-t", mime] if mime else []), input=data, env={**os.environ, "WAYLAND_DISPLAY": display},
+                   check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def get(display, mime=None, raw=False):
+    out = subprocess.run(["wl-paste", "-n"] + (["-t", mime] if mime else []), env={**os.environ, "WAYLAND_DISPLAY": display},
+                         capture_output=True, timeout=5).stdout
+    return out if raw else out.decode()
+def png(width, height, rgb):
+    import struct, zlib
+    def chunk(kind, data): return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes(rgb) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+ready = said(("clipboard ready", "clipboard refused", "error"))
+if (ready or "").startswith("clipboard ready"):
     tag = secrets.token_hex(4)
     there = f"streetlight test {tag}: from the viewer"
     put(viewer, there)
@@ -202,6 +239,29 @@ if (said(("clipboard ready", "clipboard refused", "error")) or "").startswith("c
     # click isn't one: KWin cancels GTK's selection at once (SL_PANEL_DEBUG=1 shows it).
     if get(viewer) == here: check("the viewer's clipboard has the host's text", True)
     else: print("note the viewer's own clipboard needs a real click to change; check that hop by hand")
+if (ready or "").endswith(" rich"):
+    # Formatted text: an editor's copy on the viewer arrives as formatted text on the host.
+    html = f"<b>streetlight {tag}</b> <i>formatted</i>"
+    put(viewer, html, "text/html")
+    post("send formatted")
+    sent = said("sent formatted: ")
+    check(f"the panel sends formatted text: {sent}", sent is not None and "formatted text" in sent)
+    check("the desktop clipboard has it as HTML", get(desktop, "text/html") == html)
+    put(desktop, html + " back", "text/html")
+    post("fetch formatted")
+    fetched = said("fetched formatted: ")
+    check(f"the panel copies the host's formatted text: {fetched}", fetched is not None and "formatted text" in fetched)
+    # A picture: a screenshot on the viewer arrives on the host as the same PNG.
+    picture = png(40, 30, (255, 0, 255))
+    put(viewer, picture, "image/png")
+    post("send picture")
+    sent = said("sent picture: ")
+    check(f"the panel sends a picture: {sent}", sent is not None and "picture" in sent)
+    check("the desktop clipboard has the same PNG", get(desktop, "image/png", True) == picture)
+    put(desktop, png(8, 8, (0, 128, 255)), "image/png")
+    post("fetch picture")
+    fetched = said("fetched picture: ")
+    check(f"the panel copies the host's picture: {fetched}", fetched is not None and "picture" in fetched)
 for _ in range(300):
     if any(m["text"].startswith(("after escape", "error")) for m in log()): break
     time.sleep(.1)

@@ -1512,6 +1512,10 @@ impl DesktopPlatform for Kde {
         self.clipboard.is_some()
     }
 
+    fn rich_clipboard_available(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|clipboard| clipboard.rich())
+    }
+
     fn clipboard(&self, epoch: u64, action: ClipboardAction) -> ClipboardReply {
         let live = self
             .session

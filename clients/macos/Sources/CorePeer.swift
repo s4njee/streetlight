@@ -13,6 +13,8 @@ struct DesktopCapabilities: Decodable {
     let extensions: [UInt16]
     var displaySelection: Bool { extensions.contains(1) }
     var textClipboard: Bool { extensions.contains(2) }
+    /// Formatted text and pictures too (DESK-3)
+    var richClipboard: Bool { extensions.contains(9) }
     var sessionChat: Bool { extensions.contains(3) }
     var appSessions: Bool { extensions.contains(21) }
 }
@@ -175,6 +177,15 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
             throw ViewerError(Self.take(err) ?? "Could not copy the host's text.")
         }
         return Self.take(text)
+    }
+
+    /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
+    func copyHostClipboard(epoch: UInt64) throws -> ClipContent? {
+        try ClipContent.read(handle, epoch: epoch)
+    }
+
+    func sendClipboard(_ content: ClipContent, epoch: UInt64) throws {
+        try content.send(handle, epoch: epoch)
     }
 
     func sendText(_ text: String) throws {

@@ -630,6 +630,31 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Formatted text and pictures on the clipboard (DESK-3, 2026-12-21)
+
+```bash
+cargo test -p streetlight-proto clipboard
+cargo test -p streetlight-host --lib clipboard
+scripts/clipboard-host.sh            # the host's clipboard on a hidden nested KWin, never the desktop's
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/viewer-panel.sh              # the real Linux viewer in a hidden KWin, against a scratch host
+```
+
+| Check | Result |
+|---|---|
+| HTML from any app: UTF-8, UTF-8 with a mark, or UTF-16 as some browsers write it; a copy too large to send drops its formatting or its plain text, or is refused with why | Pass |
+| The host's copy of formatted text offers HTML to editors and plain text, under every name, to terminals and older apps; a text-only viewer gets the text | Pass |
+| A picture lands as the same PNG; a browser's copied image (HTML for it and the picture) reads as the picture; another app's copy replaces the host's; a refused copy leaves the clipboard alone | Pass |
+| The host advertises it only where KWin has `ext-data-control`, from both the desktop service and `serve` | Pass |
+| Linux viewer: text, formatted text and a 40×30 picture sent to the desktop clipboard and arriving as sent (HTML, the same PNG); text, formatted text and a picture copied back, each reported by kind. The desktop clipboard saved and restored | Pass |
+| Mac (`build.sh --checks`, a pasteboard of its own): formatted text as HTML, RTF and plain text; RTF-only copies, as TextEdit makes, sent as HTML; pictures as PNG and TIFF; a copied file's icon left out for its name | Pass |
+| iPad: `testRichClipboardPutsEachFormAndReadsThePasteButtonsItems` | Built, not run: the MacBook's simulator support is out of date |
+| Android: `RichClipTest` (the bridge's framing, the tablet's copies, the host's picture served and replaced) | Built, not run: the attached emulator isn't ours, and a test run uninstalls the app |
+| The host's copy reaching the Linux viewer's own clipboard | Not scripted: KWin refuses a clipboard change that no real input caused |
+
+`scripts/viewer-panel.sh` gained two fixes on the way. It read only the first page of chat, 16 messages, so it lost
+the viewer's later answers, and its helper that posts an answer retried only one form of the chat's rate limit.
+
 ## Resize the desktop with the window (DESK-2, 2026-12-21)
 
 ```bash

@@ -557,6 +557,7 @@ struct ViewerChecks {
         pointerChecks()
         speakerChecks()
         resizeChecks()
+        MainActor.assumeIsolated { clipboardChecks() }
         print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
     }
 
@@ -588,6 +589,45 @@ struct ViewerChecks {
     }
 
     /// The size a window asks the host's monitor for (DESK-2): whole, even pixels.
+    /// Formatted text and pictures each way (DESK-3), on a pasteboard of the checks' own.
+    @MainActor private static func clipboardChecks() {
+        let board = NSPasteboard(name: .init("dev.streetlight.checks.\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+        ClipContent.picture(png).put(on: board)
+        precondition(ClipContent.local(board) == .picture(png), "a picture comes back as the same PNG")
+        precondition(board.data(forType: .tiff) != nil, "and older apps get TIFF")
+
+        let html = "<p><b>Bold</b> and <i>italic</i></p>"
+        ClipContent.formatted(html: html, plain: "Bold and italic").put(on: board)
+        precondition(ClipContent.local(board) == .formatted(html: html, plain: "Bold and italic"))
+        let rtf = board.data(forType: .rtf).flatMap { NSAttributedString(rtf: $0, documentAttributes: nil) }
+        precondition(rtf?.string.contains("Bold and italic") == true, "TextEdit gets RTF")
+
+        // TextEdit copies RTF and plain text, no HTML.
+        let styled = NSAttributedString(string: "Styled", attributes: [.font: NSFont.boldSystemFont(ofSize: 12)])
+        board.declareTypes([.rtf, .string], owner: nil)
+        board.setData(styled.rtf(from: NSRange(location: 0, length: 6))!, forType: .rtf)
+        board.setString("Styled", forType: .string)
+        guard case .formatted(let fromRTF, "Styled") = ClipContent.local(board) else { preconditionFailure("RTF is formatted text") }
+        precondition(fromRTF.contains("Styled") && fromRTF.lowercased().contains("<html"), "as HTML")
+
+        // A copied file brings its icon: the file's name is what's meant.
+        board.declareTypes([.fileURL, .tiff, .string], owner: nil)
+        board.setString("file:///tmp/notes.txt", forType: .fileURL)
+        board.setData(NSBitmapImageRep(data: png)!.tiffRepresentation!, forType: .tiff)
+        board.setString("notes.txt", forType: .string)
+        precondition(ClipContent.local(board) == .text("notes.txt"))
+
+        ClipContent.text("plain").put(on: board)
+        precondition(ClipContent.local(board) == .text("plain"))
+        board.clearContents()
+        precondition(ClipContent.local(board) == nil)
+        precondition([ClipContent.text(""), .picture(png), .formatted(html: "", plain: nil)].map(\.kind)
+            == ["text", "picture", "formatted text"])
+        print("Clipboard checks passed: formatted text, RTF and pictures each way, and a file's icon left out.")
+    }
+
     private static func resizeChecks() {
         precondition(VideoGeometry.pixels(of: CGSize(width: 1280, height: 720), scale: 2) == (2560, 1440))
         precondition(VideoGeometry.pixels(of: CGSize(width: 1000.6, height: 601), scale: 1) == (1000, 600), "even")

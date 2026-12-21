@@ -408,27 +408,37 @@ struct ViewerRoot: View {
         NavigationStack {
             List {
                 if model.clipboardReadable {
-                    Button("Copy desktop text", systemImage: "doc.on.doc") {
-                        model.exchangeClipboard(.read) { UIPasteboard.general.string = $0 }
+                    Button(model.hasRichClipboard ? "Copy the desktop's clipboard" : "Copy desktop text", systemImage: "doc.on.doc") {
+                        model.copyFromDesktop()
                     }
                     .disabled(model.clipboardBusy)
                 }
                 if model.clipboardWritable {
                     Section {
-                        PasteButton(payloadType: String.self) { values in
-                            if clipboard { model.pasteToDesktop(values) }
+                        Group {
+                            if model.hasRichClipboard {
+                                PasteButton(supportedContentTypes: ClipContent.pasteTypes) { providers in
+                                    Task { @MainActor in if clipboard { model.pasteToDesktop(providers) } }
+                                }
+                            } else {
+                                PasteButton(payloadType: String.self) { values in
+                                    if clipboard { model.pasteToDesktop(values) }
+                                }
+                            }
                         }
                             .disabled(model.clipboardBusy)
                             .accessibilityIdentifier("pasteToDesktop")
                     } footer: {
-                        Text("Paste sends one plain-text item to the desktop clipboard. It does not type into the desktop.")
+                        Text(model.hasRichClipboard
+                             ? "Paste sends one item, text, formatted text or a picture, to the desktop clipboard. It does not type into the desktop."
+                             : "Paste sends one plain-text item to the desktop clipboard. It does not type into the desktop.")
                     }
                 }
                 if !model.clipboardReadable && !model.clipboardWritable {
                     Text("The desktop is no longer granting clipboard access.")
                         .accessibilityIdentifier("clipboardDenied")
                 }
-                if model.clipboardBusy { ProgressView("Transferring text") }
+                if model.clipboardBusy { ProgressView(model.hasRichClipboard ? "Transferring" : "Transferring text") }
                 if let message = model.clipboardMessage {
                     Text(message).accessibilityIdentifier("clipboardResult")
                 }

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// How long an app must keep the host's pointer hidden before a viewer captures its own, so a
 /// pointer that blinks out between two images doesn't lock it.
@@ -556,6 +556,22 @@ impl Client {
     pub fn clipboard_content_at(&self, epoch: u64, action: ClipboardAction) -> Result<ClipboardReply> {
         anyhow::ensure!(action.is_rich(), "use clipboard_at for plain text clipboard");
         self.exchange_clipboard(epoch, action)
+    }
+
+    /// What the host's clipboard holds: formatted text with its plain text, a PNG picture or
+    /// plain text. None when it's empty or holds something else.
+    pub fn clipboard_read_rich(&self, epoch: u64) -> Result<Option<ClipboardContent>> {
+        match self.clipboard_content_at(epoch, ClipboardAction::ReadRich { known: None })? {
+            ClipboardReply::Content(content) => Ok(content),
+            _ => bail!("unexpected clipboard reply"),
+        }
+    }
+
+    /// Puts formatted text or a picture on the host's clipboard, fitted to what the protocol
+    /// carries first: see [`ClipboardContent::fitted`].
+    pub fn clipboard_write_rich(&self, epoch: u64, content: ClipboardContent) -> Result<()> {
+        let content = content.fitted().map_err(|why| anyhow!(why))?;
+        self.clipboard_content_at(epoch, ClipboardAction::WriteRich(content)).map(|_| ())
     }
 
     fn exchange_clipboard(&self, epoch: u64, action: ClipboardAction) -> Result<ClipboardReply> {

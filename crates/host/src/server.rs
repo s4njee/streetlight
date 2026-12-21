@@ -10,7 +10,7 @@ use streetlight_proto::control::{self, AppInfo, Codec, ColorSpace, DesktopCapabi
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::pair;
 use streetlight_proto::transfer::{self, Direction, FILE_TRANSFER};
-use streetlight_proto::control::{ChatAuthor, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest, SEALED_PROBE, SESSION_CHAT, TEXT_CLIPBOARD};
+use streetlight_proto::control::{ChatAuthor, ChatReply, ChatRequest, ClipboardReply, ClipboardRequest, RICH_CLIPBOARD, SEALED_PROBE, SESSION_CHAT, TEXT_CLIPBOARD};
 use tokio::sync::watch;
 use streetlight_host_core::control::{self as hostwire, Host, Pairing, negotiate_codec};
 use streetlight_host_core::chat::{ChatRoom, LocalRequest as LocalChat};
@@ -361,6 +361,7 @@ impl Host for AppState {
         } else {
             let mut extensions = vec![DISPLAY_SELECTION, SESSION_CHAT, FILE_TRANSFER, SEALED_PROBE];
             if self.clipboard_available() { extensions.push(TEXT_CLIPBOARD); }
+            if self.clipboard.as_ref().is_some_and(|c| c.rich()) { extensions.push(RICH_CLIPBOARD); }
             if input::dualsense::available() { extensions.push(control::PAD_DUALSENSE); }
             DesktopCapabilities { codecs, mirror: true, virtual_display: true, keyboard_mouse: true,
                 touch: true, gamepad: true, audio: true, extensions }

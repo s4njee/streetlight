@@ -9,7 +9,7 @@ use std::ptr;
 use std::time::Duration;
 
 use crate::{Client, ConnectOptions, DisplayTarget, InputEvent, MediaSink, MouseButton, StreamRequest, TouchPhase, VideoFrame};
-use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, Codec, GamepadState, MAX_CLIPBOARD_BYTES};
+use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, ClipboardContent, Codec, GamepadState, MAX_CLIPBOARD_BYTES};
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 #[path = "file_ffi.rs"]
@@ -167,6 +167,97 @@ pub unsafe extern "C" fn sl_clipboard_write(c: *const Client, text: *const u8, l
         Ok(_) => true,
         Err(e) => { set_err(err, e); false }
     }
+}
+
+/// One copy on a clipboard, as C sees it. `kind` is 0 for nothing, 1 for plain text, 2 for a PNG
+/// picture and 3 for formatted text. `data` holds `len` bytes: UTF-8 text, the PNG, or UTF-8
+/// HTML. Formatted text may come with its plain text, a NUL-terminated string. Free one the
+/// core filled with `sl_clipboard_content_free`.
+#[repr(C)]
+pub struct SLClipboardContent {
+    pub kind: u8,
+    pub data: *mut u8,
+    pub len: usize,
+    pub plain_text: *mut c_char,
+}
+
+/// # Safety
+/// `c` must be a live client throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_rich_clipboard(c: *const Client) -> bool {
+    unsafe { &*c }.supports_rich_clipboard()
+}
+
+/// Reads the host's clipboard as formatted text, a picture or plain text, for the stream with
+/// `epoch`. On success `out` holds what it found, kind 0 when nothing.
+/// # Safety
+/// `c` must be live, `out` writable, and `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_clipboard_read_rich(c: *const Client, epoch: u64, out: *mut SLClipboardContent,
+                                                err: *mut *mut c_char) -> bool {
+    let empty = SLClipboardContent { kind: 0, data: ptr::null_mut(), len: 0, plain_text: ptr::null_mut() };
+    unsafe { out.write(empty) };
+    let content = match unsafe { &*c }.clipboard_read_rich(epoch) {
+        Ok(content) => content,
+        Err(e) => { set_err(err, e); return false; }
+    };
+    let (kind, bytes, plain_text) = match content {
+        None => return true,
+        Some(ClipboardContent::Text(text)) => (1, text.into_bytes(), None),
+        Some(ClipboardContent::Png(bytes)) => (2, bytes, None),
+        Some(ClipboardContent::Html { html, plain_text }) => (3, html.into_bytes(), plain_text),
+    };
+    let bytes = Box::into_raw(bytes.into_boxed_slice());
+    unsafe {
+        out.write(SLClipboardContent {
+            kind,
+            len: bytes.len(),
+            data: bytes.cast(),
+            plain_text: plain_text.map_or(ptr::null_mut(), out_string),
+        })
+    };
+    true
+}
+
+/// Puts formatted text (kind 3), a PNG picture (2) or plain text (1) on the host's clipboard,
+/// for the stream with `epoch`. Formatted text too large to send goes as its plain text.
+/// # Safety
+/// `c` must be live, `data` must reference `len` bytes (unless empty), `plain_text` must be null
+/// or a NUL-terminated string, and `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_clipboard_write_rich(c: *const Client, epoch: u64, kind: u8, data: *const u8, len: usize,
+                                                 plain_text: *const c_char, err: *mut *mut c_char) -> bool {
+    if len != 0 && data.is_null() {
+        set_err(err, "no clipboard data");
+        return false;
+    }
+    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len) } };
+    let text = |bytes: &[u8]| std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| "clipboard text is not valid UTF-8");
+    let content = match kind {
+        1 => text(bytes).map(ClipboardContent::Text),
+        2 => Ok(ClipboardContent::Png(bytes.to_vec())),
+        3 => text(bytes).map(|html| ClipboardContent::Html {
+            html,
+            plain_text: (!plain_text.is_null()).then(|| cstr(plain_text)),
+        }),
+        _ => Err("unknown kind of clipboard content"),
+    };
+    match content.map_err(anyhow::Error::msg).and_then(|content| unsafe { &*c }.clipboard_write_rich(epoch, content)) {
+        Ok(()) => true,
+        Err(e) => { set_err(err, e); false }
+    }
+}
+
+/// # Safety
+/// `content` must be null or one `sl_clipboard_read_rich` filled, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_clipboard_content_free(content: *mut SLClipboardContent) {
+    let Some(content) = (unsafe { content.as_mut() }) else { return };
+    if !content.data.is_null() {
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(content.data, content.len)) });
+    }
+    unsafe { sl_string_free(content.plain_text) };
+    *content = SLClipboardContent { kind: 0, data: ptr::null_mut(), len: 0, plain_text: ptr::null_mut() };
 }
 
 /// Snapshot the current scope for auxiliary requests on a successfully started stream.

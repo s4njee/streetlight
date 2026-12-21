@@ -94,6 +94,8 @@ final class ViewerModel: ObservableObject {
     var canConnect: Bool { phase == .idle && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var isWorking: Bool { phase != .idle && phase != .viewing }
     var canCopyHostText: Bool { phase == .viewing && capabilities?.textClipboard == true && access?.view == true && access?.clipboardRead == true }
+    /// The clipboard carries formatted text and pictures too.
+    var richClipboard: Bool { capabilities?.richClipboard == true }
     var canSendText: Bool { phase == .viewing && capabilities?.textClipboard == true && access?.view == true && access?.clipboardWrite == true }
     var canChat: Bool { phase == .viewing && capabilities?.sessionChat == true && access?.view == true && access?.chat == true }
 
@@ -421,6 +423,7 @@ final class ViewerModel: ObservableObject {
 
     func copyHostText() {
         guard canCopyHostText, !clipboardBusy, let peer else { return }
+        if richClipboard { return copyHostClipboard(peer) }
         let id = generation
         clipboardBusy = true
         clipboardMessage = nil
@@ -441,8 +444,51 @@ final class ViewerModel: ObservableObject {
         }
     }
 
+    /// Formatted text and pictures as well as text, each way (DESK-3).
+    private func copyHostClipboard(_ peer: CorePeer) {
+        let id = generation, epoch = self.epoch
+        clipboardBusy = true
+        clipboardMessage = nil
+        exchanges.async { [weak self] in
+            let result = Result { try peer.copyHostClipboard(epoch: epoch) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.clipboardBusy = false
+                switch result {
+                case .success(let content?):
+                    content.put(on: .general)
+                    self.clipboardMessage = "Copied the host's \(content.kind) to this Mac's clipboard."
+                case .success(nil): self.clipboardMessage = "The host's clipboard has nothing to copy."
+                case .failure(let error): self.clipboardMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func sendClipboard(_ peer: CorePeer) {
+        guard let content = ClipContent.local(.general) else {
+            clipboardMessage = "Copy some text or a picture on this Mac first."
+            return
+        }
+        let id = generation, epoch = self.epoch
+        clipboardBusy = true
+        clipboardMessage = nil
+        exchanges.async { [weak self] in
+            let result = Result { try peer.sendClipboard(content, epoch: epoch) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.clipboardBusy = false
+                switch result {
+                case .success: self.clipboardMessage = "Sent this Mac's \(content.kind) to the host's clipboard."
+                case .failure(let error): self.clipboardMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     func sendClipboardText() {
         guard canSendText, !clipboardBusy, let peer else { return }
+        if richClipboard { return sendClipboard(peer) }
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
             clipboardMessage = "Copy some text on this Mac first."
             return
