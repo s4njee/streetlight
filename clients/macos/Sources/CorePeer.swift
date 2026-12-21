@@ -12,6 +12,8 @@ struct DesktopCapabilities: Decodable {
     let mirror, virtual_display, keyboard_mouse, audio: Bool
     let extensions: [UInt16]
     var displaySelection: Bool { extensions.contains(1) }
+    var textClipboard: Bool { extensions.contains(2) }
+    var sessionChat: Bool { extensions.contains(3) }
 }
 
 struct AccessFlags: Codable, Equatable {
@@ -133,6 +135,33 @@ final class CorePeer: InputPeer, @unchecked Sendable {
         }
         return try Self.decode(StreamInfo.self, info)
     }
+
+    /// nil when the host's clipboard has no plain text.
+    func copyHostText() throws -> String? {
+        var text: UnsafeMutablePointer<CChar>?, err: UnsafeMutablePointer<CChar>?
+        guard sl_clipboard_read(handle, &text, &err) else {
+            throw ViewerError(Self.take(err) ?? "Could not copy the host's text.")
+        }
+        return Self.take(text)
+    }
+
+    func sendText(_ text: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        let sent = Array(text.utf8).withUnsafeBufferPointer { sl_clipboard_write(handle, $0.baseAddress, $0.count, &err) }
+        guard sent else { throw ViewerError(Self.take(err) ?? "Could not send the text to the host.") }
+    }
+
+    /// Bound to the epoch of the stream it was asked for: it fails rather than reach a later one.
+    func chat(_ action: ViewerChatAction, epoch: UInt64) throws -> ViewerChatReply {
+        let encoded = String(decoding: try JSONEncoder().encode(action), as: UTF8.self)
+        var err: UnsafeMutablePointer<CChar>?
+        guard let reply = Self.take(sl_chat_json(handle, epoch, encoded, &err)) else {
+            throw ViewerError(Self.take(err) ?? "The chat exchange failed.")
+        }
+        return try Self.decode(ViewerChatReply.self, reply)
+    }
+
+    var sessionEpoch: UInt64 { sl_session_epoch(handle) }
 
     func close() { sl_cancel(handle) }
     func stop() { sl_stop(handle) }

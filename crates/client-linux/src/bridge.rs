@@ -10,7 +10,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use serde_json::{Value, json};
-use streetlight_client_core::{self as core, Client, ConnectOptions};
+use streetlight_client_core::{self as core, ChatAction, Client, ClipboardAction, ConnectOptions};
 use webkit6::prelude::*;
 
 use crate::session::{self, Session};
@@ -68,6 +68,7 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
         let _ = &v2;
         end_stream(Some("returned to menu".into()));
     }));
+    *view.on_panel.borrow_mut() = Some(Box::new(open_panel));
     UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0 }));
 
     window.connect_close_request(|_| {
@@ -129,6 +130,52 @@ fn background(id: u64, f: impl FnOnce() -> Result<Value, String> + Send + 'stati
 
 fn client() -> Option<Arc<Client>> {
     UI.with(|u| u.borrow().as_ref().and_then(|u| u.client.clone()))
+}
+
+/// The client and epoch of the stream on screen. A clipboard or chat request is bound to the
+/// epoch it was made in, so it fails rather than reach another desktop session.
+fn streaming_client() -> Result<(Arc<Client>, u64), String> {
+    UI.with(|u| {
+        let u = u.borrow();
+        let u = u.as_ref().filter(|u| u.session.is_some()).ok_or("no stream is running")?;
+        let client = u.client.clone().ok_or("not connected")?;
+        let epoch = client.session_epoch();
+        Ok((client, epoch))
+    })
+}
+
+/// What the panel can offer, from the host's extensions and this device's grant.
+fn panel_features(client: &Client) -> Value {
+    let p = client.permissions().filter(|p| p.view);
+    let clipboard = client.supports_text_clipboard();
+    json!({
+        "clipboard_read": clipboard && p.is_some_and(|p| p.clipboard_read),
+        "clipboard_write": clipboard && p.is_some_and(|p| p.clipboard_write),
+        "chat": client.supports_chat() && p.is_some_and(|p| p.chat),
+    })
+}
+
+/// Show the clipboard and chat panel over the stream. The stream keeps playing behind it.
+fn open_panel() {
+    let features = UI.with(|u| {
+        let u = u.borrow();
+        let u = u.as_ref().filter(|u| u.session.is_some())?;
+        let features = panel_features(u.client.as_ref()?);
+        u.view.set_panel_open(true);
+        u.webview.set_visible(true);
+        u.webview.grab_focus();
+        Some(features)
+    });
+    if let Some(features) = features { event("streamPanel", features); }
+}
+
+fn close_panel() {
+    UI.with(|u| {
+        let u = u.borrow();
+        let Some(u) = u.as_ref().filter(|u| u.session.is_some()) else { return };
+        u.webview.set_visible(false);
+        u.view.set_panel_open(false);
+    });
 }
 
 fn handle(msg: Value) {
@@ -220,6 +267,40 @@ fn handle(msg: Value) {
             resolve(id, Ok(Value::Null));
         }
         "stats" => resolve(id, Ok(client().map(|c| json!(c.stats())).unwrap_or(Value::Null))),
+        "closePanel" => { close_panel(); resolve(id, Ok(Value::Null)); }
+        "clipboardToLocal" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            std::thread::spawn(move || {
+                let text = client.clipboard_at(epoch, ClipboardAction::Read).map_err(err);
+                glib::idle_add_once(move || resolve(id, text.and_then(|text| {
+                    let Some(text) = text else { return Ok(json!({ "copied": false })) };
+                    if streaming_client().map(|(_, now)| now) != Ok(epoch) { return Err("the stream ended".into()); }
+                    let display = gdk::Display::default().ok_or("no display")?;
+                    display.clipboard().set_text(&text);
+                    Ok(json!({ "copied": true }))
+                })));
+            });
+        }
+        "clipboardToHost" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            let Some(display) = gdk::Display::default() else { return resolve(id, Err("no display".into())) };
+            let clipboard = display.clipboard();
+            glib::spawn_future_local(async move {
+                let text = match clipboard.read_text_future().await {
+                    Ok(Some(text)) if !text.is_empty() => text.to_string(),
+                    _ => return resolve(id, Err("this computer's clipboard has no text to send".into())),
+                };
+                background(id, move || client.clipboard_at(epoch, ClipboardAction::Write(text)).map(|_| Value::Null).map_err(err));
+            });
+        }
+        "chat" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            let action = match args["text"].as_str() {
+                Some(text) => ChatAction::Post(text.to_owned()),
+                None => ChatAction::Since(args["after"].as_u64().unwrap_or(0)),
+            };
+            background(id, move || client.chat_at(epoch, action).map(|reply| json!(reply)).map_err(err));
+        }
         "quit" => {
             let window = UI.with(|u| u.borrow().as_ref().map(|u| u.window.clone()));
             if let Some(window) = window { window.close(); }

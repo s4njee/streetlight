@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import VideoToolbox
@@ -37,6 +38,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var target: RemoteDisplayTarget?
     @Published private(set) var quality: UInt32 = 20_000
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
+    @Published private(set) var clipboardBusy = false
+    @Published private(set) var clipboardMessage: String?
 
     let input = RemoteInput()
     let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
@@ -49,6 +52,10 @@ final class ViewerModel: ObservableObject {
     private var currentFingerprint: String?
     private var retry: Retry?
     private var retryJob: DispatchWorkItem?
+    private var capabilities: DesktopCapabilities?
+    private var epoch: UInt64 = 0
+    /// Clipboard and chat requests, so they never wait behind a stream starting or stopping.
+    private let exchanges = DispatchQueue(label: "dev.streetlight.exchanges", qos: .utility)
 
     private struct Retry {
         let target, fingerprint: String
@@ -63,6 +70,9 @@ final class ViewerModel: ObservableObject {
 
     var canConnect: Bool { phase == .idle && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var isWorking: Bool { phase != .idle && phase != .viewing }
+    var canCopyHostText: Bool { phase == .viewing && capabilities?.textClipboard == true && access?.view == true && access?.clipboardRead == true }
+    var canSendText: Bool { phase == .viewing && capabilities?.textClipboard == true && access?.view == true && access?.clipboardWrite == true }
+    var canChat: Bool { phase == .viewing && capabilities?.sessionChat == true && access?.view == true && access?.chat == true }
 
     func scan() {
         guard !scanning else { return }
@@ -168,6 +178,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func start(_ peer: CorePeer, id: UUID, capabilities: DesktopCapabilities?) {
+        self.capabilities = capabilities
         var chosen = codec
         var useVirtual = virtualDisplay
         if let capabilities {
@@ -210,6 +221,7 @@ final class ViewerModel: ObservableObject {
                     self.displayList = list
                     self.target = chosen
                     self.access = peer.access
+                    self.epoch = peer.sessionEpoch
                     self.retry = nil
                     self.input.peer = peer
                     self.phase = .viewing
@@ -250,6 +262,64 @@ final class ViewerModel: ObservableObject {
             return
         }
         stats = peer.stats
+        // The host can change this device's grant during a stream.
+        if let now = peer.access, now != access { access = now }
+    }
+
+    func copyHostText() {
+        guard canCopyHostText, !clipboardBusy, let peer else { return }
+        let id = generation
+        clipboardBusy = true
+        clipboardMessage = nil
+        exchanges.async { [weak self] in
+            let result = Result { try peer.copyHostText() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.clipboardBusy = false
+                switch result {
+                case .success(let text?):
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    self.clipboardMessage = "Copied the host's text to this Mac's clipboard."
+                case .success(nil): self.clipboardMessage = "The host's clipboard has no text."
+                case .failure(let error): self.clipboardMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func sendClipboardText() {
+        guard canSendText, !clipboardBusy, let peer else { return }
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            clipboardMessage = "Copy some text on this Mac first."
+            return
+        }
+        guard text.utf8.count <= 64 * 1024 else { clipboardMessage = "The text is larger than 64 KiB."; return }
+        let id = generation
+        clipboardBusy = true
+        clipboardMessage = nil
+        exchanges.async { [weak self] in
+            let result = Result { try peer.sendText(text) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.clipboardBusy = false
+                switch result {
+                case .success: self.clipboardMessage = "Sent this Mac's text to the host's clipboard."
+                case .failure(let error): self.clipboardMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// nil when the exchange failed or the stream it was for has ended.
+    func chat(_ action: ViewerChatAction) async -> ViewerChatReply? {
+        guard canChat, let peer else { return nil }
+        let id = generation, epoch = self.epoch
+        let reply: ViewerChatReply? = await withCheckedContinuation { done in
+            exchanges.async { done.resume(returning: try? peer.chat(action, epoch: epoch)) }
+        }
+        guard generation == id, phase == .viewing else { return nil }
+        return reply
     }
 
     private func scheduleRetry() {
@@ -283,6 +353,10 @@ final class ViewerModel: ObservableObject {
         displayList = nil
         target = nil
         access = nil
+        capabilities = nil
+        epoch = 0
+        clipboardBusy = false
+        clipboardMessage = nil
         media = nil
         pin = nil
         phase = .idle

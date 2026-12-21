@@ -15,6 +15,7 @@ open clients/macos/build/Streetlight.app
 2. Connect and enter the PIN shown on the Mac in the Linux host's local management UI or with `streetlight-host pair <PIN>` on the host. A saved host that presents a different certificate is blocked. Only forget and re-pair it after verifying the host change.
 3. The default is view-only, H.264 SDR, and one mirrored display in a 1920×1080 envelope. A wide or portrait host display is fit without stretching it. HEVC is available when the Mac supports hardware decode and the host supports encode. KDE virtual displays are opt-in.
 4. Click **Take control**, then click inside the picture. **Esc**, a menu, losing window focus, and disconnect all release remote input. **Mute** controls local playback without interrupting video. **Refresh picture** requests a fresh keyframe.
+5. **Clipboard and chat** (the speech bubble) copies the host's text to this Mac, sends this Mac's text to the host, and chats with the host's user. Each works only if the host allows it for this Mac. Chat stays in the session.
 
 Pairings live under `~/Library/Application Support/Streetlight`. Set `STREETLIGHT_DATA_DIR` to a scratch directory for test runs, so test identities and saved hosts do not touch daily-use settings.
 
@@ -34,7 +35,7 @@ For file exchange with a compatible viewer, set **Offer Mac files to this viewer
 
 ## Test a native build
 
-`build.sh --checks` builds the app and runs native checks for Annex-B video framing, Retina/letterbox hit testing, and AppKit input focus and release. The optional smoke modes use the same receiver, renderer, and AppKit view as the app:
+`build.sh --checks` builds the app and runs native checks for Annex-B video framing, Retina/letterbox hit testing, the chat wire format, and AppKit input focus and release. The optional smoke modes use the same receiver, renderer, and AppKit view as the app:
 
 ```bash
 export STREETLIGHT_DATA_DIR="$(mktemp -d)"

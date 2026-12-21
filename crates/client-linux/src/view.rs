@@ -130,6 +130,9 @@ pub struct StreamView {
     queued_timing: RefCell<Option<(u64, u64)>>,
     painted_timings: RefCell<VecDeque<(i64, u64, u64)>>,
     pub on_escape: RefCell<Option<Box<dyn Fn()>>>,
+    /// Opens the clipboard and chat panel. While it's open the stream takes no local input.
+    pub on_panel: RefCell<Option<Box<dyn Fn()>>>,
+    panel_open: Cell<bool>,
 }
 
 impl StreamView {
@@ -172,6 +175,8 @@ impl StreamView {
             queued_timing: RefCell::new(None),
             painted_timings: RefCell::new(VecDeque::new()),
             on_escape: RefCell::new(None),
+            on_panel: RefCell::new(None),
+            panel_open: Cell::new(false),
         });
         v.install_input();
         v.install_controls();
@@ -207,6 +212,7 @@ impl StreamView {
 
     pub fn attach(&self, client: Option<Arc<Client>>, size: (u32, u32)) {
         self.stream_size.set(size);
+        self.panel_open.set(false);
         self.pan.set((0.0, 0.0));
         self.pixels.pan_to((0.0, 0.0));
         self.controls.popdown();
@@ -350,7 +356,8 @@ impl StreamView {
         let options = [
             "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen (F11)", "Refresh picture",
             "Economy · up to 4 Mbps", "Balanced · up to 10 Mbps", "Sharp · up to 20 Mbps",
-            "Send Escape", "Send Alt–Tab", "Send Super–Space", "Return / disconnect",
+            "Send Escape", "Send Alt–Tab", "Send Super–Space", "Clipboard and chat (Ctrl+Alt+Shift+C)",
+            "Return / disconnect",
         ];
         for (i, label) in options.into_iter().enumerate() {
             let button = gtk4::Button::with_label(label);
@@ -371,6 +378,7 @@ impl StreamView {
                         for &code in codes { view.send(InputEvent::Key { code, down: true }); }
                         for &code in codes.iter().rev() { view.send(InputEvent::Key { code, down: false }); }
                     }
+                    10 => { view.open_panel(); return; }
                     _ => if let Some(cb) = view.on_escape.borrow().as_ref() { cb(); },
                 }
                 if view.streaming() { view.root.grab_focus(); }
@@ -399,6 +407,21 @@ impl StreamView {
         });
         popover.set_child(Some(&list));
         self.controls.set_popover(Some(&popover));
+    }
+
+    fn open_panel(&self) {
+        if !self.streaming() || self.panel_open.get() { return; }
+        if let Some(cb) = self.on_panel.borrow().as_ref() { cb(); }
+    }
+
+    /// The bridge shows its panel over the stream. Held keys and buttons are let go first, so
+    /// nothing stays pressed on the host while typing into the panel.
+    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
+    pub fn set_panel_open(&self, open: bool) {
+        if self.panel_open.replace(open) == open { return; }
+        self.release_all_keys();
+        self.local_pointer.set(None);
+        if !open && self.streaming() { self.root.grab_focus(); }
     }
 
     fn update_cursor(&self) {
@@ -495,6 +518,7 @@ impl StreamView {
     }
 
     fn over_controls(&self, x: f64, y: f64) -> bool {
+        if self.panel_open.get() { return true; }
         if self.controls.popover().is_some_and(|p| p.is_visible()) { return true; }
         self.controls.is_visible() && self.controls.compute_bounds(&self.root).is_some_and(|r|
             r.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)))
@@ -521,6 +545,9 @@ impl StreamView {
                 v.controls.set_visible(true);
                 v.controls.popup();
                 return glib::Propagation::Stop;
+            }
+            if state.contains(combo) && keyval.to_lower() == gdk::Key::c {
+                v.open_panel(); return glib::Propagation::Stop;
             }
             if state.contains(combo) && keyval.to_lower() == gdk::Key::m {
                 v.release_all_keys(); v.toggle_pointer_lock(); return glib::Propagation::Stop;
@@ -621,7 +648,7 @@ impl StreamView {
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
         let v = Rc::downgrade(self);
         scroll.connect_scroll(move |controller, dx, dy| {
-            let Some(v) = v.upgrade().filter(|v| v.streaming()) else { return glib::Propagation::Proceed; };
+            let Some(v) = v.upgrade().filter(|v| v.streaming() && !v.panel_open.get()) else { return glib::Propagation::Proceed; };
             if v.pixel_mode.get() && (!v.input_enabled.get() || controller.current_event_state().contains(gdk::ModifierType::ALT_MASK)) {
                 let (px, py) = v.pan.get();
                 let (_, pan) = viewport((v.root.width().into(), v.root.height().into()), v.stream_size.get(),

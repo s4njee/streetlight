@@ -62,11 +62,21 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .hint { color: var(--muted); font-size: 14px; margin-top: 30px; }
   kbd { background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; padding: 1px 6px; font-size: 13px; }
+  #panel { display: none; position: fixed; top: 16px; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px));
+    flex-direction: column; gap: 12px; padding: 18px; background: #161a22f2; border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: 0 12px 48px #000a; }
+  body.streaming.panel #panel { display: flex; }
+  #panel h2 { margin: 4px 0 0; }
+  .chat-log { flex: 1; min-height: 80px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    -webkit-user-select: text; user-select: text; }
+  .chat-line .who { color: var(--muted); font-size: 13px; }
+  .chat-line .text { white-space: pre-wrap; overflow-wrap: anywhere; }
   @media (max-width: 560px) { .settings { grid-template-columns: 1fr; } .pin { font-size: 52px; letter-spacing: 12px; } }
 </style>
 </head>
 <body class="ui">
 <div id="app"></div>
+<div id="panel" role="dialog" aria-label="Clipboard and chat"></div>
 <div id="toast" class="toast"></div>
 
 <script>
@@ -153,7 +163,11 @@ document.addEventListener("keydown", e => {
   }
   if (best) { best.focus(); e.preventDefault(); }
 });
-if (window.matchMedia) document.addEventListener("keydown", e => { if (e.key === "Escape" && current.back) current.back(); });
+if (window.matchMedia) document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  if (document.body.classList.contains("panel")) closePanel();
+  else if (current.back) current.back();
+});
 
 /* ---- screens ---------------------------------------------------------------------------- */
 let current = {}, connected = null, activeApp = null, flow = 0;
@@ -168,7 +182,8 @@ async function showHosts() {
     h("h2", {}, "On this network"), list,
     h("h2", {}, "Add manually"),
     h("div", { class: "row" }, manual, h("button", { class: "btn primary", onclick: () => manual.value.trim() && connect(manual.value.trim()) }, "Connect")),
-    h("p", { class: "hint" }, "While streaming, press ", h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Alt"), " ", h("kbd", {}, "Shift"), " ", h("kbd", {}, "Q"), " to return here."));
+    h("p", { class: "hint" }, "While streaming, press ", h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Alt"), " ", h("kbd", {}, "Shift"), " ", h("kbd", {}, "Q"), " to return here, or ",
+      h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Alt"), " ", h("kbd", {}, "Shift"), " ", h("kbd", {}, "C"), " for clipboard and chat."));
   try {
     const [found, known, desktop] = await Promise.all([sl.call("discover"), sl.call("knownHosts"), sl.call("desktopFeatures").catch(() => false)]);
     const byAddr = new Map();
@@ -320,6 +335,8 @@ async function reconnect(saved, app) {
 }
 
 sl.on("streamEnded", d => {
+  ++panelId;
+  $panel.replaceChildren();
   document.body.className = "ui";
   const app = activeApp;
   activeApp = null;
@@ -332,6 +349,101 @@ sl.on("streamEnded", d => {
   }
   connected ? showApps() : showHosts();
 });
+
+/* ---- clipboard and chat, over a running stream (Linux viewer) ---------------------------- */
+const $panel = document.getElementById("panel");
+let panelId = 0;
+function closePanel() {
+  ++panelId;
+  document.body.classList.remove("panel");
+  $panel.replaceChildren();
+  sl.call("closePanel").catch(() => {});
+}
+
+sl.on("streamPanel", f => {
+  if (!document.body.classList.contains("streaming")) return;
+  const id = ++panelId;
+  const status = h("p", { class: "muted", role: "status" });
+  const say = msg => { if (id === panelId) status.textContent = msg; };
+  const run = async (button, work) => {
+    button.disabled = true;
+    try { await work(); } catch (e) { say(e.message); } finally { button.disabled = false; }
+  };
+  const clipboard = [];
+  if (f.clipboard_read) {
+    const get = h("button", { class: "btn", onclick: () => run(get, async () => {
+      const r = await sl.call("clipboardToLocal");
+      say(r.copied ? "Copied the host's text to this computer's clipboard." : "The host's clipboard has no text.");
+    }) }, "Copy host text here");
+    clipboard.push(get);
+  }
+  if (f.clipboard_write) {
+    const put = h("button", { class: "btn", onclick: () => run(put, async () => {
+      await sl.call("clipboardToHost");
+      say("Sent this computer's text to the host's clipboard.");
+    }) }, "Send my clipboard to the host");
+    clipboard.push(put);
+  }
+  $panel.replaceChildren(
+    h("div", { class: "row" }, h("h2", {}, "Clipboard"), h("div", { class: "spacer" }),
+      h("button", { class: "btn", onclick: closePanel }, "Close")),
+    clipboard.length ? h("div", { class: "row" }, ...clipboard)
+      : h("p", { class: "muted" }, "This device can't use the host's clipboard."),
+    ...(f.chat ? chatPanel(id, say) : [h("h2", {}, "Chat"), h("p", { class: "muted" }, "Chat isn't available for this device on this host.")]),
+    status);
+  document.body.classList.add("panel");
+  ($panel.querySelector("input:not([disabled])") || $panel.querySelector("button"))?.focus();
+});
+
+/* Chat is pulled, never pushed: poll while the panel is open, as the other viewers do. */
+function chatPanel(id, say) {
+  const log = h("div", { class: "chat-log", "aria-live": "polite" },
+    h("p", { class: "muted" }, "No messages yet. Messages stay in this session."));
+  const input = h("input", { type: "text", placeholder: "Message the host", onkeydown: e => { if (e.key === "Enter") send(); } });
+  const sendButton = h("button", { class: "btn primary", onclick: () => send() }, "Send");
+  let after = 0, shown = 0, closed = false, offline = false;
+  const end = msg => { closed = true; input.disabled = sendButton.disabled = true; say(msg); };
+  const answer = r => {
+    if (r === "Closed") end("The host ended chat.");
+    else if (r === "Denied") end("The host no longer allows chat for this device.");
+  };
+  async function send() {
+    const text = input.value;
+    if (closed || sendButton.disabled || !text.trim()) return;
+    if (new TextEncoder().encode(text).length > 2048) return say("A message can be up to 2 KiB.");
+    sendButton.disabled = true;
+    try {
+      const r = await sl.call("chat", { text });
+      if (id !== panelId) return;
+      if (r?.Posted) { input.value = ""; say(""); }
+      else if (r === "RateLimited") say("Wait a moment before sending another message.");
+      else if (r === "InvalidText") say("Enter a message of up to 2 KiB.");
+      else answer(r);
+    } catch (e) { say("Couldn't confirm the message was delivered."); }
+    finally { if (!closed) sendButton.disabled = false; }
+  }
+  (async () => {
+    while (id === panelId && !closed) {
+      try {
+        const r = await sl.call("chat", { after });
+        if (id !== panelId) return;
+        if (offline) { offline = false; say(""); }
+        if (r?.Page?.length) {
+          if (!shown) log.replaceChildren();
+          for (const m of r.Page) {
+            log.append(h("div", { class: "chat-line" },
+              h("div", { class: "who" }, m.author === "Host" ? "Host" : "You"), h("div", { class: "text" }, m.text)));
+            after = m.id; shown++;
+          }
+          while (log.children.length > 48) log.firstChild.remove();
+          log.scrollTop = log.scrollHeight;
+        } else answer(r);
+      } catch (e) { if (id === panelId) { offline = true; say("Chat is temporarily unavailable."); } }
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+  })();
+  return [h("h2", {}, "Chat"), log, h("div", { class: "row" }, input, sendButton)];
+}
 
 async function showSettings() {
   const back = connected ? showApps : showHosts;

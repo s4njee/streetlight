@@ -174,7 +174,7 @@ pub unsafe extern "C" fn sl_clipboard_write(c: *const Client, text: *const u8, l
 /// `c` must be a live client throughout the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_session_epoch(c: *const Client) -> u64 {
-    unsafe { &*c }.shared.cursor_epoch.load(std::sync::atomic::Ordering::Acquire)
+    unsafe { &*c }.session_epoch()
 }
 
 /// Perform an explicit chat exchange bound to a snapshot of the stream epoch.

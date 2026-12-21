@@ -73,7 +73,7 @@ Streetlight does it the other way round:
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ➖ | ➖ |
 | Start apps and games | ✅ | ➖ | ➖ | ➖ |
-| Text clipboard, chat | ➖ | ✅ | ➖ | ✅ |
+| Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
@@ -151,6 +151,9 @@ Pick **Desktop**, and your PC has one more monitor. Press **Ctrl+Alt+Shift+Q** t
    systemctl --user daemon-reload && systemctl --user enable --now streetlight-host
    ```
 
+4. **For the clipboard**, install `wl-clipboard` from your distribution. Without it, viewers can't copy to or from
+   the PC.
+
 Settings, paired devices and the host's certificate are in `~/.config/streetlight/`. To test capture and encoding
 without a viewer, run `streetlight-host capture-test 5 out.hevc 2560x1440`.
 
@@ -193,6 +196,7 @@ streetlight-client 192.168.1.20 --codec auto           # the best codec that bot
 | **F11** | Full screen |
 | **Ctrl+Alt+Shift+M** | Lock the mouse to the stream, for games |
 | **Ctrl+Alt+Shift+V** | The stream menu |
+| **Ctrl+Alt+Shift+C** | Clipboard and chat, over the stream |
 | **Ctrl+Alt+Shift+Q** | Leave |
 
 The phone, tablet and Mac viewers start **view-only**. Choose **Take control** to use the host.
@@ -275,6 +279,7 @@ cargo test --workspace                                  # the Rust tests
 cargo test -p streetlight-host-core --all-features      # and those of the desktop service
 scripts/loss-matrix.sh                                  # packet loss, bursts and reordering
 scripts/e2e.sh                                          # video, sound and input on a live KDE session
+scripts/viewer-panel.sh                                 # the Linux viewer's clipboard and chat
 ```
 
 > [!CAUTION]

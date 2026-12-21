@@ -24,8 +24,8 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 
 | Feature | Protocol and cores | `streetlight-host` (KDE) | Viewers with it |
 |---|---|---|---|
-| Plain-text clipboard | Yes | Yes | iOS, Android. **Not Linux/Pi or Mac** |
-| Session chat | Yes | Yes | iOS, Android. **Not Linux/Pi or Mac** |
+| Plain-text clipboard | Yes | Yes, with `wl-clipboard` | All |
+| Session chat | Yes | Yes | All |
 | File transfer | Yes | Yes | **iOS only** |
 | App and game launch | Yes | Yes | **Linux/Pi only** |
 | Game controllers | Yes | Yes | Linux/Pi, iOS. Not Mac or Android |
@@ -78,9 +78,11 @@ The host side came with NOW-2, and `streetlight-host steam-run %command%` is the
 game's launch options. Tests run it against a fake host and a fake gamescope.
 *Done when:* GAMESCOPE.md G3 passes with two real games. Same as WIN-501.
 
-**NOW-4 · Clipboard and chat in the Linux/Pi and Mac viewers (M).**
-The Mac app has both when it's the host, but not when it's the viewer. On Linux, add them
-to `web/client` and its bridge; the planned Windows viewer reuses that UI, so it benefits too.
+**NOW-4 · Clipboard and chat in the Linux/Pi and Mac viewers (M). Built 2026-12-20.**
+Linux has a panel over the stream in `web/client` (Ctrl+Alt+Shift+C, or the stream menu); the
+planned Windows viewer reuses that UI. The Mac has a toolbar popover. Checked: Linux chat
+against the KDE host (`scripts/viewer-panel.sh`). Not yet: the clipboard from either viewer,
+since the KDE host here lacks `wl-clipboard`, and the Mac viewer against a live host.
 *Done when:* both work from each viewer against KDE and Mac hosts. Files are DESK-4.
 
 **NOW-5 · App launcher in the native viewers (M).**

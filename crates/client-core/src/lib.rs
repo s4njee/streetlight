@@ -470,6 +470,16 @@ impl Client {
             .is_some_and(|caps| caps.extensions.contains(&RICH_CLIPBOARD))
     }
 
+    pub fn supports_chat(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&SESSION_CHAT))
+    }
+
+    /// The live stream's epoch. Snapshot it when a stream starts, so clipboard, chat and file
+    /// requests can't reach a different desktop session started later on the same connection.
+    pub fn session_epoch(&self) -> u64 {
+        self.shared.cursor_epoch.load(Ordering::Acquire)
+    }
+
     pub fn supports_text_clipboard(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&TEXT_CLIPBOARD))
     }
@@ -525,8 +535,7 @@ impl Client {
 
     /// Chat is negotiated separately from input and scoped to one live stream.
     pub fn chat_at(&self, epoch: u64, action: ChatAction) -> Result<ChatReply> {
-        anyhow::ensure!(self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&SESSION_CHAT)),
-            "host does not support session chat");
+        anyhow::ensure!(self.supports_chat(), "host does not support session chat");
         anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire) &&
             self.permissions().is_some_and(|p| p.view && p.chat), "chat permission not granted");
         anyhow::ensure!(self.shared.cursor_epoch.load(Ordering::Acquire) == epoch, "desktop session changed");

@@ -503,8 +503,19 @@ struct ViewerChecks {
         precondition(!MacHostInput.isRelayed(NSEvent(cgEvent: event)!))
         MacHostInput.markRelayed(event)
         precondition(MacHostInput.isRelayed(NSEvent(cgEvent: event)!))
+        // Session chat speaks the same JSON as the Rust core's ChatAction and ChatReply.
+        func chatReply(_ json: String) -> ViewerChatReply? { try? JSONDecoder().decode(ViewerChatReply.self, from: Data(json.utf8)) }
+        precondition(chatReply(#"{"Page":[{"id":3,"author":"Host","text":"hi"},{"id":4,"author":"Viewer","text":"yo"}]}"#)
+            == .page([ViewerChatLine(id: 3, author: .host, text: "hi"), ViewerChatLine(id: 4, author: .viewer, text: "yo")]))
+        precondition(chatReply(#"{"Posted":9}"#) == .posted && chatReply(#""Denied""#) == .denied
+            && chatReply(#""RateLimited""#) == .rateLimited && chatReply(#""InvalidText""#) == .invalidText
+            && chatReply(#""Closed""#) == .closed)
+        precondition(String(decoding: try! JSONEncoder().encode(ViewerChatAction.since(4)), as: UTF8.self) == #"{"Since":4}"#)
+        precondition(String(decoding: try! JSONEncoder().encode(ViewerChatAction.post("hi")), as: UTF8.self) == #"{"Post":"hi"}"#)
+        precondition(ViewerChatAction.accepts("two\nlines") && !ViewerChatAction.accepts("  ")
+            && !ViewerChatAction.accepts("bell\u{7}") && !ViewerChatAction.accepts(String(repeating: "x", count: 2049)))
         focusAndMenus()
-        print("PASS geometry, codec framing, input mapping and labeling, and AppKit focus, drag and release")
+        print("PASS geometry, codec framing, input mapping and labeling, chat wire, and AppKit focus, drag and release")
     }
 
     private static func focusAndMenus(upstream: InputPeer? = nil) {

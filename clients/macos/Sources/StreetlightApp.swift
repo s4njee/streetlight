@@ -76,6 +76,7 @@ struct ViewerWindow: View {
     var preview = false
     @FocusState private var addressFocused: Bool
     @State private var editing: HostEntry?
+    @State private var sessionPanel = false
     @Environment(\.openWindow) private var openWindow
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -156,6 +157,9 @@ struct ViewerWindow: View {
                 Button { model.muted.toggle() } label: {
                     Label(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "speaker.slash" : "speaker.wave.2")
                 }.buttonStyle(ChromeButton()).disabled(model.media?.audioWarning != nil)
+                Button { sessionPanel.toggle() } label: { Label("Clipboard and chat", systemImage: "text.bubble").labelStyle(.iconOnly) }
+                    .buttonStyle(ChromeButton()).help("Clipboard and chat")
+                    .popover(isPresented: $sessionPanel, arrowEdge: .bottom) { ViewerSessionPanel(model: model) }
                 Button { model.refreshPicture() } label: { Label("Refresh picture", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
                     .buttonStyle(ChromeButton()).help("Request a fresh video keyframe")
                 Button { model.end() } label: { Label("Disconnect", systemImage: "xmark") }.buttonStyle(ChromeButton())

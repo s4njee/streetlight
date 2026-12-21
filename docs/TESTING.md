@@ -507,3 +507,26 @@ In line with the baseline. random10 lost 29 frames to the baseline's 22, about 1
 lost 22, 25 and 29, so that is run-to-run spread. No run logged a warning or left a virtual monitor behind.
 
 Not run: the Pi viewer launching a Steam game, and a gamescope game. Both start games on the host's desktop.
+
+## Clipboard and chat in the Linux and Mac viewers (NOW-4, 2026-12-20)
+
+`scripts/viewer-panel.sh` runs beside the installed host in its own network namespace. It pairs the real webview
+viewer with a scratch `serve`, grants chat and the clipboard, and scripts the viewer through its web UI while the host
+answers through `/api/chat`. It passed:
+
+- the viewer posts through the bridge, and the host reads it back as a viewer message
+- the host's reply and both viewer messages show in the panel
+- a message typed into the panel and sent with Enter reaches the host
+- Escape closes the panel and keeps the stream
+- this host has no `wl-clipboard`, so it advertises no clipboard; the viewer refuses "Copy host text here" with "host
+  does not support the requested clipboard format", before touching the local clipboard
+- the host logged no warnings, and no virtual monitor was left behind
+
+The script fires the panel's opening event itself, because it can't press Ctrl+Alt+Shift+C.
+
+The Mac viewer builds on the MacBook with no Swift warnings, and `build.sh --checks` passed, now with the chat wire
+format: every reply the core sends decodes, both actions encode as the core expects, and the 2 KiB and control
+character limits match.
+
+Not yet checked: the clipboard from either viewer against a host that has one, and the Mac viewer's panel against a
+live host. Both would use a real desktop clipboard or pair with the everyday host.
