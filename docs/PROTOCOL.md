@@ -50,6 +50,10 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   cursor gets it in the picture.
 - **Rumble** uses datagrams: controller, strong motor, weak motor and a length of at most one second. The host repeats
   a command every 400 ms while the motors should run, and sends each stop three times.
+- **App pictures.** When the host lists extension 20, `APP_ARTWORK`, a viewer may send `AppArtwork(id)` for an
+  entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
+  already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only
+  devices allowed to start apps get any, and only for entries the host lists to them.
 - **Epochs.** Each stream has a number. Messages from an earlier stream are dropped, and datagrams that arrive out of
   order are too.
 

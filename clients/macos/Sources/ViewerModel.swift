@@ -40,6 +40,8 @@ final class ViewerModel: ObservableObject {
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
     /// The host's apps, when this Mac may start them, and the one on screen (nil: the desktop).
     @Published private(set) var apps: [RemoteApp] = []
+    /// Pictures for `apps`, as the host sends them.
+    @Published private(set) var artwork: [String: Image] = [:]
     @Published private(set) var runningApp: String?
     @Published private(set) var clipboardBusy = false
     @Published private(set) var clipboardMessage: String?
@@ -189,6 +191,14 @@ final class ViewerModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == id else { return }
                 self.apps = apps
+            }
+            // One at a time, behind any other exchange; a tile shows its colours until then.
+            for app in apps {
+                guard let data = peer.artwork(app.id) else { continue }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == id, let image = Image(artwork: data) else { return }
+                    self.artwork[app.id] = image
+                }
             }
         }
     }
@@ -392,6 +402,7 @@ final class ViewerModel: ObservableObject {
         access = nil
         capabilities = nil
         apps = []
+        artwork = [:]
         runningApp = nil
         epoch = 0
         clipboardBusy = false

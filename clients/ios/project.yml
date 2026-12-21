@@ -15,6 +15,7 @@ targets:
       - path: Streetlight/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: ../apple/RemoteDisplays.swift
+      - path: ../apple/AppLauncher.swift
       - path: ../../web/client/index.html
         buildPhase: resources
     dependencies:

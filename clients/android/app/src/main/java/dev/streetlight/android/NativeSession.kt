@@ -24,6 +24,7 @@ internal object RustBindings {
     external fun start(handle: Long, request: String, target: String?): String
     external fun displays(handle: Long): String
     external fun apps(handle: Long): String
+    external fun artwork(handle: Long, id: String): ByteArray?
     external fun stats(handle: Long): String
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
     external fun pollPcm(handle: Long, generation: Long, out: ByteBuffer): Int
@@ -65,6 +66,7 @@ internal class NativeSession {
     suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
     suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }
     suspend fun apps(): List<HostApp> = operation { HostApp.launchable(RustBindings.apps(it)) }
+    suspend fun artwork(id: String): ByteArray? = operation { RustBindings.artwork(it, id) }
 
     suspend fun stop(thisGeneration: Long) {
         val owned = synchronized(stateLock) {

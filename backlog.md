@@ -30,7 +30,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | App and game launch | Yes | Yes | All |
 | Game controllers | Yes | Yes | Linux/Pi, iOS. Not Mac or Android |
 | Controller rumble | Yes | Yes | Linux/Pi, iOS. Not tried on real pads (NOW-1) |
-| App details and artwork | Yes | Yes (Steam library, from xv) | None |
+| App details and artwork | Yes | Yes (Steam library, from xv) | All, pictures from the host |
 | Images and HTML on the clipboard | Yes | No | None |
 | Wake-on-LAN, and wake through another host | Yes | No | None |
 | Live frame-rate change, resize without restarting | Yes | Yes | Bitrate only |
@@ -102,9 +102,13 @@ protocol compatibility fixtures for v3 and v4.
 
 ## GAME: playing games
 
-**GAME-1 · Steam library with artwork (M).** Import installed games automatically, with box
+**GAME-1 · Steam library with artwork (M). Steam part built 2026-12-20.** Import installed games automatically, with box
 art, using the existing `AppDetails` message. Add Lutris, Heroic and emulators through the
 same importer. Steam part: WIN-502.
+*Built:* every viewer shows installed Steam games with their banners. The host sends them from
+Steam's local cache (extension 20, `APP_ARTWORK`), so viewers never contact Steam. The host
+page's **Game library** hides games. *Left:* Lutris, Heroic and emulators. None is installed on
+the test PC.
 *Done when:* a fresh host lists installed games with no hand editing.
 
 **GAME-2 · Resume, quit and switch games (M).** Show what's running and offer **Resume**,

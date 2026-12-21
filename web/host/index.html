@@ -124,6 +124,12 @@
     </div>
   </section>
 
+  <section id="library-section" hidden>
+    <h2>Game library</h2>
+    <p class="muted">Installed Steam games appear in viewers' app lists on their own. Untick one to leave it out.</p>
+    <table><thead><tr><th>Show</th><th>Game</th></tr></thead><tbody id="library"></tbody></table>
+  </section>
+
   <p class="muted">Host fingerprint: <code id="fp"></code></p>
 </main>
 <script>
@@ -413,6 +419,26 @@ function renderApps() {
   }));
 }
 
+async function loadLibrary() {
+  let games;
+  try { games = await api("/api/library"); } catch { return; }
+  if (!Array.isArray(games) || !games.length) return;
+  $("library-section").hidden = false;
+  $("library").replaceChildren(...games.map(g => {
+    const tr = document.createElement("tr");
+    const show = document.createElement("input"); show.type = "checkbox"; show.checked = !g.hidden;
+    show.setAttribute("aria-label", "Show " + g.name);
+    show.onchange = async () => {
+      const hidden = new Set(settings.hidden_apps || []);
+      show.checked ? hidden.delete(g.id) : hidden.add(g.id);
+      settings.hidden_apps = [...hidden];
+      await saveSettings();
+    };
+    tr.append(td(show), td(g.name));
+    return tr;
+  }));
+}
+
 async function loadSettings() {
   settings = await api("/api/settings");
   savedCommands = commands();
@@ -454,7 +480,7 @@ $("addapp").onclick = () => {
   saveSettings();
 };
 
-loadSettings();
+loadSettings().then(loadLibrary);
 refresh();
 setInterval(refresh, 1000);
 </script>

@@ -72,7 +72,7 @@ Streetlight does it the other way round:
 | Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ➖ | ➖ |
-| Start apps and games | ✅ | ✅ | ✅ | ✅ |
+| Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |
 
@@ -280,6 +280,7 @@ cargo test -p streetlight-host-core --all-features      # and those of the deskt
 scripts/loss-matrix.sh                                  # packet loss, bursts and reordering
 scripts/e2e.sh                                          # video, sound and input on a live KDE session
 scripts/viewer-panel.sh                                 # the Linux viewer's clipboard and chat
+scripts/viewer-apps.sh                                  # the Linux viewer's app list, pictures and hiding
 ```
 
 > [!CAUTION]

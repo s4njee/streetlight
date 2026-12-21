@@ -25,6 +25,11 @@ pub const PLAY_VIDEO_QUALITY: u16 = 18;
 /// The host accepts sealed media probes (`media::sealed_probe`), so the viewer can stop
 /// sending the stream's token in the clear.
 pub const SEALED_PROBE: u16 = 19;
+/// The host answers `ClientMsg::AppArtwork` with a picture for an entry in its app list, from
+/// files it already has, so the viewer needs no other network access.
+pub const APP_ARTWORK: u16 = 20;
+/// The largest picture the host sends: Steam's portrait capsules are well under this.
+pub const MAX_APP_ARTWORK: usize = 768 * 1024;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
@@ -155,6 +160,23 @@ pub struct AppDetails {
     pub artwork_url: Option<String>,
 }
 
+/// A JPEG or PNG for one app, or none when the host has no picture for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppArtwork {
+    pub id: String,
+    pub image: Option<Vec<u8>>,
+}
+
+impl AppArtwork {
+    /// The image, when it is a JPEG or PNG of an allowed size.
+    pub fn valid_image(self) -> Option<Vec<u8>> {
+        self.image.filter(|image| {
+            image.len() <= MAX_APP_ARTWORK
+                && (image.starts_with(&[0xff, 0xd8, 0xff]) || image.starts_with(b"\x89PNG\r\n\x1a\n"))
+        })
+    }
+}
+
 impl From<AppInfo> for AppDetails {
     fn from(app: AppInfo) -> Self {
         Self { id: app.id, name: app.name, launch_uri: None, artwork_url: None }
@@ -191,6 +213,8 @@ pub enum ClientMsg {
     StartInputOnly,
     SetPlayVideoQuality { epoch: u64, bitrate_kbps: u32, fps: u32 },
     ResizePlayVideo { epoch: u64, width: u32, height: u32 },
+    /// The picture for an app id from the app list. Needs `APP_ARTWORK`.
+    AppArtwork(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +238,7 @@ pub enum HostMsg {
     WakeTargets(Vec<WakeTarget>),
     WakeRelayResult(WakeRelayReply),
     InputOnlyStarted { epoch: u64 },
+    AppArtwork(AppArtwork),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

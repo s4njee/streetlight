@@ -399,6 +399,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/sharing", post(service_sharing))
         .route("/api/viewer/disconnect", post(service_disconnect))
         .route("/api/settings", get(service_settings).put(service_save_settings))
+        .route("/api/library", get(service_library))
         .fallback(get(static_file).with_state(token))
         .with_state(host)
         .layer(middleware::from_fn_with_state(api, guard));
@@ -521,6 +522,17 @@ async fn service_unpair(State(host): ServiceHost, Path(fp): Path<String>) -> Sta
     match tokio::task::spawn_blocking(move || host.service.set_device_policy(&fp, None)).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// The games imported from Steam, hidden ones included, for the page's library list.
+async fn service_library(State(host): ServiceHost) -> Response {
+    let hidden = host.settings().hidden_apps;
+    match tokio::task::spawn_blocking(crate::desktop::steam::apps).await {
+        Ok(games) => Json(games.into_iter().map(|game| json!({
+            "id": game.id, "name": game.name, "hidden": hidden.contains(&game.id),
+        })).collect::<Vec<_>>()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

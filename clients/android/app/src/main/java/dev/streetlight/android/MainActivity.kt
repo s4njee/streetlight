@@ -1,5 +1,17 @@
 package dev.streetlight.android
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import android.content.Intent
 import android.media.MediaCodecList
 import android.os.Build
@@ -346,6 +358,34 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     }
 }
 
+/** The host's apps as banner tiles, the desktop first. Pictures come from the host. */
+@Composable private fun AppLauncher(model: ViewerModel, close: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("Start on ${model.hostName.orEmpty()}") }, text = {
+        LazyVerticalGrid(GridCells.Adaptive(170.dp), Modifier.heightIn(max = 420.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { AppTile("Desktop", null, model.runningApp == null) { close(); model.launch(null) } }
+            items(model.apps, key = { it.id }) { app ->
+                AppTile(app.name, model.artwork[app.id], model.runningApp == app.id, app.id) { close(); model.launch(app) }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+}
+
+@Composable private fun AppTile(name: String, picture: ImageBitmap?, running: Boolean, id: String = "desktop", open: () -> Unit) {
+    val hue = (id.hashCode().toLong() and 0xffff).toFloat() / 0xffff * 360f
+    val shape = RoundedCornerShape(8.dp)
+    Box(Modifier.fillMaxWidth().aspectRatio(460f / 215f).clip(shape)
+        .background(Brush.linearGradient(listOf(Color.hsv(hue, 0.55f, 0.42f), Color.hsv(hue, 0.6f, 0.2f))))
+        .border(if (running) 3.dp else 0.dp, if (running) Amber else Color.Transparent, shape)
+        .clickable(onClickLabel = "Start") { open() }
+        .semantics { contentDescription = if (running) "$name, running" else name }) {
+        if (picture != null) Image(picture, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 1f to Color(0xC0000000))))
+        Text(name + if (running) "  ✓" else "", Modifier.align(Alignment.BottomStart).padding(8.dp), color = Color.White,
+            maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
 @Composable private fun SessionStrip(model: ViewerModel, viewport: RemoteViewport?, report: () -> Unit,
                                      fullscreen: Boolean, toggleFullscreen: () -> Unit) {
     val info = model.stream
@@ -353,6 +393,8 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     var chat by remember(info?.generation) { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
+    var launcher by remember { mutableStateOf(false) }
+    if (launcher) AppLauncher(model) { launcher = false }
     HorizontalDivider(color = Rule)
     Surface(color = Chrome) {
         Column {
@@ -366,6 +408,9 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             }
             if (info?.audio == true) {
                 TextButton(onClick = model::toggleMute) { Text(if (model.muted) "Sound on" else "Mute") }
+            }
+            if (model.apps.isNotEmpty()) {
+                TextButton(onClick = { model.pauseControl(); launcher = true }) { Text("Apps") }
             }
             Box {
                 TextButton(onClick = { model.pauseControl(); options = true }) { Text("Picture") }
@@ -387,17 +432,6 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                     }
                                 },
                                 onClick = { options = false; model.selectDisplay(display) },
-                            )
-                        }
-                        HorizontalDivider(color = Rule)
-                    }
-                    if (model.apps.isNotEmpty()) {
-                        DropdownMenuItem(text = { Text("Desktop" + if (model.runningApp == null) " (selected)" else "") },
-                            onClick = { options = false; model.launch(null) })
-                        model.apps.forEach { app ->
-                            DropdownMenuItem(
-                                text = { Text(app.name + if (model.runningApp == app.id) " (running)" else "") },
-                                onClick = { options = false; model.launch(app) },
                             )
                         }
                         HorizontalDivider(color = Rule)

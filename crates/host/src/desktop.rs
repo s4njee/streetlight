@@ -7,7 +7,7 @@
 mod curtain;
 mod held;
 mod kde;
-mod steam;
+pub(crate) mod steam;
 mod window;
 
 use std::sync::{Arc, Mutex};

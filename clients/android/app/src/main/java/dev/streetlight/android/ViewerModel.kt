@@ -1,5 +1,8 @@
 package dev.streetlight.android
 
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import android.app.Application
 import android.content.ClipboardManager
 import android.os.Build
@@ -60,6 +63,20 @@ internal data class HostApp(val id: String, val name: String) {
                 .map { HostApp(it.getString("id"), it.getString("name")) }
                 .filter { it.id.isNotEmpty() && it.id != "desktop" }
         }.getOrDefault(emptyList())
+
+        /** A JPEG or PNG the host sent, scaled down to tile size. */
+        fun decode(bytes: ByteArray): ImageBitmap? {
+            val jpeg = bytes.size > 3 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() && bytes[2] == 0xff.toByte()
+            val png = bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte()
+            if (!jpeg && !png) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 460) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+        }
     }
 }
 
@@ -154,6 +171,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var apps by mutableStateOf(emptyList<HostApp>())
         private set
     var runningApp by mutableStateOf<String?>(null)
+        private set
+    /** Pictures for [apps], from the host itself. */
+    var artwork by mutableStateOf(emptyMap<String, ImageBitmap>())
         private set
     // The app the next stream asks for. A new connection clears it: a reconnect never relaunches one.
     private var wantedApp: String? = null
@@ -479,6 +499,13 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val list = try { peer.apps() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
             if (session === peer) apps = list
+            // One at a time; a tile shows its colours until its picture arrives.
+            for (app in list) {
+                if (session !== peer) return@launch
+                val bytes = try { peer.artwork(app.id) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+                val image = bytes?.let { withContext(Dispatchers.Default) { HostApp.decode(it) } } ?: continue
+                if (session === peer) artwork = artwork + (app.id to image)
+            }
         }
     }
 
@@ -788,6 +815,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                     selectedDisplay = null
                     displays = emptyList()
                     apps = emptyList()
+                    artwork = emptyMap()
                     runningApp = null
                     wantedApp = null
                     appsLoaded = null

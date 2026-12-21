@@ -21,7 +21,7 @@ cargo build --manifest-path "$root/Cargo.toml" --locked -p streetlight-host-core
 libs=("$CARGO_TARGET_DIR/$rust_target/release/libstreetlight_client_core.a"
       "$CARGO_TARGET_DIR/$rust_target/release/libstreetlight_host_core.a")
 xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macosx14.0" \
-    -I "$root/clients/ios/include" -I Include "$root/clients/apple/RemoteDisplays.swift" Sources/*.swift "${libs[@]}" \
+    -I "$root/clients/ios/include" -I Include "$root/clients/apple/RemoteDisplays.swift" "$root/clients/apple/AppLauncher.swift" Sources/*.swift "${libs[@]}" \
     -framework Security -framework SystemConfiguration -lresolv -lc++ \
     -o "$app/Contents/MacOS/Streetlight"
 codesign --force --sign - "$app"
@@ -29,7 +29,7 @@ codesign --verify --strict "$app"
 printf '%s\n' "$app"
 if [[ ${1:-} == --checks ]]; then
     xcrun --sdk macosx swiftc -g -swift-version 5 -target "$arch-apple-macosx14.0" -D STREETLIGHT_VIEWER_CHECKS \
-        -I "$root/clients/ios/include" -I Include "$root/clients/apple/RemoteDisplays.swift" Sources/*.swift \
+        -I "$root/clients/ios/include" -I Include "$root/clients/apple/RemoteDisplays.swift" "$root/clients/apple/AppLauncher.swift" Sources/*.swift \
         Tests/ViewerChecks.swift "${libs[@]}" \
         -framework Security -framework SystemConfiguration -lresolv -lc++ -o "$app_dir/viewer-checks"
     "$app_dir/viewer-checks"

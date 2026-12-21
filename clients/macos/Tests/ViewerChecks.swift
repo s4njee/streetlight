@@ -516,8 +516,11 @@ struct ViewerChecks {
             && !ViewerChatAction.accepts("bell\u{7}") && !ViewerChatAction.accepts(String(repeating: "x", count: 2049)))
         precondition(RemoteApp.launchable(#"[{"id":"desktop","name":"Desktop"},{"id":"steam:620","name":"Portal 2"}]"#)
             == [RemoteApp(id: "steam:620", name: "Portal 2")] && RemoteApp.launchable("not json").isEmpty)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+        precondition(Image(artwork: png) != nil && Image(artwork: Data("<html>".utf8)) == nil
+            && Image(artwork: Data([0xff, 0xd8, 0xff, 0])) == nil, "artwork accepts only pictures that decode")
         focusAndMenus()
-        print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, and AppKit focus, drag and release")
+        print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list and artwork, and AppKit focus, drag and release")
     }
 
     private static func focusAndMenus(upstream: InputPeer? = nil) {

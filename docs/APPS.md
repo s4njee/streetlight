@@ -21,6 +21,16 @@ this stream is managed. A program that delegates to an existing daemon or escape
 its process group cannot be stopped through that group. The host never kills by
 process name or adopts an already-running Steam instance.
 
+## Installed Steam games
+
+The KDE host lists installed Steam games on its own (tools, runtimes and Proton are left out), and
+reads the list again at most every five seconds, so a new install shows up without a restart.
+Viewers show each game with its banner from Steam's local artwork cache, which the host sends
+over the encrypted control connection. A game with no cached banner gets a plain tile.
+
+To leave a game out, untick it under **Game library** on the host page. That stores its ID in
+`hidden_apps` in `settings.json`; a hidden game is neither listed, pictured nor startable.
+
 The command receives `STREETLIGHT_OUTPUT` (the exact KWin connector, including
 `Virtual-`), `STREETLIGHT_WIDTH` and `STREETLIGHT_HEIGHT`. These describe the stream;
 an application still needs to place its window on that output. `/api/status` reports

@@ -561,3 +561,23 @@ All three list the host's apps through the existing app list call, and start one
 
 Not yet tried: any of the three starting an app on a live host. That launches the app on the host's
 desktop.
+
+## Steam library with artwork (GAME-1, 2026-12-20)
+
+The host sends each app's picture over the control connection (extension 20, `APP_ARTWORK`),
+read from Steam's local cache, and the host page hides games.
+
+- **Host:** `cargo test -p streetlight-host-core --features desktop --test desktop_service` passed,
+  19 tests. `app_grant_gates_catalog_and_direct_launch` now checks that pictures need the apps
+  grant and come only for listed apps. `cargo test -p streetlight-host --lib banner` passed. It
+  covers both cache layouts and refuses non-pictures, oversized files and symlinks.
+- **Linux viewer, live:** `scripts/viewer-apps.sh` passed against a scratch host on this PC's
+  real Steam library, with 11 games. With one hidden, the other 10 were listed, all 10 with
+  banners, matching the files in Steam's cache. The hidden game was neither listed nor pictured.
+  Nothing was launched.
+- **Mac:** `build.sh --checks` passed with no Swift warnings. A new check decodes a picture and
+  refuses data that isn't one.
+- **iOS:** the app and tests compile for the simulator. The app list test now also waits for a
+  picture, but it didn't run: the MacBook's simulator support still needs updating.
+- **Android:** the app and its device tests built (JNI ABI 2 gains `artwork`). The device tests
+  didn't run: no device was attached.

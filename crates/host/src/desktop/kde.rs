@@ -143,11 +143,13 @@ impl Game {
 
 /// The apps in `settings.json` with a command to run, read for each request so edits apply at
 /// once.
-fn configured_apps(compositor: Compositor) -> Vec<App> {
+fn stored_settings() -> Option<Settings> {
     let path = crate::config::config_dir().join("settings.json");
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+}
+
+fn configured_apps(compositor: Compositor) -> Vec<App> {
+    stored_settings()
         .into_iter()
         .flat_map(|settings| settings.apps)
         .filter(|app| {
@@ -1073,7 +1075,10 @@ impl DesktopPlatform for Kde {
         if self.window.is_some() {
             return Vec::new();
         }
+        // Hidden on the host page: not listed, so viewers can't start them or fetch their art.
+        let hidden = stored_settings().map(|settings| settings.hidden_apps).unwrap_or_default();
         let mut apps = super::steam::apps();
+        apps.retain(|app| !hidden.contains(&app.id));
         apps.extend(configured_games().into_iter().chain(kwin_apps()).map(|app| AppDetails {
             id: app.id,
             name: app.name,
@@ -1081,6 +1086,10 @@ impl DesktopPlatform for Kde {
             artwork_url: None,
         }));
         apps
+    }
+
+    fn app_artwork(&self, app: &AppDetails) -> Option<Vec<u8>> {
+        super::steam::artwork(app)
     }
 
     /// Games have their own display; KWin apps use the stream's.

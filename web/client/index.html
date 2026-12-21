@@ -45,6 +45,8 @@
   .app-tile { min-height: 150px; justify-content: flex-end; background:
     linear-gradient(180deg, transparent 30%, #0008), var(--tile, linear-gradient(135deg, #2c3442, #1a1f29)); }
   .app-tile .title { font-size: 20px; }
+  .app-tile.art { min-height: 0; aspect-ratio: 460 / 215; background:
+    linear-gradient(180deg, transparent 45%, #000b), var(--art) center / cover no-repeat, #1a1f29; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   input[type=text], select { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; }
   input[type=text] { flex: 1; min-width: 200px; }
@@ -280,11 +282,27 @@ async function showApps() {
     if (connected !== host) return;
     grid.replaceChildren(...apps.map((a, i) => {
       const [c1, c2] = tileColors[i % tileColors.length].split(",");
-      return h("button", { class: "card app-tile", style: `--tile: linear-gradient(135deg, ${c1}, ${c2})`, onclick: () => start(a) },
+      return h("button", { class: "card app-tile", "data-app": a.id, style: `--tile: linear-gradient(135deg, ${c1}, ${c2})`, onclick: () => start(a) },
         h("span", { class: "title" }, a.name), h("span", { class: "sub" }, "Launch"));
     }));
     grid.querySelector(".card")?.focus();
+    if (host.capabilities?.extensions?.includes(20)) void loadArtwork(host, apps, grid);
   } catch (e) { toast(e.message, true); }
+}
+
+// One picture at a time over the control connection; a tile without one keeps its colours.
+async function loadArtwork(host, apps, grid) {
+  const tiles = [...grid.children];
+  for (const [i, app] of apps.entries()) {
+    if (app.id === "desktop") continue;
+    let url = null;
+    try { url = await sl.call("appArtwork", { id: app.id }); } catch { return; }
+    if (connected !== host || !tiles[i]?.isConnected) return;
+    if (typeof url === "string" && /^data:image\/(jpeg|png);base64,[A-Za-z0-9+\/=]+$/.test(url)) {
+      tiles[i].style.setProperty("--art", `url("${url}")`);
+      tiles[i].classList.add("art");
+    }
+  }
 }
 
 async function start(app, viewOnly = false) {

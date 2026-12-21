@@ -83,6 +83,8 @@ final class ViewerModel: ObservableObject {
     /// The host's apps, when this device may start them, and the one on screen (nil: the desktop).
     @Published private(set) var apps: [RemoteApp] = []
     @Published private(set) var runningApp: String?
+    /// Pictures for `apps`, from the host.
+    @Published private(set) var artwork: [String: Image] = [:]
     @Published private(set) var pictureNotice: String?
     @Published private(set) var codecNotice: String?
     @Published private(set) var codec = ViewerCodec.h264
@@ -669,6 +671,14 @@ final class ViewerModel: ObservableObject {
                 guard let self, self.current === attempt else { return }
                 self.apps = apps
             }
+            // One at a time, behind clipboard and chat; a tile shows its colours until then.
+            for app in apps {
+                guard let data = peer.artwork(app.id) else { continue }
+                DispatchQueue.main.async {
+                    guard let self, self.current === attempt, let image = Image(artwork: data) else { return }
+                    self.artwork[app.id] = image
+                }
+            }
         }
     }
 
@@ -731,6 +741,7 @@ final class ViewerModel: ObservableObject {
         media = nil
         displayList = nil
         apps = []
+        artwork = [:]
         runningApp = nil
         wantedApp = nil
         appsLoaded = nil

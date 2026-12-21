@@ -256,6 +256,27 @@ pub unsafe extern "C" fn sl_apps_json(c: *const Client, err: *mut *mut c_char) -
     }
 }
 
+/// Copies an app's picture (JPEG or PNG) from the host into `out`. Returns its length, 0 when
+/// the host has none, or -1 with `err` set. `capacity` of `SL_MAX_APP_ARTWORK` always fits.
+///
+/// # Safety
+/// `c` must be a live handle, `id` a NUL-terminated string, and `out` writable for `capacity`
+/// bytes. Every non-null output pointer must point to writable, aligned pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_app_artwork(c: *const Client, id: *const c_char, out: *mut u8, capacity: usize, err: *mut *mut c_char) -> isize {
+    let c = unsafe { &*c };
+    let id = unsafe { std::ffi::CStr::from_ptr(id) }.to_string_lossy();
+    match c.app_artwork(&id) {
+        Ok(Some(image)) if image.len() <= capacity => {
+            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), out, image.len()) };
+            image.len() as isize
+        }
+        Ok(Some(_)) => { set_err(err, "the picture is larger than the buffer"); -1 }
+        Ok(None) => 0,
+        Err(e) => { set_err(err, format!("{e:#}")); -1 }
+    }
+}
+
 struct CSink {
     ctx: *mut c_void,
     configure: Option<ConfigureCb>,

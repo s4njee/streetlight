@@ -25,6 +25,9 @@ void sl_free(SLClient *c);
 char *sl_random_pin(void);
 int32_t sl_pair(const SLClient *c, const char *pin, char **err);
 char *sl_apps_json(const SLClient *c, char **err);
+// An app's JPEG or PNG from the host: its length, 0 for none, or -1 with err set.
+#define SL_MAX_APP_ARTWORK (768 * 1024)
+intptr_t sl_app_artwork(const SLClient *c, const char *id, uint8_t *out, size_t capacity, char **err);
 char *sl_start(const SLClient *c, const char *request_json, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
 // configure runs synchronously before any media callback. Return false to reject the format.
 char *sl_start_configured(const SLClient *c, const char *request_json, sl_configure_cb configure,

@@ -80,6 +80,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// Sends Wake-on-LAN on a matching local link. A successful send does not prove the target woke.
     fn send_wake(&self, _targets: &[WakeTarget]) -> Result<bool, String> { Ok(false) }
     fn app_details(&self) -> Vec<AppDetails> { Vec::new() }
+    /// A JPEG or PNG for an entry from `app_details`, read from files on this computer.
+    fn app_artwork(&self, _app: &AppDetails) -> Option<Vec<u8>> { None }
     /// Limits of an app's independent capture surface, when the backend provides one.
     fn app_capture_limits(&self, _app: &AppDetails) -> Option<(u32, u32)> { None }
     fn app_capture_supports_color(&self, _app: &AppDetails, color: ColorSpace) -> bool {
@@ -508,7 +510,9 @@ impl Host for State {
         extensions.extend([SESSION_CHAT, streetlight_proto::control::SEALED_PROBE]);
         if self.config.hardware_video.is_some() { extensions.push(streetlight_proto::control::VIDEO_CAPABILITIES); }
         if self.config.hdr_metadata.is_some() { extensions.push(streetlight_proto::control::HDR10_CAPTURE); }
-        if self.platform.supports_apps() { extensions.push(APP_DETAILS); }
+        if self.platform.supports_apps() {
+            extensions.extend([APP_DETAILS, streetlight_proto::control::APP_ARTWORK]);
+        }
         if !self.config.wake_targets.is_empty() { extensions.push(WAKE_TARGETS); }
         if self.platform.supports_wake_relay() { extensions.push(WAKE_RELAY); }
         if self.platform.supports_curtain() { extensions.push(CURTAIN); }
@@ -599,6 +603,12 @@ impl Host for State {
             }
         }
         apps
+    }
+
+    fn app_artwork(&self, fingerprint: &str, id: &str) -> Option<Vec<u8>> {
+        if id == "desktop" || !Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint) { return None; }
+        let app = self.platform.app_details().into_iter().find(|app| app.id == id)?;
+        self.platform.app_artwork(&app)
     }
 
     fn clipboard(&self, owner: u64, fingerprint: &str, request: ClipboardRequest) -> ClipboardReply {

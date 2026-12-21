@@ -24,6 +24,7 @@ struct ViewerRoot: View {
     @State private var clipboard = false
     @State private var chat = false
     @State private var files = false
+    @State private var launcher = false
     @State private var fullscreen = false
     @State private var details = false
     @State private var zoom = ViewerZoomRequest(mode: .fit)
@@ -530,21 +531,19 @@ struct ViewerRoot: View {
     }
 
     private var appsMenu: some View {
-        Menu("Apps", systemImage: "square.grid.2x2") {
-            Button { model.launch(nil) } label: {
-                Label("Desktop", systemImage: model.runningApp == nil ? "checkmark" : "desktopcomputer")
-            }
-            Section("Apps") {
-                ForEach(model.apps) { app in
-                    Button { model.launch(app) } label: {
-                        if model.runningApp == app.id { Label(app.name, systemImage: "checkmark") } else { Text(app.name) }
-                    }
-                }
-            }
+        Button("Apps", systemImage: "square.grid.2x2") {
+            model.pauseControl()
+            launcher = true
         }
         .labelStyle(.iconOnly)
         .frame(width: 44, height: 44)
         .accessibilityIdentifier("appsMenu")
+        .popover(isPresented: $launcher) {
+            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp) { app in
+                launcher = false
+                model.launch(app)
+            }
+        }
     }
 
     private var pictureMenu: some View {

@@ -2916,6 +2916,7 @@ name = "streetlight-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "cpal",
  "evdev",
  "ffmpeg-sys-next",

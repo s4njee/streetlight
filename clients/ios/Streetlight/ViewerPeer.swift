@@ -195,6 +195,8 @@ protocol ViewerPeer: AnyObject, Sendable {
 extension ViewerPeer {
     /// The host's apps this device may start, without the plain desktop.
     func apps() throws -> [RemoteApp] { [] }
+    /// An app's JPEG or PNG from the host itself, or nil.
+    func artwork(_ id: String) -> Data? { nil }
     /// A stream of one app from `apps()`, on a monitor of its own when the host can make one.
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         throw CoreError("This viewer cannot start apps.")
@@ -325,6 +327,14 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
             throw CoreError(CoreClient.take(error) ?? "The host did not return its apps.")
         }
         return RemoteApp.launchable(json)
+    }
+
+    func artwork(_ id: String) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: Int(SL_MAX_APP_ARTWORK))
+        var error: UnsafeMutablePointer<CChar>?
+        let length = buffer.withUnsafeMutableBufferPointer { sl_app_artwork(handle, id, $0.baseAddress, $0.count, &error) }
+        _ = CoreClient.take(error)
+        return length > 0 ? Data(buffer[..<length]) : nil
     }
 
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {

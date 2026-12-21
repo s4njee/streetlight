@@ -69,6 +69,9 @@ impl DesktopPlatform for Fake {
         vec![AppDetails { id: "steam:123".into(), name: "Installed Game".into(),
             launch_uri: Some("steam://rungameid/123".into()), artwork_url: Some("https://example.test/header.jpg".into()) }]
     }
+    fn app_artwork(&self, app: &AppDetails) -> Option<Vec<u8>> {
+        (app.id == "steam:123").then(|| b"\x89PNG\r\n\x1a\nart".to_vec())
+    }
     fn launch_app(&self, app: &AppDetails) -> Result<(), String> {
         self.launched.lock().unwrap().push(app.id.clone());
         Ok(())
@@ -326,6 +329,8 @@ fn app_grant_gates_catalog_and_direct_launch() {
         bitrate_kbps: 1000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: Some("steam:123".into()) };
 
     assert!(!device.apps);
+    assert!(client.supports_app_artwork());
+    assert_eq!(client.app_artwork("steam:123").unwrap(), None);
     assert_eq!(client.app_details().unwrap().len(), 1);
     assert_eq!(client.apps().unwrap()[0].id, "desktop");
     let denied = client.start(request.clone(), Count(Arc::default())).unwrap_err();
@@ -337,6 +342,9 @@ fn app_grant_gates_catalog_and_direct_launch() {
     assert_eq!(apps[1].launch_uri.as_deref(), Some("steam://rungameid/123"));
     assert!(apps[1].artwork_url.is_some());
     assert_eq!(client.apps().unwrap()[1].id, "steam:123");
+    assert_eq!(client.app_artwork("steam:123").unwrap().as_deref(), Some(&b"\x89PNG\r\n\x1a\nart"[..]));
+    assert_eq!(client.app_artwork("steam:999").unwrap(), None);
+    assert_eq!(client.app_artwork("desktop").unwrap(), None);
     client.start(request.clone(), Count(Arc::default())).unwrap();
     let mut absent = request.clone();
     absent.app = Some("steam:999".into());

@@ -170,6 +170,8 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn app_details(&self, _fingerprint: &str) -> Vec<AppDetails> {
         self.apps().into_iter().map(AppDetails::from).collect()
     }
+    /// A picture for an app this device may see in `app_details`, at most `MAX_APP_ARTWORK`.
+    fn app_artwork(&self, _fingerprint: &str, _id: &str) -> Option<Vec<u8>> { None }
     fn start(&self, req: StreamRequest, owner: u64, client: String, fingerprint: &str, peer: std::net::SocketAddr, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)>;
     fn displays(&self) -> Result<DisplayList> { bail!("display selection is not supported") }
     fn start_display(&self, _req: StreamRequest, _target: DisplayTarget, _owner: u64, _client: String, _fingerprint: &str, _peer: std::net::SocketAddr, _caps: &ClientCaps, _access: Permissions) -> Result<(StreamInfo, Permissions)> {
@@ -259,6 +261,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut files = false;
     let mut encoder_profiles = None;
     let mut app_details = false;
+    let mut app_artwork = false;
     let mut wake_targets = false;
     let mut wake_relay = false;
     let mut curtain = false;
@@ -274,6 +277,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         chat = capabilities.extensions.contains(&SESSION_CHAT);
         files = capabilities.extensions.contains(&transfer::FILE_TRANSFER);
         app_details = capabilities.extensions.contains(&APP_DETAILS);
+        app_artwork = capabilities.extensions.contains(&streetlight_proto::control::APP_ARTWORK);
         wake_targets = capabilities.extensions.contains(&WAKE_TARGETS);
         wake_relay = capabilities.extensions.contains(&streetlight_proto::control::WAKE_RELAY);
         curtain = capabilities.extensions.contains(&streetlight_proto::control::CURTAIN);
@@ -345,6 +349,14 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 HostMsg::WakeRelayResult(reply)
             }
             ClientMsg::RelayWake(_) => HostMsg::WakeRelayResult(streetlight_proto::control::WakeRelayReply::Denied),
+            ClientMsg::AppArtwork(_) if !app_artwork => HostMsg::Error("app artwork is unavailable".into()),
+            ClientMsg::AppArtwork(id) => {
+                let (state, fingerprint, wanted) = (state.clone(), fingerprint.clone(), id.clone());
+                let image = tokio::task::spawn_blocking(move ||
+                    state.app_artwork(if guest { "" } else { &fingerprint }, &wanted)).await?;
+                let image = image.filter(|image| image.len() <= streetlight_proto::control::MAX_APP_ARTWORK);
+                HostMsg::AppArtwork(streetlight_proto::control::AppArtwork { id, image })
+            }
             ClientMsg::ListAppDetails if !app_details => HostMsg::Error("app details are unavailable".into()),
             ClientMsg::ListApps | ClientMsg::ListAppDetails => {
                 let (state, fingerprint) = (state.clone(), fingerprint.clone());

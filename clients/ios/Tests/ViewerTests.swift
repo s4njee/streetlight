@@ -1,5 +1,6 @@
 import GameController
 import XCTest
+import SwiftUI
 @testable import Streetlight
 
 final class ViewerAddressTests: XCTestCase {
@@ -276,6 +277,8 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     func setApps(_ apps: [RemoteApp]) { lock.withLock { appList = apps } }
     var launchedApps: [String] { lock.withLock { appRequests } }
     func apps() throws -> [RemoteApp] { lock.withLock { appList } }
+    static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+    func artwork(_ id: String) -> Data? { id == "steam:620" ? Self.png : nil }
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         lock.withLock { appRequests.append(app) }
         return try start(media, target: nil, quality: quality)
@@ -432,8 +435,9 @@ final class ViewerSessionTests: XCTestCase {
             (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true, capabilities: .init(extensions: [12])))
         }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
         model.connect(address: "desktop.local")
-        let listed = await until { model.phase == .viewing && model.apps == [portal] }
+        let listed = await until { model.phase == .viewing && model.apps == [portal] && model.artwork[portal.id] != nil }
         XCTAssertTrue(listed)
+        XCTAssertNil(Image(artwork: Data("<html>".utf8)))
         XCTAssertNil(model.runningApp)
         model.launch(portal)
         let launched = await until { model.phase == .viewing && model.runningApp == portal.id }
@@ -446,6 +450,7 @@ final class ViewerSessionTests: XCTestCase {
         XCTAssertEqual(model.apps, [portal])
         model.disconnect()
         XCTAssertTrue(model.apps.isEmpty)
+        XCTAssertTrue(model.artwork.isEmpty)
     }
 
     private func motionModel(_ peer: FakePeer) -> ViewerModel {

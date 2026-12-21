@@ -238,6 +238,21 @@ fn handle(msg: Value) {
             let Some(c) = client() else { return resolve(id, Err("not connected".into())) };
             background(id, move || c.apps().map(|a| json!(a.iter().map(|a| json!({"id": a.id, "name": a.name})).collect::<Vec<_>>())).map_err(err));
         }
+        // An app's picture from the host, as a data URL, or null when it has none.
+        "appArtwork" => {
+            let Some(c) = client() else { return resolve(id, Err("not connected".into())) };
+            let Some(app) = args.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                return resolve(id, Err("missing app id".into()));
+            };
+            background(id, move || c.app_artwork(&app).map_err(err).map(|image| match image {
+                Some(image) => {
+                    use base64::Engine as _;
+                    let kind = if image.starts_with(b"\x89PNG") { "png" } else { "jpeg" };
+                    json!(format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(image)))
+                }
+                None => Value::Null,
+            }));
+        }
         "getSettings" => {
             let mut settings=json!(Settings::load());settings["hdr_supported"]=json!(crate::decode::supports_hdr());
             resolve(id,Ok(settings));

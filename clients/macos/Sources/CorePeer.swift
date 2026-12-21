@@ -128,6 +128,15 @@ final class CorePeer: InputPeer, @unchecked Sendable {
         return RemoteApp.launchable(json)
     }
 
+    /// An app's JPEG or PNG from the host, or nil when it has none or doesn't send pictures.
+    func artwork(_ id: String) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: Int(SL_MAX_APP_ARTWORK))
+        var err: UnsafeMutablePointer<CChar>?
+        let length = buffer.withUnsafeMutableBufferPointer { sl_app_artwork(handle, id, $0.baseAddress, $0.count, &err) }
+        _ = Self.take(err)
+        return length > 0 ? Data(buffer[..<length]) : nil
+    }
+
     func start(_ request: StreamRequest, media: DesktopMedia, target: RemoteDisplayTarget? = nil) throws -> StreamInfo {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         var err: UnsafeMutablePointer<CChar>?

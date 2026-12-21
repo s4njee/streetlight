@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use jni::{
     JNIEnv,
     objects::{JByteBuffer, JObject, JString},
-    sys::{jboolean, jint, jlong, jstring},
+    sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 use serde_json::{Value, json};
 use streetlight_client_core::{
@@ -434,6 +434,23 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_apps(
 ) -> jstring {
     call(env, std::ptr::null_mut(), |env| {
         output(env, serde_json::to_value(lookup(handle)?.peer()?.apps()?)?)
+    })
+}
+
+/// An app's JPEG or PNG from the host, or null when it has none.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_artwork(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    id: JString,
+) -> jbyteArray {
+    call(env, std::ptr::null_mut(), |env| {
+        let id = string(env, &id)?;
+        Ok(match lookup(handle)?.peer()?.app_artwork(&id)? {
+            Some(image) => env.byte_array_from_slice(&image)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
     })
 }
 

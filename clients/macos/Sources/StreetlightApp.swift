@@ -77,6 +77,7 @@ struct ViewerWindow: View {
     @FocusState private var addressFocused: Bool
     @State private var editing: HostEntry?
     @State private var sessionPanel = false
+    @State private var launcher = false
     @Environment(\.openWindow) private var openWindow
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -150,19 +151,14 @@ struct ViewerWindow: View {
                 } label: { Label("Display options", systemImage: "slider.horizontal.3").labelStyle(.iconOnly) }
                     .menuStyle(.borderlessButton).fixedSize().help("Display, zoom, quality, and shortcuts")
                 if !model.apps.isEmpty {
-                    Menu {
-                        Button { model.launch(nil) } label: {
-                            if model.runningApp == nil { Label("Desktop", systemImage: "checkmark") } else { Text("Desktop") }
-                        }
-                        Section("Apps") {
-                            ForEach(model.apps) { app in
-                                Button { model.launch(app) } label: {
-                                    if model.runningApp == app.id { Label(app.name, systemImage: "checkmark") } else { Text(app.name) }
-                                }
+                    Button { launcher.toggle() } label: { Label("Apps", systemImage: "square.grid.2x2").labelStyle(.iconOnly) }
+                        .buttonStyle(ChromeButton()).help("Start an app or game on the host")
+                        .popover(isPresented: $launcher, arrowEdge: .bottom) {
+                            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp) { app in
+                                launcher = false
+                                model.launch(app)
                             }
                         }
-                    } label: { Label("Apps", systemImage: "square.grid.2x2").labelStyle(.iconOnly) }
-                        .menuStyle(.borderlessButton).fixedSize().help("Start an app or game on the host")
                 }
                 Button { model.control.toggle() } label: {
                     Label(model.control ? "View only" : "Take control", systemImage: model.control ? "eye" : "cursorarrow.rays")

@@ -160,6 +160,7 @@ enum Cmd {
     Pair { pin: String, client_name: String, reply: oneshot::Sender<Result<PairOutcome>> },
     ListApps { reply: oneshot::Sender<Result<Vec<AppInfo>>> },
     ListAppDetails { reply: oneshot::Sender<Result<Vec<AppDetails>>> },
+    AppArtwork { id: String, reply: oneshot::Sender<Result<Option<Vec<u8>>>> },
     ListWakeTargets { reply: oneshot::Sender<Result<Vec<WakeTarget>>> },
     RelayWake { targets: Vec<WakeTarget>, reply: oneshot::Sender<Result<control::WakeRelayReply>> },
     ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
@@ -409,6 +410,18 @@ impl Client {
         } else {
             Ok(self.apps()?.into_iter().map(AppDetails::from).collect())
         }
+    }
+
+    /// Whether the host sends pictures for its apps.
+    pub fn supports_app_artwork(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::APP_ARTWORK))
+    }
+
+    /// The JPEG or PNG for an app from the app list, from the host itself. None when the host
+    /// has no picture for it or doesn't send pictures.
+    pub fn app_artwork(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        if !self.supports_app_artwork() { return Ok(None); }
+        self.call(|reply| Cmd::AppArtwork { id: id.to_owned(), reply })
     }
 
     pub fn wake_targets(&self) -> Result<Option<Vec<WakeTarget>>> {
@@ -1074,6 +1087,17 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
                 }
             }.await;
             let _ = reply.send(r);
+        }
+        Cmd::AppArtwork { id, reply } => {
+            let result = async {
+                net::send_msg(tx, &ClientMsg::AppArtwork(id.clone())).await?;
+                match next_reply(rx, shared).await? {
+                    HostMsg::AppArtwork(artwork) if artwork.id == id => Ok(artwork.valid_image()),
+                    HostMsg::Error(error) => bail!("{error}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(result);
         }
         Cmd::ListAppDetails { reply } => {
             let result = async {
