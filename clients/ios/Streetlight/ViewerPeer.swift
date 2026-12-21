@@ -193,6 +193,12 @@ protocol ViewerPeer: AnyObject, Sendable {
 }
 
 extension ViewerPeer {
+    /// The host's apps this device may start, without the plain desktop.
+    func apps() throws -> [RemoteApp] { [] }
+    /// A stream of one app from `apps()`, on a monitor of its own when the host can make one.
+    func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
+        throw CoreError("This viewer cannot start apps.")
+    }
     func takeRumble() -> [ViewerRumble] { [] }
     func offeredFile(epoch: UInt64) throws -> ViewerFileOffer? { throw ViewerFileError.unavailable }
     func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws { throw ViewerFileError.unavailable }
@@ -313,14 +319,31 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         return try decodeViewer(RemoteDisplayList.self, reply)
     }
 
+    func apps() throws -> [RemoteApp] {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = CoreClient.take(sl_apps_json(handle, &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "The host did not return its apps.")
+        }
+        return RemoteApp.launchable(json)
+    }
+
+    func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
+        try start(media, target: nil, quality: quality, app: app)
+    }
+
     func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat {
+        try start(media, target: target, quality: quality, app: nil)
+    }
+
+    private func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality, app: String?) throws -> ViewerFormat {
         precondition(self.media == nil)
-        self.media = media
         var error: UnsafeMutablePointer<CChar>?
         let mode = media.pictureMode
+        let appJSON = try app.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "null"
+        self.media = media
         let request = """
-        {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":false},
-        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":null}
+        {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":\(app != nil)},
+        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":\(appJSON)}
         """
         let ctx = Unmanaged.passUnretained(media).toOpaque()
         let raw: UnsafeMutablePointer<CChar>?

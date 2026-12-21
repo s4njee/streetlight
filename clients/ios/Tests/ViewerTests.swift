@@ -271,6 +271,15 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     var stopReason: String? { lock.withLock { ended?.reason } }
     var reconnectable: Bool { lock.withLock { ended?.retry ?? false } }
     var networkStats: ViewerNetworkStats? { nil }
+    private var appList: [RemoteApp] = []
+    private var appRequests: [String] = []
+    func setApps(_ apps: [RemoteApp]) { lock.withLock { appList = apps } }
+    var launchedApps: [String] { lock.withLock { appRequests } }
+    func apps() throws -> [RemoteApp] { lock.withLock { appList } }
+    func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
+        lock.withLock { appRequests.append(app) }
+        return try start(media, target: nil, quality: quality)
+    }
 }
 
 @MainActor
@@ -413,6 +422,30 @@ final class ViewerSessionTests: XCTestCase {
         XCTAssertEqual(model.displayList?.displays.map(\.id), ["right"])
         XCTAssertNotNil(model.pictureNotice)
         model.disconnect()
+    }
+
+    func testAppListLaunchesAnAppAndReturnsToTheDesktop() async {
+        let peer = FakePeer(paused: false)
+        let portal = RemoteApp(id: "steam:620", name: "Portal 2")
+        peer.setApps([portal])
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true, capabilities: .init(extensions: [12])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        model.connect(address: "desktop.local")
+        let listed = await until { model.phase == .viewing && model.apps == [portal] }
+        XCTAssertTrue(listed)
+        XCTAssertNil(model.runningApp)
+        model.launch(portal)
+        let launched = await until { model.phase == .viewing && model.runningApp == portal.id }
+        XCTAssertTrue(launched)
+        model.launch(nil)
+        let back = await until { model.phase == .viewing && model.runningApp == nil }
+        XCTAssertTrue(back)
+        model.launch(RemoteApp(id: "steam:1", name: "Not offered"))
+        XCTAssertEqual(peer.launchedApps, [portal.id])
+        XCTAssertEqual(model.apps, [portal])
+        model.disconnect()
+        XCTAssertTrue(model.apps.isEmpty)
     }
 
     private func motionModel(_ peer: FakePeer) -> ViewerModel {

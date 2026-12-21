@@ -38,6 +38,9 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var target: RemoteDisplayTarget?
     @Published private(set) var quality: UInt32 = 20_000
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
+    /// The host's apps, when this Mac may start them, and the one on screen (nil: the desktop).
+    @Published private(set) var apps: [RemoteApp] = []
+    @Published private(set) var runningApp: String?
     @Published private(set) var clipboardBusy = false
     @Published private(set) var clipboardMessage: String?
 
@@ -179,23 +182,56 @@ final class ViewerModel: ObservableObject {
 
     private func start(_ peer: CorePeer, id: UUID, capabilities: DesktopCapabilities?) {
         self.capabilities = capabilities
+        guard let (request, listDisplays) = desktopRequest(capabilities) else { return }
+        runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+        exchanges.async { [weak self] in
+            let apps = (try? peer.apps()) ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.apps = apps
+            }
+        }
+    }
+
+    /// The desktop stream this Mac asks for, or nil after ending with the reason.
+    private func desktopRequest(_ capabilities: DesktopCapabilities?) -> (StreamRequest, Bool)? {
         var chosen = codec
         var useVirtual = virtualDisplay
         if let capabilities {
             if !capabilities.codecs.contains(chosen.rawValue) {
                 guard let shared = [Codec.h264, .hevc].first(where: { ($0 == .h264 || canHEVC) && capabilities.codecs.contains($0.rawValue) }) else {
-                    end("This host and Mac have no video codec in common."); return
+                    end("This host and Mac have no video codec in common."); return nil
                 }
                 chosen = shared
             }
             if useVirtual && !capabilities.virtual_display { useVirtual = false }
             if !useVirtual && !capabilities.mirror { useVirtual = capabilities.virtual_display }
-            if !useVirtual && !capabilities.mirror { end("This host has no shareable displays."); return }
+            if !useVirtual && !capabilities.mirror { end("This host has no shareable displays."); return nil }
         }
         let (width, height) = useVirtual ? virtualResolution.dimensions : (1920, 1080)
         let request = StreamRequest(display: .init(width: width, height: height, virtual_display: useVirtual), codec: chosen)
-        runStream(peer, id: id, request: request, selection: nil,
-                  listDisplays: !useVirtual && capabilities?.displaySelection == true)
+        return (request, !useVirtual && capabilities?.displaySelection == true)
+    }
+
+    /// Restart the stream with an app from the host's list, or with the desktop for nil. An app
+    /// gets a monitor of its own when the host can make one.
+    func launch(_ app: RemoteApp?) {
+        guard phase == .viewing, app?.id != runningApp, let peer, let previous = media, let info else { return }
+        let request: StreamRequest, listDisplays: Bool
+        if let app {
+            guard apps.contains(app) else { return }
+            let own = capabilities?.virtual_display != false
+            let (width, height) = own ? virtualResolution.dimensions : (1920, 1080)
+            request = StreamRequest(display: .init(width: width, height: height, virtual_display: own), codec: info.codec, app: app.id)
+            listDisplays = false
+        } else {
+            guard let desktop = desktopRequest(capabilities) else { return }
+            (request, listDisplays) = desktop
+        }
+        control = false
+        input.peer = nil
+        focused = false
+        runStream(peer, id: generation, request: request, selection: nil, listDisplays: listDisplays, previous: previous)
     }
 
     private func runStream(_ peer: CorePeer, id: UUID, request: StreamRequest, selection: RemoteDisplayTarget?,
@@ -220,6 +256,7 @@ final class ViewerModel: ObservableObject {
                     self.info = info
                     self.displayList = list
                     self.target = chosen
+                    self.runningApp = request.app
                     self.access = peer.access
                     self.epoch = peer.sessionEpoch
                     self.retry = nil
@@ -354,6 +391,8 @@ final class ViewerModel: ObservableObject {
         target = nil
         access = nil
         capabilities = nil
+        apps = []
+        runningApp = nil
         epoch = 0
         clipboardBusy = false
         clipboardMessage = nil

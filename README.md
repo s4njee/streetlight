@@ -72,7 +72,7 @@ Streetlight does it the other way round:
 | Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ➖ | ➖ |
-| Start apps and games | ✅ | ➖ | ➖ | ➖ |
+| Start apps and games | ✅ | ✅ | ✅ | ✅ |
 | Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |
 

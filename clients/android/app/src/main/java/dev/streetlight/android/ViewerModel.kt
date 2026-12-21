@@ -50,6 +50,19 @@ internal object Endpoint {
     }
 }
 
+/** An entry in the host's app list. The host lists more than the desktop only to devices it lets start apps. */
+internal data class HostApp(val id: String, val name: String) {
+    companion object {
+        /** The apps to offer, without the plain desktop, which the viewer offers on its own. */
+        fun launchable(json: String): List<HostApp> = runCatching {
+            val list = org.json.JSONArray(json)
+            List(list.length()) { list.getJSONObject(it) }
+                .map { HostApp(it.getString("id"), it.getString("name")) }
+                .filter { it.id.isNotEmpty() && it.id != "desktop" }
+        }.getOrDefault(emptyList())
+    }
+}
+
 internal data class HostDisplay(val id: String?, val label: String, val detail: String, val rect: DesktopRect? = null) {
     // A null ID in an advertised list represents the explicit all-displays target.
     fun wireTarget(): String = if (id == null) JSONObject.quote("All") else JSONObject().put("Display", id).toString()
@@ -137,6 +150,14 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         private set
     var selectedDisplay by mutableStateOf<HostDisplay?>(null)
         private set
+    /** The host's apps, when this device may start them, and the one on screen (null: the desktop). */
+    var apps by mutableStateOf(emptyList<HostApp>())
+        private set
+    var runningApp by mutableStateOf<String?>(null)
+        private set
+    // The app the next stream asks for. A new connection clears it: a reconnect never relaunches one.
+    private var wantedApp: String? = null
+    private var appsLoaded: NativeSession? = null
     var retrySeconds by mutableStateOf(0)
         private set
     var muted by mutableStateOf(true)
@@ -231,6 +252,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         videoMode = VideoMode.STANDARD
         preferHevc = false
         liveDelivery = null
+        wantedApp = null
         val endpoint = try { Endpoint.parse(raw) } catch (invalid: IllegalArgumentException) {
             error = invalid.message
             lastDiagnostic = snapshot(DiagnosticOutcome.ADDRESS)
@@ -360,10 +382,14 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         check(plans.isNotEmpty()) { "No supported video settings for this computer." }
         requestedAt = SystemClock.elapsedRealtime()
         var lastFailure: Exception? = null
+        val app = wantedApp
         for ((index, plan) in plans.withIndex()) {
             if (session !== peer) return
             val result = try {
-                peer.start(plan.request(quality.kbps), target?.wireTarget())
+                if (app == null) peer.start(plan.request(quality.kbps), target?.wireTarget())
+                // An app gets a monitor of its own when the host can make one.
+                else peer.start(plan.request(quality.kbps).put("app", app)
+                    .also { it.getJSONObject("display").put("virtual_display", true) })
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
@@ -395,13 +421,15 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             clipboardStatus = null
             viewportSpec = info
             surfaceMissingSince = SystemClock.elapsedRealtime()
-            selectedDisplay = target
+            if (app == null) selectedDisplay = target
+            runningApp = app
             directTouch = false
             error = null
             metrics = VideoMetrics()
             phase = Phase.Viewing
             updateSound()
             watch(peer)
+            loadApps(peer)
             return
         }
         throw lastFailure ?: IllegalStateException("No supported video settings for this computer.")
@@ -445,10 +473,29 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun loadApps(peer: NativeSession) {
+        if (appsLoaded === peer) return
+        appsLoaded = peer
+        viewModelScope.launch {
+            val list = try { peer.apps() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
+            if (session === peer) apps = list
+        }
+    }
+
+    /** Restart the stream with an app from the host's list, or with the desktop for null. */
+    fun launch(app: HostApp?) {
+        val peer = session ?: return
+        val old = stream ?: return
+        if (phase != Phase.Viewing || app?.id == runningApp || (app != null && app !in apps)) return
+        wantedApp = app?.id
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferHevc), fallback = false)
+    }
+
     fun selectDisplay(target: HostDisplay) {
         val peer = session ?: return
         val old = stream
-        if (phase !in listOf(Phase.Viewing, Phase.ChooseDisplay) || target == selectedDisplay || target !in displays) return
+        if (phase !in listOf(Phase.Viewing, Phase.ChooseDisplay) || (target == selectedDisplay && runningApp == null) || target !in displays) return
+        wantedApp = null
         resetPicture()
         work = viewModelScope.launch {
             try {
@@ -740,6 +787,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                     hostFingerprint = null
                     selectedDisplay = null
                     displays = emptyList()
+                    apps = emptyList()
+                    runningApp = null
+                    wantedApp = null
+                    appsLoaded = null
                     phase = Phase.Idle
                 }
             }

@@ -119,6 +119,15 @@ final class CorePeer: InputPeer, @unchecked Sendable {
         return try Self.decode(RemoteDisplayList.self, json)
     }
 
+    /// The apps this Mac may start on the host, without the plain desktop.
+    func apps() throws -> [RemoteApp] {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let json = Self.take(sl_apps_json(handle, &err)) else {
+            throw ViewerError(Self.take(err) ?? "The host did not return its apps.")
+        }
+        return RemoteApp.launchable(json)
+    }
+
     func start(_ request: StreamRequest, media: DesktopMedia, target: RemoteDisplayTarget? = nil) throws -> StreamInfo {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         var err: UnsafeMutablePointer<CChar>?

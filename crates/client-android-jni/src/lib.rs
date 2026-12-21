@@ -26,7 +26,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 1;
+const ABI_VERSION: jint = 2;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -422,6 +422,18 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_displays(
             env,
             serde_json::to_value(lookup(handle)?.peer()?.displays()?)?,
         )
+    })
+}
+
+/// The host's app list: the desktop, plus the apps this device may start.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_apps(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        output(env, serde_json::to_value(lookup(handle)?.peer()?.apps()?)?)
     })
 }
 

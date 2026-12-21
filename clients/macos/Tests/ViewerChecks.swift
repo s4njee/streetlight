@@ -514,8 +514,10 @@ struct ViewerChecks {
         precondition(String(decoding: try! JSONEncoder().encode(ViewerChatAction.post("hi")), as: UTF8.self) == #"{"Post":"hi"}"#)
         precondition(ViewerChatAction.accepts("two\nlines") && !ViewerChatAction.accepts("  ")
             && !ViewerChatAction.accepts("bell\u{7}") && !ViewerChatAction.accepts(String(repeating: "x", count: 2049)))
+        precondition(RemoteApp.launchable(#"[{"id":"desktop","name":"Desktop"},{"id":"steam:620","name":"Portal 2"}]"#)
+            == [RemoteApp(id: "steam:620", name: "Portal 2")] && RemoteApp.launchable("not json").isEmpty)
         focusAndMenus()
-        print("PASS geometry, codec framing, input mapping and labeling, chat wire, and AppKit focus, drag and release")
+        print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, and AppKit focus, drag and release")
     }
 
     private static func focusAndMenus(upstream: InputPeer? = nil) {

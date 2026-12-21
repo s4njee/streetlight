@@ -30,7 +30,7 @@ struct StreamRequest: Encodable {
     let fec_percent = 20
     let max_shard_bytes = 1_200
     let pace_mbps = 0
-    var app: String? = nil // Used by the isolated input smoke test, not the desktop UI.
+    var app: String? = nil // An entry from the host's app list; nil is the desktop.
 }
 
 struct ViewerError: LocalizedError {

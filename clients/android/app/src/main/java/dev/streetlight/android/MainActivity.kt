@@ -391,6 +391,17 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                         }
                         HorizontalDivider(color = Rule)
                     }
+                    if (model.apps.isNotEmpty()) {
+                        DropdownMenuItem(text = { Text("Desktop" + if (model.runningApp == null) " (selected)" else "") },
+                            onClick = { options = false; model.launch(null) })
+                        model.apps.forEach { app ->
+                            DropdownMenuItem(
+                                text = { Text(app.name + if (model.runningApp == app.id) " (running)" else "") },
+                                onClick = { options = false; model.launch(app) },
+                            )
+                        }
+                        HorizontalDivider(color = Rule)
+                    }
                     DropdownMenuItem(text = { Text("Refresh picture") }, onClick = { options = false; model.refreshPicture() })
                     DropdownMenuItem(text = { Text("Preview diagnostic report") }, onClick = { options = false; report() })
                     ViewerModel.Quality.entries.forEach { preset ->

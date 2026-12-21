@@ -149,6 +149,21 @@ struct ViewerWindow: View {
                     }.disabled(!model.control || model.access?.control == false)
                 } label: { Label("Display options", systemImage: "slider.horizontal.3").labelStyle(.iconOnly) }
                     .menuStyle(.borderlessButton).fixedSize().help("Display, zoom, quality, and shortcuts")
+                if !model.apps.isEmpty {
+                    Menu {
+                        Button { model.launch(nil) } label: {
+                            if model.runningApp == nil { Label("Desktop", systemImage: "checkmark") } else { Text("Desktop") }
+                        }
+                        Section("Apps") {
+                            ForEach(model.apps) { app in
+                                Button { model.launch(app) } label: {
+                                    if model.runningApp == app.id { Label(app.name, systemImage: "checkmark") } else { Text(app.name) }
+                                }
+                            }
+                        }
+                    } label: { Label("Apps", systemImage: "square.grid.2x2").labelStyle(.iconOnly) }
+                        .menuStyle(.borderlessButton).fixedSize().help("Start an app or game on the host")
+                }
                 Button { model.control.toggle() } label: {
                     Label(model.control ? "View only" : "Take control", systemImage: model.control ? "eye" : "cursorarrow.rays")
                 }.buttonStyle(ChromeButton(prominent: !model.control))

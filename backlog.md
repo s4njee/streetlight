@@ -27,7 +27,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Plain-text clipboard | Yes | Yes, with `wl-clipboard` | All |
 | Session chat | Yes | Yes | All |
 | File transfer | Yes | Yes | **iOS only** |
-| App and game launch | Yes | Yes | **Linux/Pi only** |
+| App and game launch | Yes | Yes | All |
 | Game controllers | Yes | Yes | Linux/Pi, iOS. Not Mac or Android |
 | Controller rumble | Yes | Yes | Linux/Pi, iOS. Not tried on real pads (NOW-1) |
 | App details and artwork | Yes | Yes (Steam library, from xv) | None |
@@ -86,8 +86,11 @@ the last hop into the viewer's clipboard, which needs a real click. Not yet: tha
 and the Mac viewer against a live host.
 *Done when:* both work from each viewer against KDE and Mac hosts. Files are DESK-4.
 
-**NOW-5 · App launcher in the native viewers (M).**
-Mac, Android and the SwiftUI iOS app can show a desktop but can't pick a game.
+**NOW-5 · App launcher in the native viewers (M). Built 2026-12-20; not yet tried live.**
+While a stream runs, the Mac (toolbar **Apps** menu), iOS (**Apps** menu beside the picture
+menu) and Android (**Picture** menu) list the host's apps and restart the stream with the one
+picked, on its own monitor, or go back to the desktop. A reconnect never relaunches an app.
+Builds and unit checks pass; the iOS simulator tests and the Android device tests didn't run.
 *Done when:* each shows the host's app list and can start an entry.
 
 **NOW-6 · Automated checks on every push (M).**

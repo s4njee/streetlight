@@ -80,6 +80,9 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var audioStatus = ViewerAudio.Status.unavailable
     @Published private(set) var displayList: RemoteDisplayList?
     @Published private(set) var displayTarget: RemoteDisplayTarget?
+    /// The host's apps, when this device may start them, and the one on screen (nil: the desktop).
+    @Published private(set) var apps: [RemoteApp] = []
+    @Published private(set) var runningApp: String?
     @Published private(set) var pictureNotice: String?
     @Published private(set) var codecNotice: String?
     @Published private(set) var codec = ViewerCodec.h264
@@ -119,6 +122,9 @@ final class ViewerModel: ObservableObject {
     private var streamTime: UInt64 = 0
     private var fingerprint: String?
     private var hasDisplaySelection = false
+    /// The app the next start asks for. A reconnect clears it: it never relaunches a remote command.
+    private var wantedApp: String?
+    private weak var appsLoaded: ViewerAttempt?
     private var hostAllowsHEVC = false
     private var hostAllowsHighMotion = false
     private let localHEVC: Bool
@@ -339,12 +345,17 @@ final class ViewerModel: ObservableObject {
         let hasDisplaySelection = hasDisplaySelection
         let wanted = requested ?? displayTarget
         let quality = quality
+        let app = wantedApp
         work.async { [weak self] in
             guard !attempt.isCancelled, let peer = attempt.peer else { return }
             let result = Result {
                 // The previous receiver must leave all native callbacks before
                 // a replacement attaches to this same authenticated transport.
                 if replacing { peer.stop() }
+                if let app {
+                    let format = try peer.start(media, app: app, quality: quality)
+                    return (format, RemoteDisplayList?.none, RemoteDisplayTarget?.none, false)
+                }
                 let displays = hasDisplaySelection ? try peer.displays() : nil
                 let target = wanted.flatMap { displays?.allows($0) == true ? $0 : nil } ?? displays?.defaultTarget
                 let changed = wanted != nil && wanted != target
@@ -358,6 +369,8 @@ final class ViewerModel: ObservableObject {
                     self.format = format
                     self.displayList = displays
                     self.displayTarget = target
+                    self.runningApp = app
+                    self.loadApps(attempt)
                     self.pictureNotice = changed ? "The selected display is no longer shared. Showing the host’s default in view-only mode." : nil
                     self.grant = attempt.peer?.grant
                     media.audio.setGrant(self.grant?.audio != false)
@@ -636,7 +649,27 @@ final class ViewerModel: ObservableObject {
     func selectDisplay(_ target: RemoteDisplayTarget) {
         guard phase == .viewing, target != displayTarget, displayList?.allows(target) == true,
               let current else { return }
+        wantedApp = nil
         start(current, replacing: true, requested: target)
+    }
+
+    /// Restart the stream with an app from the host's list, or with the desktop for nil.
+    func launch(_ app: RemoteApp?) {
+        guard phase == .viewing, app?.id != runningApp, app.map(apps.contains) != false, let current else { return }
+        wantedApp = app?.id
+        start(current, replacing: true)
+    }
+
+    private func loadApps(_ attempt: ViewerAttempt) {
+        guard appsLoaded !== attempt, let peer = attempt.peer else { return }
+        appsLoaded = attempt
+        chatWork.async { [weak self] in
+            let apps = (try? peer.apps()) ?? []
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt else { return }
+                self.apps = apps
+            }
+        }
     }
 
     func selectQuality(_ preset: ViewerQuality) {
@@ -697,6 +730,10 @@ final class ViewerModel: ObservableObject {
         }
         media = nil
         displayList = nil
+        apps = []
+        runningApp = nil
+        wantedApp = nil
+        appsLoaded = nil
         pictureNotice = nil
         clearPicture()
         pin = ""

@@ -544,3 +544,20 @@ One hop can't be scripted: the fetched text reaching the viewer's own clipboard.
 because no real input gave the viewer an event serial. A real click gives one.
 
 Not yet checked: that hop by hand, and the Mac viewer's panel against a live host.
+
+## App launcher in the Mac, iOS and Android viewers (NOW-5, 2026-12-20)
+
+All three list the host's apps through the existing app list call, and start one with `app` set and
+`virtual_display: true`, as the Linux viewer does. Android's bridge gains one call (`apps`, JNI ABI 2).
+
+- **Mac:** `build.sh --checks` passed on the MacBook, with no Swift warnings. A new check covers the
+  list filter, which drops the plain desktop and anything unreadable.
+- **iOS:** the app and its tests compile for the simulator (`build-for-testing`), with no new warnings.
+  `testAppListLaunchesAnAppAndReturnsToTheDesktop` is written but did not run. Xcode on the MacBook
+  reports CoreSimulator out of date (1174.21 against 1215.3) and needs an administrator to install its
+  components.
+- **Android:** `:app:assembleDebug :app:assembleDebugAndroidTest` built. The device tests did not run:
+  no device or emulator was attached.
+
+Not yet tried: any of the three starting an app on a live host. That launches the app on the host's
+desktop.

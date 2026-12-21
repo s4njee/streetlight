@@ -317,6 +317,7 @@ struct ViewerRoot: View {
             Spacer(minLength: 4)
             if model.phase == .viewing {
                 if !model.controlArmed { pictureMenu }
+                if !model.controlArmed && !model.apps.isEmpty { appsMenu }
                 if model.controlAvailable {
                     Button(model.controlArmed ? "Pause control" : "Take control",
                            systemImage: model.controlArmed ? "pause.circle" : "cursorarrow.click.2") {
@@ -526,6 +527,24 @@ struct ViewerRoot: View {
             .padding(.horizontal, 16)
         }
         .background(Palette.chrome)
+    }
+
+    private var appsMenu: some View {
+        Menu("Apps", systemImage: "square.grid.2x2") {
+            Button { model.launch(nil) } label: {
+                Label("Desktop", systemImage: model.runningApp == nil ? "checkmark" : "desktopcomputer")
+            }
+            Section("Apps") {
+                ForEach(model.apps) { app in
+                    Button { model.launch(app) } label: {
+                        if model.runningApp == app.id { Label(app.name, systemImage: "checkmark") } else { Text(app.name) }
+                    }
+                }
+            }
+        }
+        .labelStyle(.iconOnly)
+        .frame(width: 44, height: 44)
+        .accessibilityIdentifier("appsMenu")
     }
 
     private var pictureMenu: some View {

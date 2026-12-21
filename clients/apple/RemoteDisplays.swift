@@ -57,3 +57,15 @@ enum RemoteDisplayTarget: Hashable, Sendable, Encodable {
     }
 }
 
+
+/// An entry in the host's app list. "desktop" is the plain desktop, which the viewers offer on
+/// their own, so `launchable` leaves it out. The host lists other entries only to devices it
+/// allows to start apps.
+struct RemoteApp: Identifiable, Decodable, Equatable, Sendable {
+    let id, name: String
+
+    static func launchable(_ json: String) -> [RemoteApp] {
+        let all = (try? JSONDecoder().decode([RemoteApp].self, from: Data(json.utf8))) ?? []
+        return all.filter { $0.id != "desktop" && !$0.id.isEmpty }
+    }
+}
