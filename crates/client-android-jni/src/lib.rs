@@ -20,7 +20,7 @@ use jni::{
 use serde_json::{Value, json};
 use streetlight_client_core::{
     ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ConnectOptions, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
-    StreamRequest, VideoFrame,
+    StreamInfo, StreamRequest, VideoFrame,
 };
 
 use input::Held;
@@ -122,13 +122,7 @@ impl Session {
                 state.running = true;
                 self.audio.lock().unwrap().prepare(generation, info.audio_channels);
                 state.session_epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
-                // Session keys and the media probe token stay inside Rust.
-                Ok(
-                    json!({ "generation": generation, "codec": info.codec, "color": info.color,
-                    "width": info.width, "height": info.height, "fps": info.fps,
-                    "cursor_metadata": info.cursor_metadata, "audio_channels": info.audio_channels,
-                    "audio_sample_rate": info.audio_sample_rate, "permissions": client.permissions() }),
-                )
+                Ok(stream_json(generation, &info, &client))
             }
             Err(error) => {
                 state.generation = 0;
@@ -136,6 +130,22 @@ impl Session {
                 Err(error)
             }
         }
+    }
+
+    /// Gives stream `generation`'s own monitor a new size (DESK-2). The same generation goes on;
+    /// its frames come at the new size from the next keyframe, and chat follows its new epoch.
+    fn resize(&self, generation: i64, width: u32, height: u32) -> Result<Value> {
+        let _op = self.operations.lock().unwrap();
+        let client = {
+            let state = self.state.lock().unwrap();
+            ensure!(!state.closed && state.running && state.generation == generation, "desktop session changed");
+            state.peer.clone().context("not connected")?
+        };
+        let info = client.resize_display(width, height)?;
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed && state.running && state.generation == generation, "desktop session changed");
+        state.session_epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
+        Ok(stream_json(generation, &info, &client))
     }
 
     fn stop(&self, generation: i64) {
@@ -282,6 +292,14 @@ impl Session {
     }
 }
 
+/// A stream as Kotlin sees it. Session keys and the media probe token stay inside Rust.
+fn stream_json(generation: i64, info: &StreamInfo, client: &Client) -> Value {
+    json!({ "generation": generation, "codec": info.codec, "color": info.color,
+        "width": info.width, "height": info.height, "fps": info.fps,
+        "cursor_metadata": info.cursor_metadata, "audio_channels": info.audio_channels,
+        "audio_sample_rate": info.audio_sample_rate, "permissions": client.permissions() })
+}
+
 struct AndroidSink {
     queue: Arc<Media>,
     keyframes: KeyframeRequester,
@@ -424,6 +442,21 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_start(
             Some(serde_json::from_str(&string(env, &target)?).context("invalid display target")?)
         };
         output(env, lookup(handle)?.start(request, target)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_resize(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    width: jint,
+    height: jint,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let size = |n: jint| u32::try_from(n).context("invalid size");
+        output(env, lookup(handle)?.resize(generation, size(width)?, size(height)?)?)
     })
 }
 

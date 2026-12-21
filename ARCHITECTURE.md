@@ -258,6 +258,14 @@ relative motion, which a game's locked pointer takes; when the pointer reappears
 pointer at all, so for its games the host sends one where the viewer last put the mouse, hidden 3 s after the mouse
 rests or as soon as relative motion takes it somewhere only the game knows.
 
+**Resizing.** A stream on one monitor of its own can change size without a new stream (`RESIZE_DISPLAY`). The
+viewer sends `ResizeDisplay` once its window or screen has held a new size for 0.4 s. The KDE host gives the monitor a
+custom mode of that size, removes any other custom mode so none pile up in KWin's saved settings, and restarts capture
+on the same monitor, so KWin keeps its windows where they are. A size the monitor was made at needs no custom mode. The
+stream goes on under new keys, like a play-video resize. Client-core takes the sink back from the media thread and calls
+its `configure` again, so viewers restart their decoder at the new size and keep everything else. A viewer back from a
+dropout at another size, such as a turned tablet, gets its kept monitor resized the same way.
+
 **Dropouts.** QUIC sends a keep-alive every 500 ms, and the viewer a media probe, so a viewer whose address changes,
 as a phone's does between networks, keeps its stream: QUIC moves the connection and the host sends media wherever the
 newest sealed probe came from. After 6 s with no packets, though, the connection is gone. The host tells a dropout

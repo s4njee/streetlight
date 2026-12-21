@@ -44,6 +44,9 @@ Streetlight does it the other way round:
   viewers can do this. The phone and tablet viewers show an existing monitor for now.
 - **A dropout doesn't cost you your windows.** If the connection drops, a KDE host keeps the stream's monitor, and its
   curtain, for 90 seconds. The viewer reconnects on its own, back to the same windows, with control off until you take it.
+- **The desktop follows the window.** On a KDE host, the stream's own monitor takes the size of the Linux or Mac
+  viewer's window as you resize it. On an iPad or Android device, it turns with the screen. The windows on it stay put,
+  and the PC's own monitors never change.
 - **Frames stay on the GPU.** On KDE, capture, colour conversion and encoding use the same GPU memory. On a
   Raspberry Pi 5, the display hardware shows the decoded frame directly.
 - **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
@@ -312,6 +315,7 @@ scripts/dualsense.sh                                    # a viewer's DualSense, 
 scripts/gamescope-pointer.sh                            # the pointer the viewer draws over a gamescope game
 scripts/surround-sink.sh                                # the temporary surround sink, on a sealed PipeWire
 scripts/reconnect-desk.sh                               # a stream's monitor and windows kept through a dropout
+scripts/resize-desk.sh                                  # a stream's monitor resized with its windows on it
 ```
 
 > [!CAUTION]

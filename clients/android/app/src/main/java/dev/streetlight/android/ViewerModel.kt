@@ -195,6 +195,14 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var hostGame by mutableStateOf<HostGame?>(null)
         private set
     private var appSessions = false
+    /** The host can give the desktop a monitor of its own that turns with this screen (DESK-2). */
+    private var resizableMonitor = false
+    val canChooseOwnMonitor get() = resizableMonitor
+    var ownMonitor by mutableStateOf(false)
+        private set
+    /** The picture's room on screen in pixels, and the resize waiting for it to hold */
+    private var pictureRoom: Pair<Int, Int>? = null
+    private var resizeJob: Job? = null
     /** Pictures for [apps], from the host itself. */
     var artwork by mutableStateOf(emptyMap<String, ImageBitmap>())
         private set
@@ -331,6 +339,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 if (dataDir == profileRoot) prefs.edit().putString("last_address", endpoint).apply()
                 loadProfiles()
                 appSessions = welcome.optJSONObject("capabilities").hasExtension(21)
+                resizableMonitor = welcome.optJSONObject("capabilities").hasExtension(23)
+                if (!resizableMonitor) ownMonitor = false
                 beginView(peer, welcome.optJSONObject("capabilities"))
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -430,7 +440,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         for ((index, plan) in plans.withIndex()) {
             if (session !== peer) return
             val result = try {
-                if (app == null) peer.start(plan.request(quality.kbps), target?.wireTarget())
+                if (app == null && ownMonitor) peer.start(plan.request(quality.kbps, ownMonitorSize(plan.mode)))
+                else if (app == null) peer.start(plan.request(quality.kbps), target?.wireTarget())
                 // An app gets a monitor of its own when the host can make one.
                 else peer.start(plan.request(quality.kbps).put("app", app)
                     .also { it.getJSONObject("display").put("virtual_display", true) })
@@ -465,7 +476,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             clipboardStatus = null
             viewportSpec = info
             surfaceMissingSince = SystemClock.elapsedRealtime()
-            if (app == null) selectedDisplay = target
+            if (app == null) selectedDisplay = if (ownMonitor) null else target
             runningApp = app
             if (app != null && hostGame?.id != app) hostGame = null
             directTouch = false
@@ -483,6 +494,55 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun chooseVideoMode(mode: VideoMode) {
         val next = VideoProfile.candidates(sharedVideo, mode, preferHevc).firstOrNull { it.mode == mode } ?: return
         chooseVideo(mode, next.codec == VideoCodec.HEVC)
+    }
+
+    private fun ownMonitorSize(mode: VideoMode) =
+        pictureRoom?.let { (width, height) -> mode.fit(width, height) } ?: (mode.width to mode.height)
+
+    /** The desktop on a monitor of its own, in this screen's shape, or the host's own screens. */
+    fun chooseOwnMonitor(on: Boolean) {
+        val peer = session ?: return
+        val old = stream ?: return
+        if (phase != Phase.Viewing || on == ownMonitor || (on && !canChooseOwnMonitor)) return
+        ownMonitor = on
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferHevc), fallback = false)
+    }
+
+    /**
+     * The picture's room on screen as it lays out. A desktop on a monitor of its own gets that
+     * shape once it has held for a moment: turning the device turns the monitor, windows and all.
+     */
+    fun pictureResized(width: Int, height: Int) {
+        if (width < 64 || height < 64) return
+        pictureRoom = width to height
+        resizeJob?.cancel()
+        val peer = session ?: return
+        val old = stream ?: return
+        val mode = activeVideo?.mode ?: return
+        if (!ownMonitor || phase != Phase.Viewing || runningApp != null) return
+        val size = mode.fit(width, height) ?: return
+        if (size == old.width to old.height) return
+        resizeJob = viewModelScope.launch {
+            delay(400)
+            val result = try {
+                peer.resize(old.generation, size.first, size.second)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                videoNotice = "The host's monitor can't turn with the screen: ${failure.message.orEmpty()}"
+                return@launch
+            }
+            if (session !== peer || stream !== old) return@launch
+            val info = try { VideoSpec(result) } catch (failure: IllegalArgumentException) { return@launch }
+            if (info.width == old.width && info.height == old.height) return@launch
+            // A fresh decoder at the new size, from the next keyframe
+            playback.detach()
+            attachedGeneration = 0
+            stream = info
+            viewportSpec = info
+            attachIfReady()
+            try { peer.refresh(info.generation) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) {}
+        }
     }
 
     fun chooseVideo(mode: VideoMode, hevc: Boolean) {

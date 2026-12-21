@@ -10,6 +10,7 @@ final class ViewerMedia: @unchecked Sendable {
     private var active = true
     private var failures = 0
     private var rejectedFormat = false
+    private var audioConfigured = false
     private var auxiliaryEpoch: UInt64?
     private var video: VideoRenderer!
     let audio = ViewerAudio()
@@ -41,6 +42,8 @@ final class ViewerMedia: @unchecked Sendable {
             return false
         }
         if codec == .hevc { video.expectHEVCPicture(width: format.width, height: format.height) }
+        // Again when the host's monitor turns with the screen: the sound goes on as it was.
+        if lock.withLock({ () -> Bool in defer { audioConfigured = true }; return audioConfigured }) { return true }
         audio.configure(channels: format.audio_channels, sampleRate: format.audio_sample_rate)
         return true
     }

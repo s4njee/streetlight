@@ -53,6 +53,12 @@ impl Settings {
         std::fs::write(crate::data_dir().join("settings.json"), serde_json::to_vec_pretty(self).unwrap())
     }
 
+    /// Whether a stream on a monitor of its own follows the window's size: when it is asked at
+    /// "this display's" size rather than a fixed one.
+    pub fn follows_window(&self, o: &Overrides) -> bool {
+        o.size.is_none() && self.resolution == "native" && o.virtual_display.unwrap_or(self.virtual_display)
+    }
+
     pub fn request(&self, app: Option<String>, o: &Overrides, native: Option<(u32, u32, u32)>) -> StreamRequest {
         let (nw, nh, nhz) = native.unwrap_or((1920, 1080, 60));
         let size = o.size.unwrap_or_else(|| {

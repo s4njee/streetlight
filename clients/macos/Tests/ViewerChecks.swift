@@ -556,6 +556,7 @@ struct ViewerChecks {
         focusAndMenus()
         pointerChecks()
         speakerChecks()
+        resizeChecks()
         print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
     }
 
@@ -584,6 +585,15 @@ struct ViewerChecks {
             sl_audio_decoder_free(decoder)
         }
         print("Speaker checks passed: stereo, 5.1 and 7.1 asked for, laid out and decoded.")
+    }
+
+    /// The size a window asks the host's monitor for (DESK-2): whole, even pixels.
+    private static func resizeChecks() {
+        precondition(VideoGeometry.pixels(of: CGSize(width: 1280, height: 720), scale: 2) == (2560, 1440))
+        precondition(VideoGeometry.pixels(of: CGSize(width: 1000.6, height: 601), scale: 1) == (1000, 600), "even")
+        precondition(VideoGeometry.pixels(of: CGSize(width: -3, height: 0), scale: 2) == (0, 0))
+        precondition(ViewerModel.VirtualResolution.window.dimensions == (1920, 1080), "before the window has a size")
+        print("Resize checks passed: the window's size in even pixels.")
     }
 
     private static func pointerChecks() {

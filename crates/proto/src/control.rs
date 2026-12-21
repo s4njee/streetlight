@@ -37,6 +37,9 @@ pub const APP_SESSION: u16 = 21;
 /// motion sensors, touchpad, light bar and battery: `InputEvent::PadState` and the other `Pad`
 /// events, and `cursor::Datagram::GamepadLight` back.
 pub const PAD_DUALSENSE: u16 = 22;
+/// The host gives a stream's own monitor a new size when the viewer's window or screen changes,
+/// windows and all: `ClientMsg::ResizeDisplay`, answered with `HostMsg::StreamStarted`.
+pub const RESIZE_DISPLAY: u16 = 23;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
@@ -236,6 +239,8 @@ pub enum ClientMsg {
     AppSession,
     /// Quit that game, live or kept. Answered with `HostMsg::AppSession` as it is afterwards.
     QuitApp(String),
+    /// A new size for stream `epoch`'s own monitor, in pixels at its scale. Needs `RESIZE_DISPLAY`.
+    ResizeDisplay { epoch: u64, width: u32, height: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

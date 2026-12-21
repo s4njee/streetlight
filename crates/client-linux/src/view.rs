@@ -83,6 +83,14 @@ impl PixelCanvas {
     }
 }
 
+/// The even size in pixels a view of `size` points at `scale` wants, if it isn't `asked` already
+/// and the host could make it.
+fn follow_size(size: (i32, i32), scale: f64, asked: (u32, u32)) -> Option<(u32, u32)> {
+    let pixels = |points: i32| (f64::from(points) * scale).round() as u32 & !1;
+    let wanted = (pixels(size.0), pixels(size.1));
+    (wanted != asked && wanted.0 >= 64 && wanted.1 >= 64).then_some(wanted)
+}
+
 fn display_scale(widget: &impl IsA<gtk4::Widget>) -> f64 {
     widget.native().and_then(|n| n.surface()).map_or_else(|| f64::from(widget.scale_factor()), |s| s.scale()).max(1.0)
 }
@@ -121,6 +129,12 @@ pub struct StreamView {
     cursor_shape: Cell<Option<u32>>,
     local_pointer: Cell<Option<(f64,f64)>>,
     stream_size: Cell<(u32, u32)>,
+    /// Ask the host to give its monitor this view's size when the window changes (DESK-2)
+    follow_size: Cell<bool>,
+    /// The size last asked for, and a size the view has had since when, not asked for yet
+    asked_size: Cell<(u32, u32)>,
+    settling: Cell<Option<((u32, u32), std::time::Instant)>>,
+    resizing: Cell<bool>,
     client: RefCell<Option<Arc<Client>>>,
     color: RefCell<gdk::ColorState>,
     pressed: RefCell<HashSet<u32>>,
@@ -170,6 +184,10 @@ impl StreamView {
             pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
             picture, cursor_layer,cursor_picture,cursor_shape:Cell::new(None),local_pointer:Cell::new(None),
             stream_size: Cell::new((1920, 1080)),
+            follow_size: Cell::new(false),
+            asked_size: Cell::new((0, 0)),
+            settling: Cell::new(None),
+            resizing: Cell::new(false),
             client: RefCell::new(None),
             color: RefCell::new(gdk::ColorState::srgb()),
             pressed: RefCell::new(HashSet::new()),
@@ -192,6 +210,7 @@ impl StreamView {
             let Some(v)=weak.upgrade() else { return glib::ControlFlow::Break };
             v.update_cursor();
             v.follow_capture();
+            v.follow_window_size();
             if let Some(lock)=v.pointer_lock.borrow_mut().as_mut()
                 && let Err(e)=lock.dispatch() { tracing::warn!("pointer lock: {e:#}"); let _=lock.set_enabled(false); }
             glib::ControlFlow::Continue
@@ -219,6 +238,8 @@ impl StreamView {
 
     pub fn attach(&self, client: Option<Arc<Client>>, size: (u32, u32)) {
         self.stream_size.set(size);
+        self.asked_size.set(size);
+        self.settling.set(None);
         self.panel_open.set(false);
         self.pan.set((0.0, 0.0));
         self.pixels.pan_to((0.0, 0.0));
@@ -235,6 +256,51 @@ impl StreamView {
         }
         *self.client.borrow_mut() = client;
         self.root.grab_focus();
+    }
+
+    /// Whether the host's monitor follows this view's size, for a stream asked at "this display's"
+    /// size: resizing the window, or going full screen, gives a sharp picture at the new size.
+    pub fn set_follow_size(&self, on: bool) {
+        self.follow_size.set(on);
+    }
+
+    /// Asks the host for this view's size in pixels once it has held for a moment. One request
+    /// at a time; a size the host can't give isn't asked for again.
+    fn follow_window_size(self: &Rc<Self>) {
+        if !self.follow_size.get() || self.resizing.get() { return; }
+        let Some(client) = self.client.borrow().clone() else { return };
+        let scale = display_scale(&self.root);
+        let (w, h) = (self.root.width(), self.root.height());
+        let Some(size) = follow_size((w, h), scale, self.asked_size.get()) else {
+            self.settling.set(None);
+            return;
+        };
+        match self.settling.get() {
+            Some((settling, since)) if settling == size => {
+                if since.elapsed() < std::time::Duration::from_millis(400) { return; }
+            }
+            _ => { self.settling.set(Some((size, std::time::Instant::now()))); return; }
+        }
+        if !client.supports_resize_display() { return; }
+        self.settling.set(None);
+        self.asked_size.set(size);
+        self.resizing.set(true);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let asked = client.clone();
+            let result = gtk4::gio::spawn_blocking(move || asked.resize_display(size.0, size.1)).await;
+            let Some(view) = weak.upgrade() else { return };
+            view.resizing.set(false);
+            if !view.client.borrow().as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) { return; }
+            match result {
+                Ok(Ok(info)) => {
+                    tracing::info!(width = info.width, height = info.height, "the host's monitor follows the window");
+                    view.stream_size.set((info.width, info.height));
+                }
+                Ok(Err(error)) => tracing::warn!("the host's monitor can't follow the window: {error:#}"),
+                Err(_) => {}
+            }
+        });
     }
 
     pub fn streaming(&self) -> bool {
@@ -723,6 +789,14 @@ impl StreamView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_followed_size_is_even_pixels_once() {
+        assert_eq!(follow_size((1280, 720), 1.0, (2560, 1440)), Some((1280, 720)));
+        assert_eq!(follow_size((1001, 601), 1.25, (0, 0)), Some((1250, 750)), "pixels, rounded down to even");
+        assert_eq!(follow_size((1280, 720), 2.0, (2560, 1440)), None, "already asked");
+        assert_eq!(follow_size((20, 720), 1.0, (0, 0)), None, "too small to make");
+    }
+
     #[test]
     fn actual_pixels_are_backing_pixels_and_panning_cannot_overscroll() {
         let (r, pan) = viewport((300.0, 220.0), (1920, 1080), Some(2.0), (900.0, -500.0));

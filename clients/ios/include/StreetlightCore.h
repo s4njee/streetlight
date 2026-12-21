@@ -43,6 +43,11 @@ char *sl_displays_json(const SLClient *c, char **err);
 char *sl_start_display_configured(const SLClient *c, const char *request_json, const char *target_json,
                                   sl_configure_cb configure, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
 void sl_set_bitrate(const SLClient *c, uint32_t kbps);
+// Whether the host can resize the stream's own monitor. sl_resize_display gives it a new size in
+// pixels, windows and all: configure runs again on the calling thread before frames at the new
+// size, and the stream's epoch changes. Returns StreamInfo JSON, the old size if refused.
+bool sl_supports_resize_display(const SLClient *c);
+char *sl_resize_display(const SLClient *c, uint32_t width, uint32_t height, char **err);
 void sl_request_idr(const SLClient *c);
 void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us);
 char *sl_stats_json(const SLClient *c);

@@ -92,12 +92,15 @@ struct VideoSurface: NSViewRepresentable {
     let actualPixels: Bool
     var pointer: PointerSource? = nil
     var relativeAllowed = true
+    /// The view's size in pixels whenever it changes
+    var onSize: ((Int, Int) -> Void)? = nil
     let onFocus: (Bool) -> Void
 
     func makeNSView(context: Context) -> StreamNSView { StreamNSView(input: input) }
 
     func updateNSView(_ view: StreamNSView, context: Context) {
         view.onFocus = onFocus
+        view.onSize = onSize
         view.setVideo(media, width: info.width, height: info.height)
         view.control = control
         view.actualPixels = actualPixels
@@ -120,6 +123,8 @@ final class StreamNSView: NSView {
     var actualPixels = false { didSet { if oldValue != actualPixels { disarm(); pan = .zero; needsLayout = true } } }
     private var observers: [NSObjectProtocol] = []
     var onFocus: ((Bool) -> Void)?
+    var onSize: ((Int, Int) -> Void)?
+    private var reportedSize: (Int, Int)?
     var control = false { didSet { if oldValue && !control { disarm() }; pointerRectsChanged() } }
 
     /// The host's pointer, for a stream this Mac draws it on; nil when the video has it.
@@ -259,6 +264,12 @@ final class StreamNSView: NSView {
         CATransaction.commit()
         pointerRectsChanged()
         followPointer()
+        let size = VideoGeometry.pixels(of: bounds.size, scale: window?.backingScaleFactor ?? 1)
+        if reportedSize.map({ $0 != size }) ?? true {
+            reportedSize = size
+            // After this layout pass, not inside a SwiftUI update.
+            DispatchQueue.main.async { [weak self] in self?.onSize?(size.0, size.1) }
+        }
     }
 
     /// While this Mac controls the host, the host's pointer drawn here stands in for its own.

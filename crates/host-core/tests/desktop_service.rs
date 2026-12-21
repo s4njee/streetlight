@@ -39,6 +39,10 @@ struct Fake {
     touch: AtomicBool,
     /// What the capture really delivers, 0 when the platform doesn't know.
     capture_rate: std::sync::atomic::AtomicU32,
+    resizes: AtomicBool,
+    /// A size the platform can't give a monitor
+    refused_width: std::sync::atomic::AtomicU32,
+    resized: Mutex<Vec<(u64, u64, StreamFormat)>>,
 }
 
 impl DesktopPlatform for Fake {
@@ -70,7 +74,13 @@ impl DesktopPlatform for Fake {
         self.input_only_stops.lock().unwrap().push(epoch);
     }
     fn virtual_display_limit(&self) -> Option<(u32, u32)> {
-        self.supports_curtain().then_some((1920, 1080))
+        (self.supports_curtain() || self.resizes.load(Ordering::Relaxed)).then_some((1920, 1080))
+    }
+    fn resizes_displays(&self) -> bool { self.resizes.load(Ordering::Relaxed) }
+    fn resize_display(&self, old: u64, epoch: u64, format: &StreamFormat, previous: &StreamFormat) -> Result<bool, String> {
+        let refused = format.width == self.refused_width.load(Ordering::Relaxed);
+        self.resized.lock().unwrap().push((old, epoch, if refused { previous } else { format }.clone()));
+        Ok(!refused)
     }
     fn app_details(&self) -> Vec<AppDetails> {
         assert!(self.supports_apps());
@@ -721,6 +731,74 @@ fn a_dropped_connection_is_lost_and_a_closed_one_is_stopped() {
     wait("the dropped stream's loss", || fake.lost.lock().unwrap().contains(&dropped));
     assert!(!fake.stopped.lock().unwrap().contains(&dropped));
     drop(client);
+}
+
+/// The sizes a sink was configured with, and the frames it got.
+#[derive(Clone, Default)]
+struct Sizes(Arc<Mutex<Vec<(u32, u32)>>>, Arc<AtomicU64>);
+impl MediaSink for Sizes {
+    fn configure(&mut self, info: &streetlight_client_core::StreamInfo) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push((info.width, info.height));
+        Ok(())
+    }
+    fn video(&mut self, frame: VideoFrame) {
+        if frame.data.starts_with(b"frame") { self.1.fetch_add(1, Ordering::Relaxed); }
+    }
+    fn audio(&mut self, _: &[u8]) {}
+}
+
+#[test]
+fn a_stream_on_its_own_monitor_resizes_with_the_viewer() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let sizes = Sizes::default();
+    let virtual_request = StreamRequest { display: DisplayRequest { virtual_display: true, ..small_request().display }, ..small_request() };
+
+    // A host that can't: the viewer is told so and the stream goes on.
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), sizes.clone()).unwrap();
+    assert!(!client.supports_resize_display());
+    assert!(client.resize_display(800, 600).is_err());
+    client.disconnect();
+    drop(client);
+
+    fake.resizes.store(true, Ordering::Relaxed);
+    let client = connect(service.port(), viewer.path());
+    assert!(client.supports_resize_display());
+    // Mirroring a screen of the PC: not its own monitor.
+    client.start(small_request(), sizes.clone()).unwrap();
+    assert!(client.resize_display(800, 600).unwrap_err().to_string().contains("one monitor of its own"));
+    wait("the refused stream's stop", || !fake.stopped.lock().unwrap().is_empty());
+
+    client.start(virtual_request, sizes.clone()).unwrap();
+    let (first, _) = fake.started.lock().unwrap().last().cloned().unwrap();
+    let stops = fake.stopped.lock().unwrap().len();
+    let info = client.resize_display(1281, 721).unwrap();
+    assert_eq!((info.width, info.height), (1280, 720), "even sizes");
+    let (old, epoch, format) = fake.resized.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(old, first);
+    assert_ne!(epoch, first, "new keys for the new size");
+    let monitor = format.layout.as_ref().unwrap().monitors[0];
+    assert_eq!((format.width, format.height, monitor.pixel_width, monitor.pixel_height), (1280, 720, 1280, 720));
+    assert_eq!(*sizes.0.lock().unwrap(), [(640, 360), (640, 360), (640, 360), (1280, 720)], "the same sink, configured again");
+    // Until the viewer's first probe under the new keys tells the host where to send.
+    wait("frames at the new size", || {
+        for i in 0..5 { service.video(epoch, format!("frame {i}").into_bytes(), i == 0, streetlight_proto::now_us() as u32); }
+        std::thread::sleep(Duration::from_millis(50));
+        sizes.1.load(Ordering::Relaxed) >= 5
+    });
+    assert_eq!(fake.stopped.lock().unwrap().len(), stops, "the stream went on");
+
+    // The same size again changes nothing; one the platform refuses keeps the old one.
+    assert_eq!(client.resize_display(1280, 720).unwrap().width, 1280);
+    assert_eq!(fake.resized.lock().unwrap().len(), 1);
+    fake.refused_width.store(1600, Ordering::Relaxed);
+    let info = client.resize_display(1600, 900).unwrap();
+    assert_eq!((info.width, info.height), (1280, 720));
+    assert_eq!(*sizes.0.lock().unwrap().last().unwrap(), (1280, 720));
+    // Beyond what the host can make
+    assert!(client.resize_display(4000, 3000).is_err());
+    client.stop();
 }
 
 fn small_request() -> StreamRequest {

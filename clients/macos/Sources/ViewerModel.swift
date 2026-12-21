@@ -7,11 +7,13 @@ import VideoToolbox
 final class ViewerModel: ObservableObject {
     enum Phase: Equatable { case idle, connecting, reconnecting, pairing, starting, viewing }
     enum VirtualResolution: String, CaseIterable, Identifiable {
+        /// The stream view's own size, followed as the window changes (DESK-2)
+        case window = "Fit this window"
         case hd = "1280 × 720", fullHD = "1920 × 1080", quadHD = "2560 × 1440"
         var id: Self { self }
         var dimensions: (Int, Int) { switch self {
+        case .window, .fullHD: (1920, 1080)
         case .hd: (1280, 720)
-        case .fullHD: (1920, 1080)
         case .quadHD: (2560, 1440)
         } }
     }
@@ -19,7 +21,7 @@ final class ViewerModel: ObservableObject {
     @Published var address = ""
     @Published var codec: Codec = .h264
     @Published var virtualDisplay = false
-    @Published var virtualResolution: VirtualResolution = .fullHD
+    @Published var virtualResolution: VirtualResolution = .window
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var hosts: [HostEntry] = []
     @Published private(set) var scanning = false
@@ -70,6 +72,9 @@ final class ViewerModel: ObservableObject {
     private var retryJob: DispatchWorkItem?
     private var capabilities: DesktopCapabilities?
     private var epoch: UInt64 = 0
+    /// The stream view's size in pixels, and the resize waiting for it to hold
+    private var viewPixels: (Int, Int)?
+    private var resizeJob: DispatchWorkItem?
     /// Clipboard and chat requests, so they never wait behind a stream starting or stopping.
     private let exchanges = DispatchQueue(label: "dev.streetlight.exchanges", qos: .utility)
 
@@ -249,7 +254,10 @@ final class ViewerModel: ObservableObject {
             if !useVirtual && !capabilities.mirror { useVirtual = capabilities.virtual_display }
             if !useVirtual && !capabilities.mirror { end("This host has no shareable displays."); return nil }
         }
-        let (width, height) = useVirtual ? virtualResolution.dimensions : (1920, 1080)
+        var (width, height) = useVirtual ? virtualResolution.dimensions : (1920, 1080)
+        if useVirtual, virtualResolution == .window, let viewPixels, viewPixels.0 >= 64, viewPixels.1 >= 64 {
+            (width, height) = viewPixels
+        }
         let request = StreamRequest(display: .init(width: width, height: height, virtual_display: useVirtual), codec: chosen)
         return (request, !useVirtual && capabilities?.displaySelection == true)
     }
@@ -354,6 +362,36 @@ final class ViewerModel: ObservableObject {
         focused = false
         runStream(peer, id: generation, request: StreamRequest(display: .init(virtual_display: false), codec: info.codec),
                   selection: selection, listDisplays: true, previous: previous)
+    }
+
+    /// The stream view's size in pixels as it lays out. With "Fit this window", the host's monitor
+    /// takes it once it has held for a moment, windows and all (DESK-2).
+    func viewResized(width: Int, height: Int) {
+        let size = (width & ~1, height & ~1)
+        guard size.0 >= 64, size.1 >= 64 else { return }
+        viewPixels = size
+        resizeJob?.cancel()
+        guard virtualDisplay, virtualResolution == .window, phase == .viewing, runningApp == nil, target == nil,
+              let peer, let info, (info.width, info.height) != size else { return }
+        let id = generation
+        let job = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == id, self.phase == .viewing, peer.resizesDisplay else { return }
+            self.work.async { [weak self] in
+                let result = Result { try peer.resizeDisplay(width: size.0, height: size.1) }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == id, self.phase == .viewing else { return }
+                    switch result {
+                    case let .success(info):
+                        self.info = info
+                        self.epoch = peer.sessionEpoch
+                    case let .failure(error):
+                        NSLog("Streetlight: the host's monitor can't follow the window: %@", error.localizedDescription)
+                    }
+                }
+            }
+        }
+        resizeJob = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: job)
     }
 
     func selectQuality(_ kbps: UInt32) { quality = kbps; peer?.setBitrate(kbps) }

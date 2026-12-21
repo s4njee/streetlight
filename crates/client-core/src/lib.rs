@@ -75,7 +75,17 @@ pub struct VideoContext {
 }
 
 /// Platform side of a stream. Called from the media thread.
+impl MediaSink for Box<dyn MediaSink> {
+    fn configure(&mut self, info: &StreamInfo) -> Result<()> { (**self).configure(info) }
+    fn video(&mut self, frame: VideoFrame) { (**self).video(frame) }
+    fn video_with_context(&mut self, frame: VideoFrame, context: VideoContext) { (**self).video_with_context(frame, context) }
+    fn audio(&mut self, opus_packet: &[u8]) { (**self).audio(opus_packet) }
+    fn audio_lost(&mut self) { (**self).audio_lost() }
+}
+
 pub trait MediaSink: Send + 'static {
+    /// Before the first frame, and again when the stream goes on at a new size
+    /// ([`Client::resize_display`]).
     fn configure(&mut self, _info: &StreamInfo) -> Result<()> { Ok(()) }
     fn video(&mut self, frame: VideoFrame);
     /// Sinks can opt in to diagnostics alongside the compressed frame.
@@ -177,7 +187,8 @@ enum Cmd {
     ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
     VideoCapabilities { decoder: Vec<VideoProfile>, reply: oneshot::Sender<Result<Vec<VideoProfile>>> },
     Start { req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<control::CurtainMode>, reply: oneshot::Sender<Result<StreamInfo>> },
-    ResizePlayVideo { epoch: u64, width: u32, height: u32, reply: oneshot::Sender<Result<StreamInfo>> },
+    /// `ClientMsg::ResizePlayVideo` or `ResizeDisplay`, answered with the stream as it goes on.
+    Resize { msg: ClientMsg, reply: oneshot::Sender<Result<StreamInfo>> },
     StartInputOnly { reply: oneshot::Sender<Result<u64>> },
     Stop { reply: std::sync::mpsc::Sender<Result<()>> },
     RequestIdr,
@@ -739,10 +750,34 @@ impl Client {
         anyhow::ensure!(self.supports_play_video_quality() && self.shared.streaming.load(Ordering::Acquire),
             "play video resize is not active");
         let epoch = self.shared.cursor_epoch.load(Ordering::Acquire);
-        let info = self.call(|reply| Cmd::ResizePlayVideo { epoch, width, height, reply })?;
+        let info = self.call(|reply| Cmd::Resize { msg: ClientMsg::ResizePlayVideo { epoch, width, height }, reply })?;
         if u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1) != epoch {
             self.shared.streaming.store(false, Ordering::Release);
             self.stop_media();
+            self.shared.scoped_input.store(true, Ordering::Release);
+            self.start_media(&info, sink)?;
+        }
+        Ok(info)
+    }
+
+    /// Whether the host can give this stream's own monitor a new size (`RESIZE_DISPLAY`).
+    pub fn supports_resize_display(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::RESIZE_DISPLAY))
+    }
+
+    /// Gives the stream's own monitor a new size, in pixels, keeping its windows: for a viewer
+    /// whose window or screen changed (DESK-2). The stream goes on with the same sink: its
+    /// `configure` is called again, on this thread, before any frame at the new size. The size
+    /// returned is the one the host could give, the old one if it could not.
+    pub fn resize_display(&self, width: u32, height: u32) -> Result<StreamInfo> {
+        anyhow::ensure!(self.supports_resize_display() && self.shared.streaming.load(Ordering::Acquire),
+            "this stream can't be resized");
+        let epoch = self.shared.cursor_epoch.load(Ordering::Acquire);
+        let info = self.call(|reply| Cmd::Resize { msg: ClientMsg::ResizeDisplay { epoch, width, height }, reply })?;
+        if u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1) != epoch {
+            self.shared.streaming.store(false, Ordering::Release);
+            let sink = self.media.lock().unwrap().take().and_then(MediaReceiver::finish)
+                .context("the stream ended")?;
             self.shared.scoped_input.store(true, Ordering::Release);
             self.start_media(&info, sink)?;
         }
@@ -1237,9 +1272,9 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
             .await;
             let _ = reply.send(r);
         }
-        Cmd::ResizePlayVideo { epoch, width, height, reply } => {
+        Cmd::Resize { msg, reply } => {
             let result = async {
-                net::send_msg(tx, &ClientMsg::ResizePlayVideo { epoch, width, height }).await?;
+                net::send_msg(tx, &msg).await?;
                 match next_reply(rx, shared).await? {
                     HostMsg::StreamStarted(info) => Ok(info),
                     HostMsg::Error(error) => bail!("{error}"),
@@ -1373,7 +1408,7 @@ fn postcard_body<T: serde::Serialize>(v: &T) -> Vec<u8> {
 
 struct MediaReceiver {
     stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<Box<dyn MediaSink>>>,
 }
 
 impl Drop for MediaReceiver {
@@ -1386,6 +1421,12 @@ impl Drop for MediaReceiver {
 }
 
 impl MediaReceiver {
+    /// Stops the thread and hands back its sink, for a stream that goes on at a new size.
+    fn finish(mut self) -> Option<Box<dyn MediaSink>> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().and_then(|thread| thread.join().ok())
+    }
+
     fn start(
         host: SocketAddr,
         info: &StreamInfo,
@@ -1597,6 +1638,7 @@ impl MediaReceiver {
                         win_captures = 0;
                     }
                 }
+                sink
             })?;
         Ok(Self {
             stop,

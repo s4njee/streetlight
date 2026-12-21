@@ -630,6 +630,36 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Resize the desktop with the window (DESK-2, 2026-12-21)
+
+```bash
+cargo test -p streetlight-host-core --all-features --test desktop_service a_stream_on_its_own_monitor
+cargo test -p streetlight-host --lib -- kept_monitors custom_modes
+cargo test -p streetlight-client follow
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/resize-desk.sh                                             # live, on KWin monitors no screen shows
+```
+
+The live script runs a scratch host in private namespaces beside the installed one. A CLI viewer asks for new sizes
+with `--resize WxH@S`. mpv shows magenta full screen on the stream's monitor, stretched to fill it, and is closed before
+that monitor goes.
+
+| Check | Result |
+|---|---|
+| A host without resizing says so; a mirrored stream can't be resized; a stream on its own monitor resizes under new keys, sizes even, the same sink configured again and given frames | Pass |
+| A size the platform refuses keeps the old one; one beyond the host's limit is an error; the same size again changes nothing | Pass |
+| Kept monitors are resized for the same viewer at another size, not another viewer, scale or refresh rate | Pass |
+| KWin's custom mode listing parsed to sizes | Pass |
+| The Linux viewer asks for its window in even pixels, once, never below 64 | Pass |
+| Live: 1280x720, then 1920x1080, 720x1280 and back to 1280x720 on the same monitor; one custom mode at most, none at its own size. Two runs | Pass |
+| Live: the picture came at each size, and the window filled the monitor at each | Pass |
+| Live: back from a dropout at 720x1280, the kept monitor turned | Pass |
+| Live: no custom modes left in KWin's saved settings | Pass |
+| `scripts/reconnect-desk.sh` still passes; its last case is now another refresh rate | Pass |
+| Mac checks: the window's size in even pixels | Pass |
+| iPad and Android: build with the new option; size tests compile | Pass, not run: the Mac's simulator is out of date, and the attached emulator wasn't ours to reinstall |
+| A real window resized in the Linux or Mac viewer, a turned iPad or Android device | Not run |
+
 ## Reconnect without losing your place (DESK-1, 2026-12-21)
 
 ```bash

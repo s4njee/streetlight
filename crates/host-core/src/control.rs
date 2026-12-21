@@ -206,6 +206,9 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn set_bitrate(&self, owner: u64, kbps: u32);
     fn set_video_quality(&self, _owner: u64, _epoch: u64, _kbps: u32, _fps: u32, _play: bool) {}
     fn accepts_play_probe(&self, _owner: u64) -> bool { false }
+    fn resize_display(&self, _owner: u64, _epoch: u64, _width: u32, _height: u32, _peer: std::net::SocketAddr) -> Result<StreamInfo> {
+        anyhow::bail!("this host can't resize its displays")
+    }
     fn resize_play_video(&self, _owner: u64, _epoch: u64, _width: u32, _height: u32, _peer: std::net::SocketAddr) -> Result<StreamInfo> {
         bail!("play video resize is not supported")
     }
@@ -490,6 +493,13 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             ClientMsg::ResizePlayVideo { epoch, width, height } => {
                 let (state, peer) = (state.clone(), conn.remote_address());
                 match tokio::task::spawn_blocking(move || state.resize_play_video(id, epoch, width, height, peer)).await? {
+                    Ok(info) => HostMsg::StreamStarted(info),
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                }
+            }
+            ClientMsg::ResizeDisplay { epoch, width, height } => {
+                let (state, peer) = (state.clone(), conn.remote_address());
+                match tokio::task::spawn_blocking(move || state.resize_display(id, epoch, width, height, peer)).await? {
                     Ok(info) => HostMsg::StreamStarted(info),
                     Err(error) => HostMsg::Error(format!("{error:#}")),
                 }

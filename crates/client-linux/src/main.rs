@@ -64,6 +64,8 @@ struct Args {
     selftest: bool,
     clicks: bool,
     no_input: bool,
+    /// For checks: asks the host for each size at its second of the stream
+    resize: Vec<((u32, u32), u64)>,
     overrides: settings::Overrides,
 }
 
@@ -88,6 +90,11 @@ fn parse() -> Args {
             "--decode-only" => a.decode_only = true,
             "--no-audio" => a.no_audio = true,
             "--latency" => a.latency = true,
+            "--resize" => a.resize.extend(it.next().and_then(|s| {
+                let (size, at) = s.split_once('@')?;
+                let (w, h) = size.split_once('x')?;
+                Some(((w.parse().ok()?, h.parse().ok()?), at.parse().ok()?))
+            })),
             "--size" => a.overrides.size = it.next().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))),
             "--fps" => a.overrides.fps = it.next().and_then(|s| s.parse().ok()),
             "--bitrate" => a.overrides.bitrate_kbps = it.next().and_then(|s| s.parse().ok()),
@@ -109,7 +116,7 @@ fn parse() -> Args {
             "--clicks" => a.clicks = true,
             "--no-input" => a.no_input = true,
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -203,6 +210,12 @@ fn dump(args: Args) -> Result<()> {
         if args.report_json { println!("{}", serde_json::to_string(&client.stats())?); }
         else { print_stats(&client); }
         if args.latency && second.is_multiple_of(5) { println!("LATENCY {}", serde_json::to_string(&client.latency_report())?); }
+        for &((w, h), _) in args.resize.iter().filter(|&&(_, at)| at == second) {
+            match client.resize_display(w, h) {
+                Ok(info) => println!("resized: {}x{}@{}", info.width, info.height, info.fps),
+                Err(e) => println!("resize failed: {e:#}"),
+            }
+        }
         if let Some(r) = client.stopped_reason() {
             println!("stopped: {r}");
             break;
@@ -278,7 +291,9 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let host = resolve_host(args.host)?;
     let client = connect_cli(&host)?;
     let mailbox = view::FrameMailbox::new();
-    let req = settings::Settings::load().request(args.app, &args.overrides, native_mode(&window));
+    let settings = settings::Settings::load();
+    view.set_follow_size(settings.follows_window(&args.overrides));
+    let req = settings.request(args.app, &args.overrides, native_mode(&window));
     let v = view.clone();
     let mb = mailbox.clone();
     let target = display_target(&client, &req, args.display)?;

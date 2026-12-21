@@ -15,6 +15,8 @@ final class DesktopMedia: @unchecked Sendable {
     private let askForKeyframe: () -> Void
     private let muteOnStart: Bool
     private var player: DesktopAudio?
+    /// The channels the sound was set up for, so a resize leaves it playing as it was.
+    private var channels: Int?
     private(set) var audioWarning: String?
     private let metricsLock = NSLock()
     private var submitted = 0, recoveries = 0
@@ -29,6 +31,9 @@ final class DesktopMedia: @unchecked Sendable {
     func configure(_ info: StreamInfo) -> Bool {
         guard (1...8192).contains(info.width), (1...8192).contains(info.height), info.fps > 0 else { return false }
         codec = info.codec
+        // Again when the host's monitor follows this window to a new size: same sound, same mute.
+        if channels == info.audio_channels { return true }
+        channels = info.audio_channels
         if SpeakerLayout.layout(info.audio_channels) != nil && info.audio_sample_rate == 48_000 {
             player = DesktopAudio(channels: info.audio_channels, muted: muteOnStart)
             if player == nil { audioWarning = "Mac audio output is unavailable." }

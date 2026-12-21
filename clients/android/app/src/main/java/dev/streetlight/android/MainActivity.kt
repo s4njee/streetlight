@@ -490,6 +490,14 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                 onClick = { options = false; model.chooseVideoMode(mode) })
                         }
                     }
+                    if (model.canChooseOwnMonitor && model.runningApp == null) {
+                        HorizontalDivider(color = Rule)
+                        DropdownMenuItem(
+                            text = { Text(if (model.ownMonitor) "Show the host's screens (restart)"
+                                else "Give the desktop a screen of its own (restart)") },
+                            onClick = { options = false; model.chooseOwnMonitor(!model.ownMonitor) },
+                        )
+                    }
                     if (model.canChooseHevc && model.canChooseAvc) {
                         HorizontalDivider(color = Rule)
                         listOf(false to "H.264 compatibility", true to "Prefer HEVC").forEach { (hevc, label) ->

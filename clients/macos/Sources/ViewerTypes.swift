@@ -41,6 +41,12 @@ struct ViewerError: LocalizedError {
 }
 
 struct VideoGeometry {
+    /// A view's size in whole, even pixels: the size a monitor that fits it exactly has.
+    static func pixels(of size: CGSize, scale: CGFloat) -> (Int, Int) {
+        let even = { (points: CGFloat) in max(0, Int((points * scale).rounded())) & ~1 }
+        return (even(size.width), even(size.height))
+    }
+
     static func picture(in bounds: CGRect, width: Int, height: Int) -> CGRect? {
         guard width > 0, height > 0, bounds.width > 0, bounds.height > 0 else { return nil }
         let w: CGFloat, h: CGFloat

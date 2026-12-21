@@ -4,7 +4,8 @@
 # - a viewer that drops out (killed, so the host sees a timeout rather than a close) and comes back
 #   20 s later at the same size gets the same monitor, with the window it left there
 # - a viewer that doesn't come back: its monitor goes when the grace time ends
-# - a viewer that comes back at another size gets a new monitor, and the kept one goes
+# - a viewer that comes back at another refresh rate gets a new monitor, and the kept one goes (one
+#   back at another size gets the kept one resized: scripts/resize-desk.sh)
 # The window is mpv showing magenta, full screen on the stream's monitor, killed before that monitor
 # can go so it never lands on a real screen. Runs itself in private network and mount namespaces,
 # so it can run beside an installed host. Needs a KDE Wayland session with kscreen-doctor, mpv,
@@ -126,19 +127,19 @@ await "the monitor let go after $GRACE s" 15 logged "its viewer did not come bac
 await "the monitor gone" 5 monitor_gone "$lost"
 echo "ok   kept for $GRACE s, then gone"
 
-echo "== back at another size"
-view 1280x720 "$S/small.hevc" 120
+echo "== back at another refresh rate"
+view 1280x720 "$S/sixty.hevc" 120
 await "the stream" 15 streaming
-small=$(output)
+sixty=$(output)
 sleep 2
 drop_out
 await "the host keeping the monitor" 12 kept_at_least 3
-view 1920x1080 "$S/large.hevc" 4
-await "the larger stream" 15 streaming
-[[ $(output) != "$small" ]] || fail "the kept monitor was reused at another size"
-monitor_exists "$small" && fail "the kept monitor stayed beside the new one"
-wait "$CP" || fail "the larger stream"; CP=
-echo "ok   another size gets a new monitor, and the kept one goes"
+timeout 30 "${V[@]}" --fps 30 --size 1280x720 --dump "$S/thirty.hevc" --seconds 4 > "$S/thirty.hevc.log" 2>&1 & CP=$!
+await "the 30 fps stream" 15 streaming
+[[ $(output) != "$sixty" ]] || fail "the kept monitor was reused at another refresh rate"
+monitor_exists "$sixty" && fail "the kept monitor stayed beside the new one"
+wait "$CP" || fail "the 30 fps stream"; CP=
+echo "ok   another refresh rate gets a new monitor, and the kept one goes"
 
 if grep -E ' (WARN|ERROR) streetlight' "$S/host.log" | grep -v 'connection lost\|timed out'; then fail "host warnings"; fi
-echo "PASS: kept through a 20 s dropout, let go after $GRACE s or for another size"
+echo "PASS: kept through a 20 s dropout, let go after $GRACE s or for another refresh rate"

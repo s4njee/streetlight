@@ -346,7 +346,9 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
     let Some((client, view, window, generation)) = state else { return resolve(id, Err("not connected or stream already starting".into())) };
     let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() };
     let app = if target.is_some() { None } else { app };
-    let req = client.compatible_request(Settings::load().request(app, &overrides, crate::native_mode(&window)), &crate::caps());
+    let settings = Settings::load();
+    view.set_follow_size(app.is_none() && settings.follows_window(&overrides));
+    let req = client.compatible_request(settings.request(app, &overrides, crate::native_mode(&window)), &crate::caps());
     client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
     let (v, mb) = (view.clone(), mailbox.clone());

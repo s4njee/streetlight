@@ -404,6 +404,28 @@ pub unsafe extern "C" fn sl_displays_json(c: *const Client, err: *mut *mut c_cha
     }
 }
 
+/// Whether the host can give this stream's own monitor a new size (`RESIZE_DISPLAY`).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_resize_display(c: *const Client) -> bool {
+    unsafe { &*c }.supports_resize_display()
+}
+
+/// Gives the stream's own monitor a new size in pixels, keeping its windows. The stream goes on
+/// with the same callbacks: `configure` runs again, on this thread, before any frame at the new
+/// size. Returns StreamInfo JSON (the old size if the host couldn't give the new one); the
+/// stream's epoch changes, so read `sl_session_epoch` again. NULL with `err` set on failure.
+/// # Safety
+/// `c` must remain a live client through this call; `err` null or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_resize_display(c: *const Client, width: u32, height: u32, err: *mut *mut c_char) -> *mut c_char {
+    match unsafe { &*c }.resize_display(width, height) {
+        Ok(info) => out_string(stream_info_json(&info)),
+        Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
+    }
+}
+
 /// # Safety
 /// c must remain a live client through this call.
 #[unsafe(no_mangle)]

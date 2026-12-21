@@ -25,6 +25,8 @@ struct ViewerCapabilities: Decodable {
     var textClipboard: Bool { extensions.contains(2) }
     var sessionChat: Bool { extensions.contains(3) }
     var appSessions: Bool { extensions.contains(21) }
+    /// The host can give a stream a monitor of its own and resize it (DESK-2).
+    var resizableMonitor: Bool { extensions.contains(23) }
     var fileExchange: Bool { extensions.contains(4) }
 
     init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
@@ -75,6 +77,17 @@ enum ViewerPictureMode: Equatable, Sendable {
     var height: Int { self == .highMotion ? 1080 : 720 }
     var fps: Int { self == .highMotion ? 60 : 30 }
     var paceMbps: Int { self == .highMotion ? 60 : 40 }
+
+    /// A monitor for the host in this screen's shape, as large as this mode plays: turned with
+    /// the screen, so a desktop of its own stays sharp (DESK-2). Even pixels; nil for no screen.
+    func fit(_ pixels: CGSize) -> (Int, Int)? {
+        guard pixels.width >= 64, pixels.height >= 64 else { return nil }
+        let landscape = pixels.width >= pixels.height
+        let long = max(pixels.width, pixels.height), short = min(pixels.width, pixels.height)
+        let scale = min(1, CGFloat(width) / long, CGFloat(height) / short)
+        let a = Int((long * scale).rounded(.down)) & ~1, b = Int((short * scale).rounded(.down)) & ~1
+        return landscape ? (a, b) : (b, a)
+    }
 
     static var canTryHighMotion: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -191,9 +204,25 @@ protocol ViewerPeer: AnyObject, Sendable {
     var stopReason: String? { get }
     var reconnectable: Bool { get }
     var networkStats: ViewerNetworkStats? { get }
+    // Requirements, so a peer's own versions are the ones called through `any ViewerPeer`; the
+    // extension below gives the defaults.
+    func apps() throws -> [RemoteApp]
+    func artwork(_ id: String) -> Data?
+    func appSession(quit: String?) throws -> RemoteAppSession?
+    func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat
+    func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat
+    var resizesDisplay: Bool { get }
+    func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
 }
 
 extension ViewerPeer {
+    func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat {
+        throw CoreError("This viewer cannot give the desktop a monitor of its own.")
+    }
+    var resizesDisplay: Bool { false }
+    func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
+        throw CoreError("This viewer cannot resize the host's monitor.")
+    }
     /// The host's apps this device may start, without the plain desktop.
     func apps() throws -> [RemoteApp] { [] }
     /// An app's JPEG or PNG from the host itself, or nil.
@@ -356,14 +385,36 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         try start(media, target: target, quality: quality, app: nil)
     }
 
-    private func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality, app: String?) throws -> ViewerFormat {
+    /// The desktop on a monitor of its own, `size` pixels.
+    func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat {
+        try start(media, target: nil, quality: quality, app: nil, size: size)
+    }
+
+    /// Whether the host can resize the stream's own monitor.
+    var resizesDisplay: Bool { sl_supports_resize_display(handle) }
+
+    /// Gives the stream's own monitor a new size, its windows staying on it. The media is
+    /// configured again first; the old size comes back if the host couldn't give this one.
+    func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = CoreClient.take(sl_resize_display(handle, UInt32(size.0), UInt32(size.1), &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "The host could not resize its monitor.")
+        }
+        let format = try decodeViewer(ViewerFormat.self, json)
+        media?.installEpoch(sl_session_epoch(handle))
+        return format
+    }
+
+    private func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality, app: String?,
+                       size: (Int, Int)? = nil) throws -> ViewerFormat {
         precondition(self.media == nil)
         var error: UnsafeMutablePointer<CChar>?
         let mode = media.pictureMode
         let appJSON = try app.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) } ?? "null"
         self.media = media
+        let (width, height) = size ?? (mode.width, mode.height)
         let request = """
-        {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":\(app != nil)},
+        {"display":{"width":\(width),"height":\(height),"fps":\(mode.fps),"scale":1,"virtual_display":\(app != nil || size != nil)},
         "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":\(appJSON)}
         """
         let ctx = Unmanaged.passUnretained(media).toOpaque()

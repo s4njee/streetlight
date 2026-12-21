@@ -27,6 +27,8 @@ struct Sink {
 
 impl MediaSink for Sink {
     fn configure(&mut self, info: &StreamInfo) -> Result<()> {
+        // Again when the host's monitor follows this window to a new size: a fresh decoder for it.
+        self.decoder = None;
         self.codec = info.codec;
         self.audio_channels = info.audio_channels;
         Ok(())

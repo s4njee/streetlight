@@ -577,6 +577,12 @@ struct ViewerRoot: View {
                 }
                 .accessibilityIdentifier("motionMode")
             }
+            if model.canChooseOwnMonitor {
+                Button(model.ownMonitor ? "Show the host’s screens (restarts video)" : "Give the desktop a screen of its own (restarts video)") {
+                    model.selectOwnMonitor(!model.ownMonitor)
+                }
+                .accessibilityIdentifier("ownMonitor")
+            }
             if model.canChooseHEVC {
                 Button(model.codec == .h264 ? "Try HEVC (restarts video)" : "Use H.264 (restarts video)") {
                     model.selectCodec(model.codec == .h264 ? .hevc : .h264)

@@ -68,6 +68,25 @@ final class ViewerAddressTests: XCTestCase {
         motors.stop()
     }
 
+    func testOwnMonitorTakesTheScreensShapeWithinThePictureMode() {
+        let landscape = CGSize(width: 2388, height: 1668)
+        let portrait = CGSize(width: 1668, height: 2388)
+        guard let wide = ViewerPictureMode.standard.fit(landscape), let tall = ViewerPictureMode.standard.fit(portrait) else {
+            return XCTFail("a screen gets a monitor")
+        }
+        XCTAssertEqual(wide.0, 1030)
+        XCTAssertEqual(wide.1, 720)
+        XCTAssertEqual(tall.0, 720, "turned with the screen")
+        XCTAssertEqual(tall.1, 1030)
+        let smooth = ViewerPictureMode.highMotion.fit(landscape)
+        XCTAssertEqual(smooth?.0, 1546)
+        XCTAssertEqual(smooth?.1, 1080)
+        let small = ViewerPictureMode.highMotion.fit(CGSize(width: 1001, height: 601))
+        XCTAssertEqual(small?.0, 1000, "even pixels, never larger than the screen")
+        XCTAssertEqual(small?.1, 600)
+        XCTAssertNil(ViewerPictureMode.standard.fit(.zero))
+    }
+
     func testSurroundLayoutsDecodeIntoOneBufferPerSpeaker() {
         XCTAssertNil(SpeakerLayout.layout(4))
         XCTAssertNil(SpeakerLayout.Decoder(channels: 4))

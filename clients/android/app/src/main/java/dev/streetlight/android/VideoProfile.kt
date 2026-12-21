@@ -24,20 +24,37 @@ internal enum class VideoMode(val width: Int, val height: Int, val fps: Int, val
     SMOOTH(1920, 1080, 60, "1080p · 60 Hz");
 
     fun bitrate(base: Int) = if (this == SMOOTH) base * 3 / 2 else base
+
+    /**
+     * A monitor for the host in the shape of a picture [width] × [height] pixels, as large as this
+     * mode plays: turned with the screen, so a desktop of its own stays sharp (DESK-2).
+     */
+    fun fit(width: Int, height: Int): Pair<Int, Int>? {
+        if (width < 64 || height < 64) return null
+        val long = maxOf(width, height).toDouble()
+        val short = minOf(width, height).toDouble()
+        val scale = minOf(1.0, this.width / long, this.height / short)
+        val a = (long * scale).toInt() and 1.inv()
+        val b = (short * scale).toInt() and 1.inv()
+        return if (width >= height) a to b else b to a
+    }
 }
 
 internal data class VideoProfile(val mode: VideoMode, val codec: VideoCodec) {
     val label get() = "${codec.label} · ${mode.label}"
 
-    fun request(baseKbps: Int) = JSONObject()
-        .put("display", JSONObject().put("width", mode.width).put("height", mode.height)
-            .put("fps", mode.fps).put("scale", 1.0).put("virtual_display", false))
+    /** With [ownMonitor], the desktop on a monitor of its own of that size. */
+    fun request(baseKbps: Int, ownMonitor: Pair<Int, Int>? = null) = JSONObject()
+        .put("display", JSONObject().put("width", ownMonitor?.first ?: mode.width)
+            .put("height", ownMonitor?.second ?: mode.height)
+            .put("fps", mode.fps).put("scale", 1.0).put("virtual_display", ownMonitor != null))
         .put("codec", codec.wire).put("color", "Sdr709").put("bitrate_kbps", mode.bitrate(baseKbps))
         .put("fec_percent", 20).put("max_shard_bytes", 1200)
         .put("pace_mbps", if (mode == VideoMode.SMOOTH) 70 else 40).put("app", JSONObject.NULL)
 
     fun accepts(info: VideoSpec): Boolean =
-        info.codec == codec && info.width <= mode.width && info.height <= mode.height && info.fps <= mode.fps
+        info.codec == codec && maxOf(info.width, info.height) <= mode.width &&
+            minOf(info.width, info.height) <= mode.height && info.fps <= mode.fps
 
     companion object {
         fun candidates(supported: Set<VideoProfile>, mode: VideoMode, preferHevc: Boolean): List<VideoProfile> {

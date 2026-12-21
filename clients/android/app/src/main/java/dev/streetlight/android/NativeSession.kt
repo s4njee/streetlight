@@ -35,6 +35,7 @@ internal object RustBindings {
     external fun chat(handle: Long, generation: Long, after: Long, text: String?): String
     external fun refresh(handle: Long, generation: Long): Boolean
     external fun stop(handle: Long, generation: Long)
+    external fun resize(handle: Long, generation: Long, width: Int, height: Int): String
     external fun close(handle: Long)
     external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
     external fun padFeedback(handle: Long, generation: Long): String
@@ -64,6 +65,13 @@ internal class NativeSession {
         }
         info
     }
+
+    /**
+     * Gives stream [thisGeneration]'s own monitor a new size, its windows staying on it. The same
+     * generation goes on, at the size the host could give: the old one if not this.
+     */
+    suspend fun resize(thisGeneration: Long, width: Int, height: Int): JSONObject =
+        operation { JSONObject(RustBindings.resize(it, thisGeneration, width, height)) }
 
     suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
     suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }

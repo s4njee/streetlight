@@ -81,8 +81,14 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
         addView(picture)
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        model.pictureResized(w, h)
+    }
+
     fun sync(next: VideoSpec = spec) {
-        if (next.generation != spec.generation) {
+        // A new stream, or the same one on a resized monitor (DESK-2)
+        if (next.generation != spec.generation || next.width != spec.width || next.height != spec.height) {
             val resized = next.width != spec.width || next.height != spec.height
             spec = next
             geometry = RemoteGeometry(next.width, next.height).apply {

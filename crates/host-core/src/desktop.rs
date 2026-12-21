@@ -55,6 +55,13 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String>;
     /// Replace the encoded video while keeping the selected source. A failed size request
     /// may restore the old size at the new epoch and return false.
+    /// Whether [`Self::resize_display`] can give a stream's own monitor a new size (DESK-2).
+    fn resizes_displays(&self) -> bool { false }
+    /// Gives stream `old_epoch`'s own monitor `format`'s size, keeping its windows, and goes on
+    /// as `epoch`. Like [`Self::resize_play_video`], false when it went back to `previous`.
+    fn resize_display(&self, _old_epoch: u64, _epoch: u64, _format: &StreamFormat, _previous: &StreamFormat) -> Result<bool, String> {
+        Err("this host can't resize its displays".into())
+    }
     fn resize_play_video(&self, old_epoch: u64, epoch: u64, format: &StreamFormat, previous: &StreamFormat) -> Result<bool, String> {
         self.stop(old_epoch);
         match self.start(epoch, format) {
@@ -552,6 +559,7 @@ impl Host for State {
         if self.platform.accepts_gamepads() && self.platform.presents_dualsense() { extensions.push(streetlight_proto::control::PAD_DUALSENSE); }
         let virtual_display = self.platform.virtual_display_limit().is_some();
         if virtual_display { extensions.push(MATCH_DISPLAY_LAYOUT); }
+        if virtual_display && self.platform.resizes_displays() { extensions.push(streetlight_proto::control::RESIZE_DISPLAY); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
@@ -819,61 +827,29 @@ impl Host for State {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(self.config.live_video_quality && !self.closed.load(Ordering::Acquire), "play video resize is unavailable");
         ensure!(width >= 64 && height >= 64, "invalid play video size");
-        let (keys, previous, format) = {
-            let mut session = self.session.lock().unwrap();
-            let active = session.as_mut().filter(|s| s.owner == owner && s.epoch == old_epoch && s.ready)
-                .context("desktop session changed")?;
-            let video = active.video.as_ref().filter(|video| video.play_quality)
-                .context("play video adaptation is not active")?;
+        self.restart_video(owner, old_epoch, peer, false, |video| {
+            ensure!(video.play_quality, "play video adaptation is not active");
             let (native_width, native_height) = video.native_size;
             let (width, height) = fit(native_width, native_height, width.min(native_width), height.min(native_height));
-            if (width, height) == (video.format.width, video.format.height) {
-                return Ok(self.stream_info(&video.format, &video.keys));
-            }
-            let previous = video.format.clone();
-            let format = StreamFormat { width, height, ..previous.clone() };
-            let keys = video.keys.rekey();
-            active.ready = false;
-            (keys, previous, format)
-        };
-        let epoch = u64::from_le_bytes(keys.token[..8].try_into().unwrap()).max(1);
-        self.media.begin(keys.clone(), peer.ip());
-        self.force_idr.store(true, Ordering::Release);
-        self.epoch.store(epoch, Ordering::Release);
-        if let Some(audio) = self.audio.lock().unwrap().as_mut() {
-            audio.pending.clear();
-            audio.next_us = 0;
-        }
-        let result = self.platform.resize_play_video(old_epoch, epoch, &format, &previous);
-        let info = {
-            let mut session = self.session.lock().unwrap();
-            let active = session.as_mut().unwrap();
-            active.epoch = epoch;
-            active.scoped = true;
-            let video = active.video.as_mut().unwrap();
-            video.keys = keys;
-            match result {
-                Ok(changed) => {
-                    if changed { video.format = format; }
-                    let info = self.stream_info(&video.format, &video.keys);
-                    active.ready = true;
-                    Ok(info)
-                }
-                Err(error) => Err(error),
-            }
-        };
-        self.platform.session_ended(old_epoch, SessionEnd::Replaced);
-        match info {
-            Ok(info) => {
-                self.platform.session_ready(epoch, peer);
-                self.pairing.notify();
-                Ok(info)
-            }
-            Err(error) => {
-                self.stop_locked(Some(owner), SessionEnd::Replaced);
-                bail!("{error}");
-            }
-        }
+            Ok(((width, height) != (video.format.width, video.format.height))
+                .then(|| StreamFormat { width, height, ..video.format.clone() }))
+        }, |old, new, format, previous| self.platform.resize_play_video(old, new, format, previous))
+    }
+    fn resize_display(&self, owner: u64, old_epoch: u64, width: u32, height: u32, peer: SocketAddr) -> Result<StreamInfo> {
+        let _gate = self.lifecycle.lock().unwrap();
+        ensure!(self.platform.resizes_displays() && !self.closed.load(Ordering::Acquire), "this host can't resize its displays");
+        let limits = self.platform.virtual_display_limit().context("this host can't resize its displays")?;
+        let (width, height) = (width & !1, height & !1);
+        ensure!(width >= 64 && height >= 64 && width <= limits.0 && height <= limits.1, "a display of {width}x{height} can't be made");
+        self.restart_video(owner, old_epoch, peer, true, |video| {
+            let layout = video.format.layout.as_ref().filter(|layout| layout.monitors.len() == 1 && !video.play_quality)
+                .context("only a stream on one monitor of its own can be resized")?;
+            if (width, height) == (video.format.width, video.format.height) { return Ok(None); }
+            let monitor = VirtualMonitor { pixel_width: width, pixel_height: height, ..layout.monitors[0] };
+            let layout = DisplayLayout { monitors: vec![monitor] };
+            ensure!(layout.frame_size() == Some((width, height)), "a display of {width}x{height} can't be made");
+            Ok(Some(StreamFormat { width, height, layout: Some(layout), ..video.format.clone() }))
+        }, |old, new, format, previous| self.platform.resize_display(old, new, format, previous))
     }
     fn feedback(&self, id: u64, fb: Feedback) {
         let mut session = self.session.lock().unwrap();
@@ -936,6 +912,71 @@ async fn cursor_task(state: Arc<State>, conn: quinn::Connection, owner: u64) {
 }
 
 impl State {
+    /// Goes on with stream `old_epoch` under new keys in the format `change` gives (`None`: no
+    /// change). `restart` makes the video anew in it and may fall back to the old one (false).
+    /// With `native`, the new size is also the one play video adapts down from.
+    #[allow(clippy::too_many_arguments)]
+    fn restart_video(
+        &self, owner: u64, old_epoch: u64, peer: SocketAddr, native: bool,
+        change: impl FnOnce(&VideoSession) -> Result<Option<StreamFormat>>,
+        restart: impl FnOnce(u64, u64, &StreamFormat, &StreamFormat) -> Result<bool, String>,
+    ) -> Result<StreamInfo> {
+        let (keys, previous, format) = {
+            let mut session = self.session.lock().unwrap();
+            let active = session.as_mut().filter(|s| s.owner == owner && s.epoch == old_epoch && s.ready)
+                .context("desktop session changed")?;
+            let video = active.video.as_ref().context("this stream has no video")?;
+            let Some(format) = change(video)? else {
+                return Ok(self.stream_info(&video.format, &video.keys));
+            };
+            let previous = video.format.clone();
+            let keys = video.keys.rekey();
+            active.ready = false;
+            (keys, previous, format)
+        };
+        let epoch = u64::from_le_bytes(keys.token[..8].try_into().unwrap()).max(1);
+        self.media.begin(keys.clone(), peer.ip());
+        self.force_idr.store(true, Ordering::Release);
+        self.epoch.store(epoch, Ordering::Release);
+        if let Some(audio) = self.audio.lock().unwrap().as_mut() {
+            audio.pending.clear();
+            audio.next_us = 0;
+        }
+        let result = restart(old_epoch, epoch, &format, &previous);
+        let info = {
+            let mut session = self.session.lock().unwrap();
+            let active = session.as_mut().unwrap();
+            active.epoch = epoch;
+            active.scoped = true;
+            let video = active.video.as_mut().unwrap();
+            video.keys = keys;
+            match result {
+                Ok(changed) => {
+                    if changed {
+                        if native { video.native_size = (format.width, format.height); }
+                        video.format = format;
+                    }
+                    let info = self.stream_info(&video.format, &video.keys);
+                    active.ready = true;
+                    Ok(info)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        self.platform.session_ended(old_epoch, SessionEnd::Replaced);
+        match info {
+            Ok(info) => {
+                self.platform.session_ready(epoch, peer);
+                self.pairing.notify();
+                Ok(info)
+            }
+            Err(error) => {
+                self.stop_locked(Some(owner), SessionEnd::Replaced);
+                bail!("{error}");
+            }
+        }
+    }
+
     fn input_only_access(&self, fingerprint: &str) -> Option<Permissions> {
         if self.closed.load(Ordering::Acquire) || !self.control_enabled.load(Ordering::Acquire) {
             return None;

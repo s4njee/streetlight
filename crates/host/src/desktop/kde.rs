@@ -97,11 +97,35 @@ struct KeptDesk {
 impl DeskPlace {
     /// Whether a stream in `format` is this place's viewer coming back to the same monitors.
     fn fits(&self, format: &StreamFormat) -> bool {
+        self.same_viewer(format) && format.layout.as_ref() == Some(&self.layout)
+    }
+
+    /// Whether a stream in `format` is this place's viewer coming back to its one monitor at
+    /// another size, as a turned tablet would: the monitor can be resized for it (DESK-2).
+    fn fits_resized(&self, format: &StreamFormat) -> bool {
+        let one = |layout: &DisplayLayout| match layout.monitors[..] { [monitor] => Some(monitor.scale_120), _ => None };
+        self.same_viewer(format)
+            && one(&self.layout).is_some()
+            && format.layout.as_ref().and_then(one) == one(&self.layout)
+    }
+
+    fn same_viewer(&self, format: &StreamFormat) -> bool {
         !self.viewer.is_empty()
             && self.viewer == format.viewer
-            && format.layout.as_ref() == Some(&self.layout)
             && format.curtain == self.curtain_mode
             && format.fps == self.fps
+    }
+}
+
+impl KeptDesk {
+    /// Gives the one monitor `format`'s size, windows and all (DESK-2).
+    fn reshape(&mut self, format: &StreamFormat) -> Result<()> {
+        let id = self.target.name.clone();
+        self.outputs.set_mode(&id, (format.width, format.height), format.fps)?;
+        self.target.map = Some(layout::query(&id)?.context("the stream's monitor is gone")?);
+        self.place.layout = format.layout.clone().context("no layout")?;
+        self.place.size = (format.width, format.height);
+        Ok(())
     }
 }
 
@@ -661,7 +685,6 @@ impl Kde {
                 curtain,
             )
         } else if let Some(desk) = kept {
-            tracing::info!(monitors = desk.place.layout.monitors.len(), "the viewer is back: its kept monitors and windows");
             let KeptDesk { place, target, curtain, outputs, .. } = desk;
             let target = OutputTarget { generation: epoch, ..target };
             let (source, size) = (place.source.clone(), place.size);
@@ -929,8 +952,17 @@ impl Kde {
         self.release_input();
         drop(previous);
         // Monitors kept for a viewer that dropped out: back to it, or gone before new ones come.
-        let kept = self.kept_desk.lock().unwrap().take()
-            .filter(|desk| game.is_none() && desk.place.fits(format));
+        let mut kept = self.kept_desk.lock().unwrap().take()
+            .filter(|desk| game.is_none() && (desk.place.fits(format) || desk.place.fits_resized(format)));
+        if let Some(desk) = &mut kept && !desk.place.fits(format)
+            && let Err(error) = desk.reshape(format)
+        {
+            tracing::warn!("the kept monitor could not take the viewer's new size: {error:#}");
+            kept = None;
+        }
+        if let Some(desk) = &kept {
+            tracing::info!(monitors = desk.place.layout.monitors.len(), "the viewer is back: its kept monitors and windows");
+        }
         let session = self
             .start_session(epoch, format, game, kept)
             .map_err(|e| format!("{e:#}"))?;
@@ -939,6 +971,47 @@ impl Kde {
         *self.input.lock().unwrap().target.lock().unwrap() = session.target.clone();
         *self.session.lock().unwrap() = Some(session);
         Ok(())
+    }
+
+    /// Gives stream `old_epoch`'s own monitor `format`'s size and goes on as `epoch` on the same
+    /// monitor, so its windows stay where they are (DESK-2). If KWin refuses the size, the stream
+    /// goes on at `previous` (false).
+    fn resize(&self, old_epoch: u64, epoch: u64, format: &StreamFormat, previous: &StreamFormat) -> Result<bool, String> {
+        let session = self.session.lock().unwrap().take_if(|s| s.epoch == old_epoch);
+        let mut session = session.ok_or("the stream ended")?;
+        let place = session.desk.take()
+            .filter(|place| place.layout.monitors.len() == 1 && session.game.is_none() && session.app.is_none());
+        let Some(place) = place else {
+            return Err("only a desktop on a monitor of its own can be resized".into());
+        };
+        // The controls thread holds the curtain too: stop it first.
+        session.running.store(false, Ordering::Relaxed);
+        if let Some(thread) = session.controls.take() {
+            let _ = thread.join();
+        }
+        let mut desk = KeptDesk {
+            place,
+            target: session.target.clone(),
+            curtain: session.curtain.take(),
+            outputs: std::mem::take(&mut session.virtual_outputs),
+            generation: 0,
+        };
+        drop(session);
+        self.release_input();
+        let (format, changed) = match desk.reshape(format) {
+            Ok(()) => (format, true),
+            Err(error) => {
+                tracing::warn!(width = format.width, height = format.height, "KWin did not resize the stream's monitor: {error:#}");
+                desk.reshape(previous)
+                    .map_err(|e| format!("the stream's monitor could not be resized ({error:#}), nor put back ({e:#})"))?;
+                (previous, false)
+            }
+        };
+        let session = self.start_session(epoch, format, None, Some(desk)).map_err(|e| format!("{e:#}"))?;
+        tracing::info!(epoch, width = format.width, height = format.height, "the stream's monitor resized");
+        *self.input.lock().unwrap().target.lock().unwrap() = session.target.clone();
+        *self.session.lock().unwrap() = Some(session);
+        Ok(changed)
     }
 
     /// The KWin virtual output the current stream created, without KWin's `Virtual-` prefix, as
@@ -1217,14 +1290,53 @@ fn virtual_capture(
         generation: epoch,
         ..Default::default()
     };
-    Ok((source, target, capture_size, VirtualMonitors { _refresh: refresh, _outputs: outputs }, curtain))
+    let native = expected.iter().zip(&requested.monitors)
+        .map(|((id, ..), monitor)| (id.clone(), (monitor.pixel_width, monitor.pixel_height)))
+        .collect();
+    Ok((source, target, capture_size, VirtualMonitors { refresh, native, _outputs: outputs }, curtain))
 }
 
 /// The virtual monitors a stream made. The custom modes go first, while the monitors still exist.
 #[derive(Default)]
 struct VirtualMonitors {
-    _refresh: RefreshModes,
+    refresh: RefreshModes,
+    /// Each monitor's id and the size it was made at, its one mode that isn't custom.
+    native: Vec<(String, (u32, u32))>,
     _outputs: Vec<ScreencastHandle>,
+}
+
+impl VirtualMonitors {
+    /// Gives monitor `id` the mode `size` at `fps` (at least 60): its own mode if it was made at
+    /// that size, a custom one if not. Any other custom mode goes, so they don't pile up in
+    /// KWin's saved settings as a viewer's window is resized.
+    fn set_mode(&mut self, id: &str, (w, h): (u32, u32), fps: u32) -> Result<()> {
+        let &(_, native) = self.native.iter().find(|(n, _)| n == id).context("not a monitor of this stream")?;
+        if !self.refresh.0.iter().any(|(n, ..)| n == id) {
+            self.refresh.0.push((id.to_owned(), native.0, native.1));
+        }
+        let fps = fps.max(60);
+        let own = (w, h) == native && fps == 60;
+        if !own && !listed_custom_modes(id).contains(&(w, h)) {
+            kscreen_doctor(&[format!("output.{id}.addCustomMode.{w}.{h}.{}.reduced", fps * 1000)])?;
+        }
+        kscreen_doctor(&[format!("output.{id}.mode.{w}x{h}@{fps}")])?;
+        // From the last, so the indices before it hold. Keeps one custom mode of this size.
+        let modes = listed_custom_modes(id);
+        let keep = if own { None } else { modes.iter().rposition(|&mode| mode == (w, h)) };
+        for index in (0..modes.len()).rev().filter(|&index| Some(index) != keep) {
+            if let Err(error) = kscreen_doctor(&[format!("output.{id}.removeCustomMode.{index}")]) {
+                tracing::warn!(id, "could not remove a custom mode: {error:#}");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if layout::inventory()?.displays.iter().any(|d| d.id == id && (d.pixel_width, d.pixel_height) == (w, h)) {
+                return Ok(());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "KWin did not give {id} the size {w}x{h}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// Custom modes this stream added, removed when it ends. KWin keeps one saved entry for all its
@@ -1260,14 +1372,24 @@ fn reset_modes(id: &str, w: u32, h: u32, count: usize) {
 
 /// How many custom modes KWin has on an output, from `kscreen-doctor -o`.
 fn custom_modes(id: &str) -> usize {
-    let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() else { return 0 };
-    count_custom_modes(&String::from_utf8_lossy(&out.stdout), id)
+    listed_custom_modes(id).len()
 }
 
+/// The sizes of an output's custom modes, in KWin's order, from `kscreen-doctor -o`.
+fn listed_custom_modes(id: &str) -> Vec<(u32, u32)> {
+    let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() else { return Vec::new() };
+    list_custom_modes(&String::from_utf8_lossy(&out.stdout), id)
+}
+
+#[cfg(test)]
 fn count_custom_modes(listing: &str, id: &str) -> usize {
+    list_custom_modes(listing, id).len()
+}
+
+fn list_custom_modes(listing: &str, id: &str) -> Vec<(u32, u32)> {
     let mut output = false;
     let mut listed = false;
-    let mut count = 0;
+    let mut modes = Vec::new();
     for line in listing.lines() {
         let line = strip_ansi(line);
         let text = line.trim();
@@ -1278,12 +1400,15 @@ fn count_custom_modes(listing: &str, id: &str) -> usize {
             listed = true;
         } else if output && listed {
             match text.split_once(':') {
-                Some((index, _)) if index.parse::<u32>().is_ok() => count += 1,
+                Some((index, mode)) if index.parse::<u32>().is_ok() => {
+                    let size = mode.trim().split('@').next().and_then(|size| size.split_once('x'));
+                    modes.push(size.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or_default());
+                }
                 _ => listed = false,
             }
         }
     }
-    count
+    modes
 }
 
 fn strip_ansi(line: &str) -> String {
@@ -1551,6 +1676,14 @@ impl DesktopPlatform for Kde {
         VideoPipeline::supports_h264_444()
     }
 
+    fn resizes_displays(&self) -> bool {
+        self.window.is_none() && self.can_arrange
+    }
+
+    fn resize_display(&self, old_epoch: u64, epoch: u64, format: &StreamFormat, previous: &StreamFormat) -> Result<bool, String> {
+        self.resize(old_epoch, epoch, format, previous)
+    }
+
     fn virtual_display_limit(&self) -> Option<(u32, u32)> {
         self.window
             .is_none()
@@ -1594,7 +1727,12 @@ mod tests {
         assert!(!place.fits(&StreamFormat { viewer: String::new(), ..format.clone() }), "an unknown viewer");
         let mut resized = layout.clone();
         resized.monitors[0].pixel_width = 1920;
-        assert!(!place.fits(&StreamFormat { layout: Some(resized), ..format.clone() }), "another size");
+        assert!(!place.fits(&StreamFormat { layout: Some(resized.clone()), ..format.clone() }), "another size");
+        assert!(place.fits_resized(&StreamFormat { layout: Some(resized.clone()), ..format.clone() }), "another size: resized for it");
+        resized.monitors[0].scale_120 = 120;
+        assert!(!place.fits_resized(&StreamFormat { layout: Some(resized), ..format.clone() }), "another scale");
+        assert!(!place.fits_resized(&StreamFormat { viewer: "another".into(), ..format.clone() }), "another viewer, any size");
+        assert!(!place.fits_resized(&StreamFormat { fps: 120, ..format.clone() }), "another refresh rate, any size");
         assert!(!place.fits(&StreamFormat { layout: None, ..format.clone() }), "mirroring");
         assert!(!place.fits(&StreamFormat { curtain: Some(CurtainMode { local_input: false }), ..format.clone() }), "a curtain now");
         assert!(!place.fits(&StreamFormat { fps: 120, ..format.clone() }), "another refresh rate");
@@ -1604,9 +1742,10 @@ mod tests {
     #[test]
     fn counts_one_monitors_custom_modes() {
         let listing = "Output: 1 Virtual-streetlight-a-0 f5e3\n\tenabled\n\tModes:  1:2560x1440@60.00*!  2:2560x1440@119.88 \n\
-            \tCustom modes:\n\t\t0: 2560x1440@119.88\n\t\t1: 2560x1440@143.91\n\tGeometry: 5632,0 2560x1440\n\
+            \tCustom modes:\n\t\t0: 2560x1440@119.88\n\t\t1: 1600x900@59.83\n\tGeometry: 5632,0 2560x1440\n\
             Output: 2 \u{1b}[01;32mVirtual-streetlight-b-0\u{1b}[0m f5e4\n\tCustom modes: None\n\tGeometry: 0,0 1280x720\n";
         assert_eq!(count_custom_modes(listing, "Virtual-streetlight-a-0"), 2);
+        assert_eq!(list_custom_modes(listing, "Virtual-streetlight-a-0"), [(2560, 1440), (1600, 900)]);
         assert_eq!(count_custom_modes(listing, "Virtual-streetlight-b-0"), 0);
         assert_eq!(count_custom_modes(listing, "DP-3"), 0);
     }

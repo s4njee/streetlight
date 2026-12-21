@@ -32,6 +32,7 @@ struct ViewerSurface: UIViewRepresentable {
     func updateUIView(_ viewport: ViewerViewport, context: Context) {
         viewport.setPicture(pixels: CGSize(width: format?.width ?? 1280, height: format?.height ?? 720), zoom: zoom)
         viewport.setControl(model)
+        viewport.onPixels = { [weak model] pixels in model?.viewResized(pixels) }
     }
 }
 
@@ -264,9 +265,19 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         }
     }
 
+    /// The viewport's size in pixels whenever it changes
+    var onPixels: ((CGSize) -> Void)?
+    private var reportedPixels: CGSize?
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? max(1, traitCollection.displayScale)
+        let room = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        if room != reportedPixels, room.width > 0, room.height > 0 {
+            reportedPixels = room
+            // After this layout pass, not inside a SwiftUI update.
+            DispatchQueue.main.async { [weak self] in self?.onPixels?(room) }
+        }
         let resized = bounds.size != laidOutBounds || pixels != laidOutPixels || laidOutScale != scale
         if resized {
             let fit = ViewerViewportGeometry.fit(pixels, in: bounds.size)

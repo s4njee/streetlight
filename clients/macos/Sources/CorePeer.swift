@@ -195,6 +195,19 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
 
     var sessionEpoch: UInt64 { sl_session_epoch(handle) }
 
+    /// Whether the host can give this stream's own monitor a new size.
+    var resizesDisplay: Bool { sl_supports_resize_display(handle) }
+
+    /// Gives the stream's own monitor a new size in pixels, its windows staying on it. The media's
+    /// `configure` runs again first. The old size comes back if the host couldn't give this one.
+    func resizeDisplay(width: Int, height: Int) throws -> StreamInfo {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let info = Self.take(sl_resize_display(handle, UInt32(width), UInt32(height), &err)) else {
+            throw ViewerError(Self.take(err) ?? "The host could not resize its monitor.")
+        }
+        return try Self.decode(StreamInfo.self, info)
+    }
+
     func close() { sl_cancel(handle) }
     func stop() { sl_stop(handle) }
     func setBitrate(_ kbps: UInt32) { sl_set_bitrate(handle, kbps) }

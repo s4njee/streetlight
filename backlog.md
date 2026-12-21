@@ -190,10 +190,13 @@ already moves with QUIC and the media probes. `scripts/reconnect-desk.sh` checks
 outage live. *Left:* streams with an app on their monitor aren't kept; a real Wi-Fi to cellular
 move needs a host reachable from both (REACH).
 
-**DESK-2 · Resize the desktop with the window (M).** A new size currently needs a new
-stream. The resize message exists in the shared core.
-*Done when:* resizing the viewer or rotating a tablet gives a sharp picture without
-reconnecting. Physical monitors never change.
+**DESK-2 · Resize the desktop with the window (M). Done 2026-12-21.** `ResizeDisplay` (extension
+23) gives a stream's own KDE monitor a new size in place, windows and all, with one custom
+mode at most. The Linux and Mac viewers follow their window when asked for "this display's"
+or "Fit this window" size. The iPad and Android viewers get "a screen of its own" that turns
+with the device. A viewer back from a dropout at another size gets its kept monitor resized.
+`scripts/resize-desk.sh` checks it live. *Left:* the iPad and Android resizes are built but
+untested on a device; layouts of several monitors and app streams keep their size.
 
 **DESK-3 · Images and formatted text on the clipboard (M).** Implemented in the shared
 protocol. Add it to the KDE host and each viewer.

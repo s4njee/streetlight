@@ -131,6 +131,13 @@ final class ViewerModel: ObservableObject {
     /// The app the next start asks for. A reconnect clears it: it never relaunches a remote command.
     private var wantedApp: String?
     private var hasAppSessions = false
+    /// The host can give the desktop a monitor of its own that turns with this screen (DESK-2).
+    private var hasResizableMonitor = false
+    @Published private(set) var ownMonitor = false
+    var canChooseOwnMonitor: Bool { hasResizableMonitor }
+    /// The picture's room on screen in pixels, and the resize waiting for it to hold
+    private var screenPixels: CGSize?
+    private var resizeJob: DispatchWorkItem?
     private weak var appsLoaded: ViewerAttempt?
     private var hostAllowsHEVC = false
     private var hostAllowsHighMotion = false
@@ -298,6 +305,8 @@ final class ViewerModel: ObservableObject {
         hasClipboard = welcome.capabilities?.textClipboard == true
         hasChat = welcome.capabilities?.sessionChat == true
         hasAppSessions = welcome.capabilities?.appSessions == true
+        hasResizableMonitor = welcome.capabilities?.resizableMonitor == true
+        if !hasResizableMonitor { ownMonitor = false }
         hasFiles = welcome.capabilities?.fileExchange == true
         if !hasTouch { inputMode = .trackpad }
         else if !hasKeyboardMouse { inputMode = .directTouch }
@@ -354,6 +363,7 @@ final class ViewerModel: ObservableObject {
         let wanted = requested ?? displayTarget
         let quality = quality
         let wantedApp = wantedApp
+        let fit = ownMonitor ? screenPixels.flatMap(pictureMode.fit) : nil
         // Back after a dropout: into the same game if the host kept it, never relaunching one.
         let resume = wantedApp == nil && hasAppSessions ? recovery?.app : nil
         work.async { [weak self] in
@@ -366,6 +376,10 @@ final class ViewerModel: ObservableObject {
                 if let resume, ((try? peer.appSession(quit: nil)) ?? nil)?.resumes(resume) == true { app = resume }
                 if let app {
                     let format = try peer.start(media, app: app, quality: quality)
+                    return (format, RemoteDisplayList?.none, RemoteDisplayTarget?.none, false)
+                }
+                if let fit {
+                    let format = try peer.start(media, ownMonitor: fit, quality: quality)
                     return (format, RemoteDisplayList?.none, RemoteDisplayTarget?.none, false)
                 }
                 let displays = hasDisplaySelection ? try peer.displays() : nil
@@ -495,6 +509,42 @@ final class ViewerModel: ObservableObject {
             motionNotice = nil
         }
         start(current, replacing: true)
+    }
+
+    /// The desktop on a monitor of its own, in this screen's shape, or the host's own screens.
+    func selectOwnMonitor(_ on: Bool) {
+        guard phase == .viewing, on != ownMonitor, !on || canChooseOwnMonitor, let current else { return }
+        ownMonitor = on
+        start(current, replacing: true)
+    }
+
+    /// The picture's room on screen, in pixels, as it lays out. A desktop on a monitor of its own
+    /// gets that shape once it has held for a moment: turning the iPad turns the monitor, windows
+    /// and all.
+    func viewResized(_ pixels: CGSize) {
+        screenPixels = pixels
+        resizeJob?.cancel()
+        guard ownMonitor, phase == .viewing, runningApp == nil, let format, let media, let attempt = current,
+              let size = media.pictureMode.fit(pixels), size != (format.width, format.height) else { return }
+        let job = DispatchWorkItem { [weak self] in
+            guard let self, self.current === attempt, self.media === media, self.phase == .viewing,
+                  let peer = attempt.peer, peer.resizesDisplay else { return }
+            self.work.async { [weak self] in
+                let result = Result { try peer.resizeDisplay(size) }
+                DispatchQueue.main.async {
+                    guard let self, self.current === attempt, self.media === media else { return }
+                    switch result {
+                    case let .success(format):
+                        self.format = format
+                        self.log.info("The host's monitor turned to \(format.width)x\(format.height)")
+                    case let .failure(error):
+                        self.log.info("The host's monitor can't turn with the screen: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+        resizeJob = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: job)
     }
 
     func selectPictureMode(_ requested: ViewerPictureMode) {
