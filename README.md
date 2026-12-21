@@ -47,6 +47,9 @@ Streetlight does it the other way round:
 - **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
 - **Real input devices.** Keyboard, mouse, touch and controllers arrive as Linux devices, so Steam sees a gamepad.
   A DualSense on the Linux viewer arrives as a DualSense, with its gyro, touchpad, light bar and battery.
+- **The mouse follows the game.** When a game on a KDE host hides the pointer to take the mouse, the Linux viewer
+  locks its own and sends raw motion, and lets go where the host's pointer reappears. Games in gamescope get a
+  pointer drawn by the viewer.
 - **Native viewers.** SwiftUI on Apple devices, Compose on Android and GTK on Linux, around one shared Rust core.
 
 **When to use something else.** [Sunshine](https://github.com/LizardByte/Sunshine) with
@@ -202,7 +205,7 @@ streetlight-client 192.168.1.20 --codec auto           # the best codec that bot
 | Keys | |
 |---|---|
 | **F11** | Full screen |
-| **Ctrl+Alt+Shift+M** | Lock the mouse to the stream, for games |
+| **Ctrl+Alt+Shift+M** | Lock the mouse to the stream, for games, or let go of a lock a game took |
 | **Ctrl+Alt+Shift+V** | The stream menu |
 | **Ctrl+Alt+Shift+C** | Clipboard and chat, over the stream |
 | **Ctrl+Alt+Shift+Q** | Leave |
@@ -300,6 +303,7 @@ scripts/game-resume.sh                                  # games kept after their
 scripts/viewer-games.sh                                 # the Linux viewer back in its game after a dropout
 scripts/high-refresh.sh                                 # 1440p at 120, 144 and 165 fps; SOAK=1800 for 30 minutes
 scripts/dualsense.sh                                    # a viewer's DualSense, read by SDL as Steam Input reads it
+scripts/gamescope-pointer.sh                            # the pointer the viewer draws over a gamescope game
 ```
 
 > [!CAUTION]

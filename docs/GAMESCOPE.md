@@ -131,8 +131,9 @@ the wrapper against a fake host and a fake gamescope. Not yet checked with real 
 Measure host encode time and the GPU load against G1's RGB path at 4K60
 and 1440p120 (TESTING.md).
 
-**G5 — Cursor (S).** The client-drawn pointer from injected absolute
-positions (section 1), and hidden after 3 s without mouse input.
+**G5 — Cursor (S). Done 2026-12-21 (GAME-7).** The client-drawn pointer from injected absolute
+positions (section 1), and hidden after 3 s without mouse input. `scripts/gamescope-pointer.sh`
+checks it.
 
 ## 5. Risks and open questions
 

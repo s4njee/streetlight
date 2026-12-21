@@ -147,8 +147,12 @@ both. *Left:* try each with real controllers; Android's touchpad.
 **GAME-6 · On-screen controls for touch (M).** Virtual sticks and buttons with editable
 layouts saved per game, plus gyro aiming from the phone.
 
-**GAME-7 · Automatic mouse capture (M).** Detect when a game grabs the pointer and lock it
-on the viewer. Also draw the missing pointer in gamescope (G5). Same as WIN-505.
+**GAME-7 · Automatic mouse capture (M). Built 2026-12-21; the gamescope half tested live.** A game
+on a KDE host that hides the pointer now locks the Linux viewer's pointer, which sends relative
+motion until the pointer reappears. The host reads this from KWin's cursor metadata, which it used
+to drop for a hidden pointer. Games in gamescope get a viewer-drawn pointer (gamescope G5).
+Same as WIN-505. *Left:* a real mouse-look game on KWin with the Linux viewer; the Mac, iPad and
+Android viewers draw no pointer of their own yet, so they can't tell a game took the mouse.
 
 **GAME-8 · Frame pacing choices (M).** Offer **Lowest latency** and **Smoothest**, and use
 variable refresh on viewers that support it.

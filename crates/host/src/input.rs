@@ -39,6 +39,73 @@ pub struct GamescopeInput {
     pub ei_socket: Option<PathBuf>,
     /// The app's size in pixels, which absolute positions are in
     pub app_size: (u32, u32),
+    /// The pointer viewers draw, as gamescope paints none into its picture
+    pub pointer: SharedPointer,
+}
+
+/// The pointer a gamescope stream lacks (gamescope G5): gamescope paints none into the picture it
+/// shares, so viewers draw one where they last put it, and hide it after a while without the mouse.
+#[derive(Debug, Default)]
+pub struct DrawnPointer {
+    /// The last absolute position sent, until relative motion moves it somewhere unknown
+    at: Option<(u16, u16)>,
+    last_input: Option<Instant>,
+}
+
+pub type SharedPointer = Arc<Mutex<DrawnPointer>>;
+
+/// The pointer viewers draw over a gamescope stream, from where they last put it (G5).
+pub struct DrawnCursor {
+    size: (u32, u32),
+    snapshot: streetlight_proto::cursor::Snapshot,
+}
+
+impl DrawnCursor {
+    pub fn new(size: (u32, u32)) -> Self {
+        let snapshot = streetlight_proto::cursor::Snapshot {
+            bitmap: Some(Arc::new(streetlight_proto::cursor::Bitmap { id: 1, ..crate::capture::cursor::arrow() })),
+            position: streetlight_proto::cursor::Position {
+                shape_id: 1, x: -1, y: -1, source_width: size.0, source_height: size.1, ..Default::default()
+            },
+            blank: false,
+        };
+        Self { size, snapshot }
+    }
+
+    /// The snapshot for now, with a new serial when the pointer moved, appeared or went.
+    pub fn follow(&mut self, pointer: &DrawnPointer, now: Instant) -> streetlight_proto::cursor::Snapshot {
+        // Hidden at -1, -1, which viewers don't take as a game hiding it.
+        let (x, y) = pointer.position(self.size, now).unwrap_or((-1, -1));
+        let p = &mut self.snapshot.position;
+        if (p.x, p.y) != (x, y) {
+            (p.x, p.y, p.visible) = (x, y, x >= 0);
+            p.serial = p.serial.wrapping_add(1);
+        }
+        self.snapshot.clone()
+    }
+}
+
+impl DrawnPointer {
+    /// How long the pointer stays drawn after the last mouse input
+    pub const LINGER: Duration = Duration::from_secs(3);
+
+    fn record(&mut self, event: &InputEvent, now: Instant) {
+        match *event {
+            InputEvent::MouseAbs { x, y } => { self.at = Some((x, y)); self.last_input = Some(now); }
+            // The game moves its own pointer, or none, from relative motion.
+            InputEvent::MouseMove { .. } => self.at = None,
+            InputEvent::MouseButton { .. } | InputEvent::Scroll { .. } => self.last_input = Some(now),
+            _ => {}
+        }
+    }
+
+    /// Where viewers draw it on a picture of `size`, or None while it is hidden.
+    pub fn position(&self, size: (u32, u32), now: Instant) -> Option<(i32, i32)> {
+        let (x, y) = self.at?;
+        if self.last_input.is_none_or(|at| now.duration_since(at) >= Self::LINGER) { return None; }
+        let scale = |v: u16, extent: u32| (u64::from(v) * u64::from(extent.saturating_sub(1)) / 65535) as i32;
+        Some((scale(x, size.0), scale(y, size.1)))
+    }
 }
 
 pub type SharedTarget = Arc<Mutex<OutputTarget>>;
@@ -258,6 +325,7 @@ struct GamescopeSink {
     sender: Option<ei::EiSender>,
     translator: ei::Translator,
     app_size: (u32, u32),
+    pointer: SharedPointer,
 }
 
 fn syn() -> Ev {
@@ -420,7 +488,7 @@ impl Injector {
                     None
                 }
             };
-            self.ei = Some(GamescopeSink { generation, sender, translator: ei::Translator::default(), app_size: gs.app_size });
+            self.ei = Some(GamescopeSink { generation, sender, translator: ei::Translator::default(), app_size: gs.app_size, pointer: gs.pointer });
         }
         self.ei.as_mut()
     }
@@ -429,6 +497,7 @@ impl Injector {
         if !ev.is_gamepad()
             && let Some(sink) = self.gamescope_sink()
         {
+            if sink.sender.is_some() { sink.pointer.lock().unwrap().record(ev, Instant::now()); }
             let evs = sink.translator.translate(ev, sink.app_size);
             if let Some(sender) = &mut sink.sender
                 && !evs.into_iter().all(|e| sender.send(e))
@@ -668,6 +737,27 @@ mod tests {
 
     fn cmd(low: u16, high: u16, duration_ms: u16) -> Option<PadRumble> {
         Some(PadRumble { id: 1, low, high, duration_ms })
+    }
+
+    /// gamescope's pointer: drawn where the viewer put it, gone 3 s after the mouse rests or once
+    /// relative motion moves it somewhere only the game knows, and never at a game-hidden place.
+    #[test]
+    fn the_drawn_pointer_follows_the_mouse_and_rests() {
+        let (mut pointer, start) = (DrawnPointer::default(), Instant::now());
+        let mut cursor = DrawnCursor::new((1281, 721));
+        let hidden = |c: &streetlight_proto::cursor::Snapshot| !c.position.visible && !c.position.hidden_by_app();
+        assert!(hidden(&cursor.follow(&pointer, start)), "nothing until the mouse moves");
+        pointer.record(&InputEvent::MouseAbs { x: 65535, y: 32768 }, start);
+        let shown = cursor.follow(&pointer, start);
+        assert_eq!((shown.position.x, shown.position.y, shown.position.visible), (1280, 360, true));
+        assert!(shown.bitmap.as_ref().is_some_and(|b| b.valid() && b.id == shown.position.shape_id));
+        assert_eq!(cursor.follow(&pointer, start).position.serial, shown.position.serial, "no news, same serial");
+        let later = start + DrawnPointer::LINGER;
+        assert!(hidden(&cursor.follow(&pointer, later)));
+        pointer.record(&InputEvent::Scroll { dx: 0, dy: 120 }, later);
+        assert!(cursor.follow(&pointer, later).position.visible, "any mouse input shows it");
+        pointer.record(&InputEvent::MouseMove { dx: 5, dy: 0 }, later);
+        assert!(hidden(&cursor.follow(&pointer, later)));
     }
 
     #[test]

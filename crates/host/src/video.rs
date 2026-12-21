@@ -53,25 +53,22 @@ pub struct VideoPipeline {
 fn update_cursor(cursor:&mut streetlight_proto::cursor::Snapshot,update:crate::capture::cursor::Update,size:(u32,u32)) {
     let serial=cursor.position.serial.wrapping_add(1);
     let mut shape_id=cursor.position.shape_id;
+    if update.blank { cursor.blank=true; }
     if let Some(mut bitmap)=update.bitmap {
+        cursor.blank=false;
         bitmap.id=0;
         if cursor.bitmap.as_ref().is_none_or(|old|{let mut old=old.as_ref().clone();old.id=0;old!=bitmap}) {
             shape_id=shape_id.wrapping_add(1);bitmap.id=shape_id;cursor.bitmap=Some(Arc::new(bitmap));
         }
     }
     cursor.position=streetlight_proto::cursor::Position{epoch:0,serial,shape_id,x:update.x,y:update.y,
-        source_width:size.0,source_height:size.1,visible:update.visible};
+        source_width:size.0,source_height:size.1,visible:update.visible&&!cursor.blank};
 }
 
 fn test_cursor(frame:u32,size:(u32,u32))->crate::capture::cursor::Update {
-    let mut rgba=vec![0u8;32*32*4];
-    for y in 1..28 {for x in 1..=(y/2+1) {
-        let border=x==1||x==y/2+1||y==27;let shade=if border{0}else{255};
-        rgba[(y*32+x)*4..(y*32+x)*4+4].copy_from_slice(&[shade,shade,shade,255]);
-    }}
     crate::capture::cursor::Update{x:(frame.wrapping_mul(8)%(size.0.saturating_sub(64).max(1))) as i32+32,
-        y:(size.1/2) as i32,visible:true,
-        bitmap:Some(streetlight_proto::cursor::Bitmap{epoch:0,id:0,width:32,height:32,hotspot_x:1,hotspot_y:1,rgba})}
+        y:(size.1/2) as i32,visible:true,blank:false,
+        bitmap:Some(crate::capture::cursor::arrow())}
 }
 
 impl VideoPipeline {

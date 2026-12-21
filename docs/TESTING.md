@@ -609,6 +609,25 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Automatic mouse capture (GAME-7, 2026-12-21)
+
+```bash
+cargo test -p streetlight-host --lib -- cursor drawn             # KWin's hidden pointers; gamescope's drawn one
+cargo test -p streetlight-client-core --lib pointer              # when a viewer takes the mouse
+cargo test -p streetlight-host-core --all-features --test desktop_service pointer
+cargo build --release -p streetlight-host && cargo build --release -p streetlight-client-core --example pointer_probe
+scripts/gamescope-pointer.sh
+```
+
+| Check | Result |
+|---|---|
+| KWin's marks, from its screencast source: an empty or transparent image is a game hiding the pointer, id 0 is a pointer elsewhere | Pass |
+| The viewer takes the mouse after 100 ms of a game hiding the pointer, not for a pointer elsewhere, and lets go when it shows | Pass |
+| A game's stream sends a pointer only when the platform draws one | Pass |
+| `scripts/gamescope-pointer.sh`: the pointer drawn where the mouse is, with its image; gone after 3.0 s at rest and on relative motion; back on a click; never taken for a game hiding it. Three runs | Pass |
+| A pointer image sent before the viewer's start reply is kept (it was lost, which the script found) | Pass |
+| A mouse-look game on KWin through the Linux viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
+
 ## Controllers on the Mac and Android viewers (GAME-5, 2026-12-21)
 
 No real controller was attached to the Mac or to an Android device, so these are the checks that run without one.

@@ -127,6 +127,10 @@ pub struct StreamView {
     input_enabled: Cell<bool>,
     relative_allowed: Cell<bool>,
     pointer_lock: RefCell<Option<crate::pointer_lock::PointerLock>>,
+    /// The lock was taken because an app on the host hid its pointer, and goes when it shows it.
+    lock_automatic: Cell<bool>,
+    /// The user let go of an automatic lock: don't take it again until the host shows its pointer.
+    capture_declined: Cell<bool>,
     queued_timing: RefCell<Option<(u64, u64)>>,
     painted_timings: RefCell<VecDeque<(i64, u64, u64)>>,
     pub on_escape: RefCell<Option<Box<dyn Fn()>>>,
@@ -172,6 +176,8 @@ impl StreamView {
             input_enabled: Cell::new(true),
             relative_allowed: Cell::new(true),
             pointer_lock: RefCell::new(None),
+            lock_automatic: Cell::new(false),
+            capture_declined: Cell::new(false),
             queued_timing: RefCell::new(None),
             painted_timings: RefCell::new(VecDeque::new()),
             on_escape: RefCell::new(None),
@@ -185,6 +191,7 @@ impl StreamView {
         glib::timeout_add_local(std::time::Duration::from_millis(4),move || {
             let Some(v)=weak.upgrade() else { return glib::ControlFlow::Break };
             v.update_cursor();
+            v.follow_capture();
             if let Some(lock)=v.pointer_lock.borrow_mut().as_mut()
                 && let Err(e)=lock.dispatch() { tracing::warn!("pointer lock: {e:#}"); let _=lock.set_enabled(false); }
             glib::ControlFlow::Continue
@@ -452,8 +459,58 @@ impl StreamView {
         self.cursor_picture.set_visible(true);
     }
 
+    /// Locks the pointer while an app on the host keeps its own hidden over the stream, as a game
+    /// does when it takes the mouse (GAME-7), and lets it go where the host's pointer reappears.
+    fn follow_capture(self: &Rc<Self>) {
+        let Some(client) = self.client.borrow().as_ref().cloned() else { return };
+        let captured = client.pointer_captured();
+        if !captured { self.capture_declined.set(false); }
+        let requested = self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested());
+        if captured && !requested {
+            if self.capture_declined.get() || !self.input_enabled.get() || !self.relative_allowed.get() || self.panel_open.get()
+                || !self.window_active() || !self.root.has_focus() || self.local_pointer.get().is_none() { return; }
+            self.toggle_pointer_lock();
+            let locked = self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested());
+            self.lock_automatic.set(locked);
+            if locked { tracing::info!("pointer captured: an app on the host hid its pointer"); }
+        } else if !captured && requested && self.lock_automatic.get() {
+            self.lock_automatic.set(false);
+            let p = client.cursor().position;
+            let at = (p.source_width > 0 && p.source_height > 0).then(|| {
+                let r = self.viewport();
+                let x = r.x + f64::from(p.x) * r.w / f64::from(p.source_width);
+                let y = r.y + f64::from(p.y) * r.h / f64::from(p.source_height);
+                self.surface_point(x, y)
+            }).flatten();
+            if let Some((x, y)) = at && let Some(lock) = self.pointer_lock.borrow_mut().as_mut()
+                && let Err(e) = lock.hint_release_at(x, y) { tracing::warn!("pointer lock: {e:#}"); }
+            self.root.queue_draw();
+            // Unlock once a frame has carried the hint; the stream redraws at least that often.
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                let Some(v) = weak.upgrade() else { return };
+                if let Some(lock) = v.pointer_lock.borrow_mut().as_mut()
+                    && let Err(e) = lock.set_enabled(false) { tracing::warn!("pointer lock: {e:#}"); }
+                v.root.set_cursor_from_name(None);
+                tracing::info!("pointer released: the host shows its pointer again");
+            });
+        }
+    }
+
+    /// A point on the stream view in the window surface's coordinates.
+    fn surface_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let native = self.root.native()?;
+        let point = self.root.compute_point(&native, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+        let (dx, dy) = native.surface_transform();
+        Some((f64::from(point.x()) + dx, f64::from(point.y()) + dy))
+    }
+
     pub fn toggle_pointer_lock(self: &Rc<Self>) {
         if !self.input_enabled.get() || !self.relative_allowed.get() || !self.streaming() { return; }
+        if self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested()) && self.lock_automatic.replace(false) {
+            // Ctrl+Alt+Shift+M lets go of a capture; the next one waits for the host to show its pointer.
+            self.capture_declined.set(true);
+        }
         let mut pointer=self.pointer_lock.borrow_mut();
         if pointer.is_none() {
             let Some(surface)=self.root.native().and_then(|n| n.surface()) else { return };

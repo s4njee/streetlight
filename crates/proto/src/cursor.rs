@@ -34,7 +34,20 @@ pub struct Position {
     pub y: i32,
     pub source_width: u32,
     pub source_height: u32,
+    /// The viewer draws the pointer. When false with a position inside the source, an app on the
+    /// host hid the pointer over the stream, as games do when they take the mouse (GAME-7); when
+    /// false at -1, -1, the pointer is elsewhere or the compositor hid it.
     pub visible: bool,
+}
+
+impl Position {
+    /// An app on the host hid the pointer over the stream: the viewer should lock its own pointer
+    /// and send relative motion.
+    pub fn hidden_by_app(&self) -> bool {
+        !self.visible && self.source_width > 0 && self.source_height > 0
+            && (0..self.source_width as i64).contains(&i64::from(self.x))
+            && (0..self.source_height as i64).contains(&i64::from(self.y))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Datagram {
@@ -69,4 +82,6 @@ pub struct GamepadRumble {
 pub struct Snapshot {
     pub position: Position,
     pub bitmap: Option<Arc<Bitmap>>,
+    /// The host's own record that the pointer's current image is blank; not sent.
+    pub blank: bool,
 }

@@ -128,6 +128,9 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// [`Service::cursor`] instead, so the viewer draws it without the video's delay. Streams
     /// with it set have [`StreamFormat::cursor_metadata`].
     fn supports_cursor_metadata(&self) -> bool { false }
+    /// Whether streams of apps with their own capture ([`Self::app_capture_limits`]), which
+    /// have no pointer of their own, still send one for viewers to draw.
+    fn draws_app_pointer(&self) -> bool { false }
     /// Whether this backend can offer a file from a remote-controlled drag.
     fn supports_dragged_file(&self) -> bool { false }
     /// Consumes the current eligible drag for this epoch. Platforms must bind it to input
@@ -1037,8 +1040,9 @@ impl State {
             })
         } else { None };
         let audio_channels = audio.as_ref().map_or(0, |audio| audio.channels as u8);
-        // A game's own display draws its cursor into the picture.
-        let cursor_metadata = caps.cursor_metadata && app_limits.is_none() && self.platform.supports_cursor_metadata();
+        // A game's own display draws its cursor into the picture, unless the platform draws one.
+        let cursor_metadata = caps.cursor_metadata && self.platform.supports_cursor_metadata()
+            && (app_limits.is_none() || self.platform.draws_app_pointer());
         let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain, cursor_metadata };
         let audio_enabled = format.audio;
         self.stop_locked(Some(owner), SessionEnd::Replaced);

@@ -138,6 +138,7 @@ impl Game {
                 GamescopeInput {
                     ei_socket: game.ei_socket.clone(),
                     app_size: game.app_size,
+                    pointer: Default::default(),
                 },
             ),
             Game::Steam(game) => (
@@ -145,6 +146,7 @@ impl Game {
                 GamescopeInput {
                     ei_socket: game.ei_socket.clone(),
                     app_size: size,
+                    pointer: Default::default(),
                 },
             ),
         }
@@ -629,6 +631,8 @@ impl Kde {
             let (running, video, service) =
                 (running.clone(), video.clone(), Arc::downgrade(&service));
             let cursor_metadata = format.cursor_metadata;
+            // A game in gamescope has no pointer in its picture: viewers draw this one (G5).
+            let mut drawn = target.gamescope.as_ref().map(|g| (g.pointer.clone(), crate::input::DrawnCursor::new((format.width, format.height))));
             // One KWin output, mirrored or ours: absolute input follows it when it moves.
             let followed = (game.is_none() && !target.name.is_empty() && target.regions.is_empty())
                 .then(|| target.name.clone());
@@ -693,7 +697,10 @@ impl Kde {
                             }
                         }
                         if cursor_metadata {
-                            let snapshot = video.cursor.lock().unwrap().clone();
+                            let snapshot = match &mut drawn {
+                                Some((pointer, cursor)) => cursor.follow(&pointer.lock().unwrap(), Instant::now()),
+                                None => video.cursor.lock().unwrap().clone(),
+                            };
                             let sent = (snapshot.position.serial, snapshot.bitmap.as_ref().map(|b| b.id));
                             if cursor_sent != Some(sent) {
                                 cursor_sent = Some(sent);
@@ -1285,6 +1292,8 @@ impl DesktopPlatform for Kde {
     }
 
     /// Games have their own display; KWin apps use the stream's.
+    fn draws_app_pointer(&self) -> bool { true }
+
     fn app_capture_limits(&self, app: &AppDetails) -> Option<(u32, u32)> {
         (!kwin_apps().iter().any(|kwin| kwin.id == app.id)).then_some((3840, 2160))
     }

@@ -140,6 +140,8 @@ struct Session {
     adaptive: adaptive::Controller,
     adapt_enabled: bool,
     cursor_metadata: bool,
+    /// For a gamescope stream, the pointer viewers draw (G5)
+    drawn_pointer: Option<(input::SharedPointer, (u32, u32))>,
     cursor_epoch: u64,
     scoped: bool,
     _portal: Option<portal::Lease>,
@@ -526,7 +528,8 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
         _ => None,
     };
     let gamescope_node = gamescope.as_ref().map(|g| g.node_id);
-    let gamescope_input = gamescope.as_ref().map(|g| input::GamescopeInput { ei_socket: g.ei_socket.clone(), app_size: g.app_size });
+    let drawn_pointer = gamescope.as_ref().map(|_| input::SharedPointer::default());
+    let gamescope_input = gamescope.as_ref().map(|g| input::GamescopeInput { ei_socket: g.ei_socket.clone(), app_size: g.app_size, pointer: drawn_pointer.clone().unwrap() });
     let scale = if d.scale > 0.5 { d.scale as f64 } else { 1.0 };
     let display_name: String = client.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     let display_name = if display_name.is_empty() { "client" } else { &display_name };
@@ -566,8 +569,8 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
     } else {
         Source::Output { name: mirror.as_ref().map(|(name, _)| name.clone()) }
     };
-    // gamescope's stream carries no cursor metadata (G5 draws it from input)
-    let cursor_metadata = !portal_mode && settings.embed_cursor && caps.cursor_metadata && gamescope.is_none();
+    // gamescope's stream carries no pointer: viewers draw one from input instead (G5).
+    let cursor_metadata = !portal_mode && settings.embed_cursor && caps.cursor_metadata;
     let cfg = VideoConfig {
         source,
         cursor: if cursor_metadata { CursorMode::Metadata } else if settings.embed_cursor { CursorMode::Embedded } else { CursorMode::Hidden },
@@ -698,7 +701,7 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
     let chat_room = chat.is_open().then(|| chat.id().to_string());
     let files = Arc::new(SessionFiles::new(access));
     let files_room = files.id();
-    *state.session.lock().unwrap() = Some(Session { control: granted_control, chat, files, fingerprint: fingerprint.into(), app, _placement: placement, video, _audio: audio, adaptive: adaptive::Controller::new(bitrate, Instant::now()), adapt_enabled: settings.adaptive_bitrate, cursor_metadata, scoped, _portal: lease, cursor_epoch:u64::from_le_bytes(token[..8].try_into().unwrap()) });
+    *state.session.lock().unwrap() = Some(Session { control: granted_control, chat, files, fingerprint: fingerprint.into(), app, _placement: placement, video, _audio: audio, adaptive: adaptive::Controller::new(bitrate, Instant::now()), adapt_enabled: settings.adaptive_bitrate, cursor_metadata, drawn_pointer: drawn_pointer.map(|p| (p, (w, h))), scoped, _portal: lease, cursor_epoch:u64::from_le_bytes(token[..8].try_into().unwrap()) });
     *state.session_owner.lock().unwrap() = owner;
     *state.status.lock().unwrap() = Status {
         streaming: true,
@@ -909,6 +912,7 @@ fn is_press(ev: &InputEvent) -> bool {
 async fn cursor_task(conn:quinn::Connection,state:Arc<AppState>,owner:u64) {
     let mut tick=tokio::time::interval(Duration::from_millis(4));
     let mut stream=None;let mut previous=None;let mut shape=None;let mut last_epoch=0;let mut last_sent=Instant::now();
+    let mut drawn:Option<input::DrawnCursor>=None;
     loop {
         tokio::select! {_=conn.closed()=>return,_=tick.tick()=>{}}
         let (mut snapshot,epoch)={
@@ -917,9 +921,13 @@ async fn cursor_task(conn:quinn::Connection,state:Arc<AppState>,owner:u64) {
             if *current!=owner {previous=None;shape=None;continue;}
             let Some(session)=session.as_ref() else {continue};
             if !session.cursor_metadata {continue;}
-            (session.video.cursor.lock().unwrap().clone(),session.cursor_epoch)
+            let snapshot=match &session.drawn_pointer {
+                Some((pointer,size))=>drawn.get_or_insert_with(||input::DrawnCursor::new(*size)).follow(&pointer.lock().unwrap(),Instant::now()),
+                None=>session.video.cursor.lock().unwrap().clone(),
+            };
+            (snapshot,session.cursor_epoch)
         };
-        if epoch!=last_epoch {previous=None;shape=None;last_epoch=epoch;}
+        if epoch!=last_epoch {previous=None;shape=None;last_epoch=epoch;drawn=None;}
         snapshot.position.epoch=epoch;
         if let Some(bitmap)=snapshot.bitmap.as_ref() && shape!=Some(bitmap.id) {
             if stream.is_none() { match conn.open_uni().await {Ok(s)=>stream=Some(s),Err(_)=>return} }

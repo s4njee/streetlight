@@ -23,6 +23,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+/// How long an app must keep the host's pointer hidden before a viewer captures its own, so a
+/// pointer that blinks out between two images doesn't lock it.
+pub const POINTER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
 pub use clock::{ClockReport, MAX_ONE_WAY_ERROR_US};
 pub use streetlight_proto::control::{
     AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, DISPLAY_SELECTION,
@@ -201,6 +205,10 @@ struct Shared {
     rumble: Mutex<[Option<RumbleSlot>; 4]>,
     /// Each controller's light bar from the host, and whether the viewer has yet to show it
     lights: Mutex<[Option<(GamepadLight, bool)>; 4]>,
+    /// Since when an app on the host has kept the pointer hidden over the stream
+    pointer_hidden_since: Mutex<Option<Instant>>,
+    /// A pointer image that came before its stream's start reply, kept until that reply
+    early_bitmap: Mutex<Option<Arc<streetlight_proto::cursor::Bitmap>>>,
     latency: Mutex<latency::Window>,
     stats: Mutex<Stats>,
     clock: Mutex<clock::Clock>,
@@ -347,6 +355,8 @@ impl Client {
             cursor_epoch: AtomicU64::new(0),
             rumble: Mutex::new(Default::default()),
             lights: Mutex::new(Default::default()),
+            pointer_hidden_since: Mutex::new(None),
+            early_bitmap: Mutex::new(None),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
             clock: Mutex::new(clock::Clock::default()),
@@ -739,8 +749,10 @@ impl Client {
     }
 
     fn start_media(&self, info: &StreamInfo, mut sink: impl MediaSink) -> Result<()> {
+        let epoch=u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1);
         *self.shared.cursor.lock().unwrap()=Default::default();
-        self.shared.cursor_epoch.store(u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1),Ordering::Relaxed);
+        self.shared.cursor_epoch.store(epoch,Ordering::Relaxed);
+        self.shared.adopt_early_bitmap(epoch);
         if let Err(e) = sink.configure(info) { self.stop(); return Err(e); }
         let mut media_addr = self.host_addr;
         media_addr.set_port(if info.media_port != 0 { info.media_port } else { MEDIA_PORT });
@@ -959,6 +971,11 @@ impl Client {
     pub fn latency_report(&self) -> latency::Report { self.shared.latency.lock().unwrap().drain() }
 
     pub fn cursor(&self) -> streetlight_proto::cursor::Snapshot { self.shared.cursor.lock().unwrap().clone() }
+
+    /// Whether to take the viewer's pointer for the host (GAME-7): an app on the host has hidden
+    /// the pointer over the stream for 100 ms, as a game does when it takes the mouse. Then send
+    /// relative motion, from a locked pointer, until this turns false. Ask on every frame.
+    pub fn pointer_captured(&self) -> bool { self.shared.pointer_captured() }
 
     pub fn take_gamepad_rumble(&self) -> Vec<GamepadRumble> {
         let epoch = self.shared.cursor_epoch.load(Ordering::Relaxed);
@@ -1315,9 +1332,14 @@ async fn cursor_positions(conn:quinn::Connection,shared:Arc<Shared>) {
 async fn cursor_bitmaps(conn:quinn::Connection,shared:Arc<Shared>) {
     while let Ok(mut stream)=conn.accept_uni().await {
         while let Ok(Some(bitmap))=net::recv_msg::<streetlight_proto::cursor::Bitmap>(&mut stream).await {
-            if bitmap.valid() && bitmap.epoch==shared.cursor_epoch.load(Ordering::Relaxed) {
+            if !bitmap.valid() { continue; }
+            if bitmap.epoch==shared.cursor_epoch.load(Ordering::Relaxed) {
                 shared.cursor.lock().unwrap().bitmap=Some(Arc::new(bitmap));
                 shared.stats.lock().unwrap().cursor_bitmaps+=1;
+            } else {
+                // The host sends an image it has from the stream's start, such as gamescope's
+                // drawn pointer, without waiting for the start reply to reach us.
+                *shared.early_bitmap.lock().unwrap()=Some(Arc::new(bitmap));
             }
         }
     }
@@ -1582,6 +1604,23 @@ impl MediaReceiver {
     }
 }
 
+impl Shared {
+    fn adopt_early_bitmap(&self, epoch: u64) {
+        let early = self.early_bitmap.lock().unwrap().take().filter(|bitmap| bitmap.epoch == epoch);
+        if let Some(bitmap) = early {
+            self.cursor.lock().unwrap().bitmap = Some(bitmap);
+            self.stats.lock().unwrap().cursor_bitmaps += 1;
+        }
+    }
+
+    fn pointer_captured(&self) -> bool {
+        let hidden = self.cursor.lock().unwrap().position.hidden_by_app();
+        let mut since = self.pointer_hidden_since.lock().unwrap();
+        if !hidden { *since = None; return false; }
+        since.get_or_insert_with(Instant::now).elapsed() >= POINTER_CAPTURE_DELAY
+    }
+}
+
 #[cfg(test)]
 mod media_tests {
     use super::*;
@@ -1613,6 +1652,8 @@ mod media_tests {
             cursor_epoch: AtomicU64::new(0),
             rumble: Mutex::new(Default::default()),
             lights: Mutex::new(Default::default()),
+            pointer_hidden_since: Mutex::new(None),
+            early_bitmap: Mutex::new(None),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
             clock: Mutex::new(clock::Clock::default()),
@@ -1627,6 +1668,25 @@ mod media_tests {
     }
 
     /// Against a host that checks sealed probes, the token never crosses the network in the clear.
+    #[test]
+    fn the_pointer_is_captured_while_an_app_keeps_it_hidden() {
+        use streetlight_proto::cursor::Position;
+        let shared = test_shared();
+        let set = |x: i32, visible: bool| shared.cursor.lock().unwrap().position =
+            Position { x, y: 5, source_width: 100, source_height: 50, visible, ..Default::default() };
+        set(10, true);
+        assert!(!shared.pointer_captured());
+        set(10, false);
+        assert!(!shared.pointer_captured(), "not at once");
+        std::thread::sleep(POINTER_CAPTURE_DELAY);
+        assert!(shared.pointer_captured());
+        set(10, true);
+        assert!(!shared.pointer_captured(), "shown again");
+        set(-1, false);
+        std::thread::sleep(POINTER_CAPTURE_DELAY);
+        assert!(!shared.pointer_captured(), "not on this stream");
+    }
+
     #[test]
     fn sealed_probes_hide_the_token_and_count_up() {
         let host = UdpSocket::bind("127.0.0.1:0").unwrap();

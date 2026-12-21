@@ -132,6 +132,16 @@ impl PointerLock {
         Ok(())
     }
 
+    /// Where to leave the pointer, in surface coordinates, when the lock goes. It applies on the
+    /// surface's next commit, so unlock only after GTK has drawn another frame.
+    pub fn hint_release_at(&mut self, x: f64, y: f64) -> Result<()> {
+        if let Some(lock) = &self.locked {
+            lock.set_cursor_position_hint(x, y);
+            self.conn.flush()?;
+        }
+        Ok(())
+    }
+
     /// GDK reads the shared Wayland connection; dispatch only our guest queue.
     pub fn dispatch(&mut self) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;

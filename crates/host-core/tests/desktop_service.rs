@@ -33,6 +33,7 @@ struct Fake {
     dualsense: AtomicBool,
     displays: Mutex<Option<DisplayList>>,
     cursor: AtomicBool,
+    draws_pointer: AtomicBool,
     touch: AtomicBool,
     /// What the capture really delivers, 0 when the platform doesn't know.
     capture_rate: std::sync::atomic::AtomicU32,
@@ -102,6 +103,7 @@ impl DesktopPlatform for Fake {
     fn supports_display_selection(&self) -> bool { self.displays.lock().unwrap().is_some() }
     fn display_list(&self) -> Result<DisplayList, String> { self.displays.lock().unwrap().clone().ok_or("none".into()) }
     fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
+    fn draws_app_pointer(&self) -> bool { self.draws_pointer.load(Ordering::Relaxed) }
     fn supports_touch(&self) -> bool { self.touch.load(Ordering::Relaxed) }
     fn source_size(&self, selected: &[&DisplayInfo]) -> Option<(u32, u32)> {
         let [display] = selected else { return None };
@@ -772,6 +774,30 @@ fn status_has_the_bitrate_and_the_viewers_latest_report() {
     assert_eq!((service.status().bitrate_kbps, service.status().feedback.is_none()), (None, true));
 }
 
+/// A game in its own compositor has no pointer in the picture: its stream sends one only when the
+/// platform draws it (gamescope G5).
+#[test]
+fn an_app_stream_sends_a_pointer_only_when_the_platform_draws_one() {
+    let fake = Arc::new(Fake::default());
+    fake.cursor.store(true, Ordering::Relaxed);
+    fake.has_apps.store(true, Ordering::Relaxed);
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let device = service.status().devices.remove(0);
+    service.set_device_grants(&device.fingerprint, device.permissions, false, true).unwrap();
+    for draws in [false, true] {
+        fake.draws_pointer.store(draws, Ordering::Relaxed);
+        let caps = ClientCaps { cursor_metadata: true, ..client_caps() };
+        let client = Client::connect(ConnectOptions { host: format!("127.0.0.1:{}", service.port()), client_name: "pointer".into(),
+            data_dir: viewer.path().into(), caps }).unwrap().0;
+        let mut request = small_request();
+        request.app = Some("steam:123".into());
+        let info = client.start(request, Count(Default::default())).unwrap();
+        let (_, format) = fake.started.lock().unwrap().last().unwrap().clone();
+        assert_eq!((info.cursor_metadata, format.cursor_metadata), (draws, draws));
+        client.stop();
+    }
+}
+
 #[test]
 fn cursor_reaches_only_a_viewer_that_asked_for_it() {
     use streetlight_proto::cursor::{Bitmap, Position, Snapshot};
@@ -787,7 +813,7 @@ fn cursor_reaches_only_a_viewer_that_asked_for_it() {
         assert_eq!((info.cursor_metadata, format.cursor_metadata), (asks, asks));
         let bitmap = Bitmap { epoch: 0, id: 7, width: 2, height: 2, hotspot_x: 1, hotspot_y: 1, rgba: vec![255; 16] };
         let position = |x, serial| Position { epoch: 0, serial, shape_id: 7, x, y: 20, source_width: 640, source_height: 360, visible: true };
-        service.cursor(epoch, Snapshot { position: position(10, 1), bitmap: Some(Arc::new(bitmap)) });
+        service.cursor(epoch, Snapshot { position: position(10, 1), bitmap: Some(Arc::new(bitmap)), blank: false });
         if !asks {
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(client.stats().cursor_positions, 0, "a viewer that draws no cursor got one");
@@ -795,8 +821,8 @@ fn cursor_reaches_only_a_viewer_that_asked_for_it() {
             continue;
         }
         wait("cursor", || { let c = client.cursor(); c.position.x == 10 && c.bitmap.as_ref().is_some_and(|b| b.id == 7) });
-        service.cursor(epoch + 1, Snapshot { position: position(99, 2), bitmap: None });
-        service.cursor(epoch, Snapshot { position: position(30, 3), bitmap: client.cursor().bitmap });
+        service.cursor(epoch + 1, Snapshot { position: position(99, 2), bitmap: None, blank: false });
+        service.cursor(epoch, Snapshot { position: position(30, 3), bitmap: client.cursor().bitmap, blank: false });
         wait("move", || client.cursor().position.x == 30);
         assert_eq!(client.stats().cursor_bitmaps, 1, "a shape is sent once");
         client.stop();

@@ -6,6 +6,9 @@ pub struct Update {
     pub y: i32,
     pub visible: bool,
     pub bitmap: Option<Bitmap>,
+    /// The pointer's new image is empty or fully transparent: an app hid it, as a game does when
+    /// it takes the mouse. The image stays blank until the next one.
+    pub blank: bool,
 }
 fn u32_at(b: &[u8], n: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(b.get(n..n + 4)?.try_into().ok()?))
@@ -13,13 +16,27 @@ fn u32_at(b: &[u8], n: usize) -> Option<u32> {
 fn i32_at(b: &[u8], n: usize) -> Option<i32> {
     Some(u32_at(b, n)? as i32)
 }
+/// A plain arrow, for a pointer the host draws no image of: gamescope's, and the test pattern's.
+pub fn arrow() -> Bitmap {
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 1..28 {
+        for x in 1..=(y / 2 + 1) {
+            let border = x == 1 || x == y / 2 + 1 || y == 27;
+            let shade = if border { 0 } else { 255 };
+            rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].copy_from_slice(&[shade, shade, shade, 255]);
+        }
+    }
+    Bitmap { epoch: 0, id: 0, width: 32, height: 32, hotspot_x: 1, hotspot_y: 1, rgba }
+}
+
 pub fn parse(b: &[u8], bgra: u32, rgba: u32) -> Option<Update> {
     if b.len() < 28 {
         return None;
     }
     let id = u32_at(b, 0)?;
     if id == 0 {
-        return None;
+        // KWin's mark for a pointer that isn't on this stream: elsewhere, or hidden by KWin itself.
+        return Some(Update { x: -1, y: -1, visible: false, bitmap: None, blank: false });
     }
     let (x, y) = (i32_at(b, 8)?, i32_at(b, 12)?);
     let mut out = Update {
@@ -27,6 +44,7 @@ pub fn parse(b: &[u8], bgra: u32, rgba: u32) -> Option<Update> {
         y,
         visible: x >= 0 && y >= 0,
         bitmap: None,
+        blank: false,
     };
     let offset = u32_at(b, 24)? as usize;
     if offset == 0 {
@@ -46,6 +64,11 @@ pub fn parse(b: &[u8], bgra: u32, rgba: u32) -> Option<Update> {
         return Some(out);
     }
     let (width, height) = (u32_at(bitmap, 4)?, u32_at(bitmap, 8)?);
+    if width == 0 || height == 0 {
+        // KWin sends a 0×0 image for an app's empty pointer.
+        out.blank = true;
+        return Some(out);
+    }
     let stride = i32_at(bitmap, 12)?;
     if pixels < 20
         || width == 0
@@ -83,6 +106,11 @@ pub fn parse(b: &[u8], bgra: u32, rgba: u32) -> Option<Update> {
     if !bitmap.valid() {
         return None;
     }
+    if bitmap.rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
+        // X11 games hide the pointer with a transparent one.
+        out.blank = true;
+        return Some(out);
+    }
     out.bitmap = Some(bitmap);
     Some(out)
 }
@@ -117,6 +145,26 @@ mod tests {
         b[24..28].copy_from_slice(&0u32.to_ne_bytes());
         assert!(parse(&b, 7, 8).unwrap().bitmap.is_none());
         b[0..4].fill(0);
-        assert!(parse(&b, 7, 8).is_none());
+        let gone = parse(&b, 7, 8).unwrap();
+        assert!(!gone.visible && !gone.blank && (gone.x, gone.y) == (-1, -1), "not on this stream");
+    }
+
+    /// An app's empty pointer comes as KWin's 0×0 image, an X11 game's as a transparent one.
+    #[test]
+    fn empty_and_transparent_pointers_are_blank() {
+        let image = |width: u32, alpha: u8| {
+            let mut b = vec![0u8; 52];
+            for (at, v) in [(0, 1), (8, 10), (12, 20), (24, 28), (28, 7), (32, width), (36, width), (40, 4), (44, 20)] {
+                b[at..at + 4].copy_from_slice(&u32::to_ne_bytes(v));
+            }
+            b[48..52].copy_from_slice(&[9, 9, 9, alpha]);
+            b
+        };
+        for b in [image(0, 255), image(1, 0)] {
+            let u = parse(&b, 7, 8).unwrap();
+            assert!(u.blank && u.visible && u.bitmap.is_none() && (u.x, u.y) == (10, 20));
+        }
+        let shown = parse(&image(1, 255), 7, 8).unwrap();
+        assert!(!shown.blank && shown.bitmap.is_some());
     }
 }
