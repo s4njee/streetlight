@@ -210,6 +210,9 @@ Picture on the PC first, because a window that is already open stays where it is
 A game can also run inside [gamescope](docs/GAMESCOPE.md), away from the PC's monitors. Steam itself must not be
 running on the PC for this yet. [docs/APPS.md](docs/APPS.md) has the settings.
 
+A game in gamescope keeps running for five minutes after its stream stops. A viewer that loses its connection goes
+back into it when it reconnects, and the app list offers **Resume** and **Quit** for it.
+
 ### On Wi-Fi
 
 The host lowers the bitrate when the network slows down and raises it again afterwards. If the picture still breaks
@@ -281,6 +284,8 @@ scripts/loss-matrix.sh                                  # packet loss, bursts an
 scripts/e2e.sh                                          # video, sound and input on a live KDE session
 scripts/viewer-panel.sh                                 # the Linux viewer's clipboard and chat
 scripts/viewer-apps.sh                                  # the Linux viewer's app list, pictures and hiding
+scripts/game-resume.sh                                  # games kept after their stream, resumed and quit
+scripts/viewer-games.sh                                 # the Linux viewer back in its game after a dropout
 ```
 
 > [!CAUTION]

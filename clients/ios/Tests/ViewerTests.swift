@@ -279,6 +279,14 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     func apps() throws -> [RemoteApp] { lock.withLock { appList } }
     static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
     func artwork(_ id: String) -> Data? { id == "steam:620" ? Self.png : nil }
+    private var keptGame: RemoteAppSession?
+    func keep(_ game: RemoteAppSession?) { lock.withLock { keptGame = game } }
+    func appSession(quit: String?) throws -> RemoteAppSession? {
+        lock.withLock {
+            if let quit, keptGame?.id == quit { keptGame = nil }
+            return keptGame
+        }
+    }
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         lock.withLock { appRequests.append(app) }
         return try start(media, target: nil, quality: quality)
@@ -677,6 +685,52 @@ final class ViewerSessionTests: XCTestCase {
         XCTAssertTrue(peer.capturedInput.isEmpty)
     }
 
+    func testDroppedViewerReturnsOnlyToAKeptGame() async {
+        let portal = RemoteApp(id: "steam:620", name: "Portal 2")
+        for kept in [true, false] {
+            let script = RecoveryFixture(failure: nil, extensions: [12, 21])
+            script.first.setApps([portal])
+            script.last.setApps([portal])
+            if kept { script.last.keep(.init(id: portal.id, name: portal.name, live: false, keep_seconds: 290)) }
+            let model = recoveryModel(script, delays: [.milliseconds(10)])
+            model.connect(address: "studio.local", expected: "verified")
+            let listed = await until { model.phase == .viewing && model.apps == [portal] }
+            XCTAssertTrue(listed)
+            model.launch(portal)
+            let playing = await until { model.phase == .viewing && model.runningApp == portal.id }
+            XCTAssertTrue(playing)
+            script.first.drop("Network lost", retryable: true)
+            let back = await until { script.dials.count == 2 && model.phase == .viewing }
+            XCTAssertTrue(back)
+            XCTAssertEqual(model.runningApp, kept ? portal.id : nil, "kept: \(kept)")
+            // Never relaunched: only a kept game is started again.
+            XCTAssertEqual(script.last.launchedApps, kept ? [portal.id] : [])
+            model.disconnect()
+        }
+    }
+
+    func testQuitAndSwitchGames() async {
+        let portal = RemoteApp(id: "steam:620", name: "Portal 2"), other = RemoteApp(id: "steam:10", name: "Other")
+        let peer = FakePeer(paused: false)
+        peer.setApps([portal, other])
+        peer.keep(.init(id: portal.id, name: portal.name, live: false, keep_seconds: 200))
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true, capabilities: .init(extensions: [12, 21])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        model.connect(address: "desktop.local")
+        let kept = await until { model.phase == .viewing && model.hostGame?.id == portal.id }
+        XCTAssertTrue(kept)
+        model.launch(portal)
+        let resumed = await until { model.runningApp == portal.id }
+        XCTAssertTrue(resumed)
+        // Quitting the game on screen brings the desktop back, then quits it.
+        model.quitGame()
+        let quit = await until { model.hostGame == nil && model.runningApp == nil && model.phase == .viewing }
+        XCTAssertTrue(quit)
+        XCTAssertNil(try? peer.appSession(quit: nil))
+        model.disconnect()
+    }
+
     func testInactiveSceneCancelsPendingRecovery() async {
         let script = RecoveryFixture()
         let model = recoveryModel(script, delays: [.milliseconds(500)])
@@ -737,18 +791,22 @@ private final class RecoveryFixture: @unchecked Sendable {
     private var calls: [(route: String, pin: String?)] = []
     var dials: [(route: String, pin: String?)] { lock.withLock { calls } }
 
+    private let extensions: [UInt16]
+
     init(secondPaired: Bool = true,
          failure: ViewerConnectFailure? = .init(message: "Timed out", retryable: true),
-         alwaysFails: Bool = false) {
+         alwaysFails: Bool = false, extensions: [UInt16] = []) {
         self.secondPaired = secondPaired
         self.failure = failure
         self.alwaysFails = alwaysFails
+        self.extensions = extensions
     }
 
     func connect(_ route: String, _ pin: String?) throws -> (any ViewerPeer, ViewerWelcome) {
         let count = lock.withLock { calls.append((route, pin)); return calls.count }
         if count > 1, (count == 2 || alwaysFails), let failure { throw failure }
         return (count == 1 ? first : last,
-                .init(host_name: "Studio", host_fingerprint: "verified", paired: count == 1 || secondPaired))
+                .init(host_name: "Studio", host_fingerprint: "verified", paired: count == 1 || secondPaired,
+                      capabilities: extensions.isEmpty ? nil : .init(extensions: extensions)))
     }
 }

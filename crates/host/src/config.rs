@@ -26,6 +26,9 @@ pub struct Settings {
     /// Required before allowing HDR10. Values must describe the streamed content/mastering.
     pub hdr_metadata: Option<crate::hdr::Metadata>,
     pub apps: Vec<App>,
+    /// How long a game keeps running after its stream stops, for its viewer to come back to.
+    /// Zero quits it with the stream.
+    pub game_keepalive_secs: u32,
     /// Imported games (`steam:<id>`) left out of the app list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_apps: Vec<String>,
@@ -77,6 +80,7 @@ impl Default for Settings {
                 App { id: "desktop".into(), name: "Desktop".into(), command: None, stop_on_disconnect: false, compositor: Compositor::Kwin, gamescope_args: vec![] },
                 App { id: "steam".into(), name: "Steam Big Picture".into(), command: Some("steam steam://open/bigpicture".into()), stop_on_disconnect: false, compositor: Compositor::Kwin, gamescope_args: vec![] },
             ],
+            game_keepalive_secs: 300,
             hidden_apps: Vec::new(),
         }
     }

@@ -539,10 +539,12 @@ struct ViewerRoot: View {
         .frame(width: 44, height: 44)
         .accessibilityIdentifier("appsMenu")
         .popover(isPresented: $launcher) {
-            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp) { app in
+            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp,
+                        game: model.hostGame, quit: { model.quitGame() }) { app in
                 launcher = false
                 model.launch(app)
             }
+            .onAppear { model.refreshGame() }
         }
     }
 

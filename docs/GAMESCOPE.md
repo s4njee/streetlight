@@ -106,7 +106,7 @@ desktop. The libei socket lookup moved to G2, which is the first to need it.
 The original story: Section 2A and the config, capture
 and server changes in section 3, with RGB only.
 - [x] An app with `"compositor": "gamescope"` streams to the iPad. vkcube ran at 2732×2048@60 (above the 1440p60 target). No window appeared on the PC's monitors and KWin created no virtual output. An emulator is still to try.
-- [x] On stream end, no gamescope process is left (`pgrep -a gamescope` is empty). Changed from the plan: gamescope apps always stop with the stream, so `false` doesn't apply to them.
+- [x] On stream end, no gamescope process is left (`pgrep -a gamescope` is empty). Changed from the plan: gamescope apps always stop with the stream, so `false` doesn't apply to them. Changed again by GAME-2: they are kept running for `game_keepalive_secs` after the stream, then quit ([APPS.md](APPS.md#keeping-a-game-running)).
 - [ ] Big Picture with Steam not running is still to try. With Steam running, the host refuses with a clear message (checked through `capture-test`).
 
 **G2 — Input through libei (M). Host side done 2026-11-12** (TESTING.md, "gamescope G2");

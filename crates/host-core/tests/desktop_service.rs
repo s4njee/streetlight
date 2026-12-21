@@ -14,6 +14,7 @@ struct Fake {
     sound_channels: std::sync::atomic::AtomicU8,
     has_apps: AtomicBool,
     launched: Mutex<Vec<String>>,
+    kept: Mutex<Option<String>>,
     started: Mutex<Vec<(u64, StreamFormat)>>,
     stopped: Mutex<Vec<u64>>,
     input: Mutex<Vec<(u64, InputEvent)>>,
@@ -68,6 +69,19 @@ impl DesktopPlatform for Fake {
         assert!(self.supports_apps());
         vec![AppDetails { id: "steam:123".into(), name: "Installed Game".into(),
             launch_uri: Some("steam://rungameid/123".into()), artwork_url: Some("https://example.test/header.jpg".into()) }]
+    }
+    fn app_capture_limits(&self, app: &AppDetails) -> Option<(u32, u32)> {
+        (app.id == "steam:123").then_some((3840, 2160))
+    }
+    fn app_session(&self) -> Option<(String, bool, Option<std::time::Duration>)> {
+        self.kept.lock().unwrap().clone().map(|id| (id, false, Some(std::time::Duration::from_secs(60))))
+    }
+    fn quit_app(&self, id: &str) -> bool {
+        let mut kept = self.kept.lock().unwrap();
+        kept.as_deref() == Some(id) && kept.take().is_some()
+    }
+    fn resume_size(&self, id: &str) -> Option<(u32, u32)> {
+        (self.kept.lock().unwrap().as_deref() == Some(id)).then_some((800, 448))
     }
     fn app_artwork(&self, app: &AppDetails) -> Option<Vec<u8>> {
         (app.id == "steam:123").then(|| b"\x89PNG\r\n\x1a\nart".to_vec())
@@ -331,6 +345,12 @@ fn app_grant_gates_catalog_and_direct_launch() {
     assert!(!device.apps);
     assert!(client.supports_app_artwork());
     assert_eq!(client.app_artwork("steam:123").unwrap(), None);
+    // A kept game is reported only to devices that may start apps.
+    *fake.kept.lock().unwrap() = Some("steam:123".into());
+    assert!(client.supports_app_sessions());
+    assert_eq!(client.app_session().unwrap(), None);
+    assert_eq!(client.quit_app("steam:123").unwrap(), None);
+    assert!(fake.kept.lock().unwrap().is_some());
     assert_eq!(client.app_details().unwrap().len(), 1);
     assert_eq!(client.apps().unwrap()[0].id, "desktop");
     let denied = client.start(request.clone(), Count(Arc::default())).unwrap_err();
@@ -345,17 +365,28 @@ fn app_grant_gates_catalog_and_direct_launch() {
     assert_eq!(client.app_artwork("steam:123").unwrap().as_deref(), Some(&b"\x89PNG\r\n\x1a\nart"[..]));
     assert_eq!(client.app_artwork("steam:999").unwrap(), None);
     assert_eq!(client.app_artwork("desktop").unwrap(), None);
-    client.start(request.clone(), Count(Arc::default())).unwrap();
+    let kept = client.app_session().unwrap().unwrap();
+    assert_eq!((kept.id.as_str(), kept.name.as_str(), kept.live, kept.keep_seconds), ("steam:123", "Installed Game", false, Some(60)));
+    // Resuming asks the platform for the game at the size it was started at.
+    let resumed = client.start(request.clone(), Count(Arc::default())).unwrap();
+    assert_eq!((resumed.width, resumed.height), (800, 448));
+    client.stop();
+    assert_eq!(client.quit_app("steam:123").unwrap(), None);
+    assert!(fake.kept.lock().unwrap().is_none());
+    let fresh = client.start(request.clone(), Count(Arc::default())).unwrap();
+    assert_eq!((fresh.width, fresh.height), (640, 360));
     let mut absent = request.clone();
     absent.app = Some("steam:999".into());
     let missing = client.start(absent, Count(Arc::default())).unwrap_err();
     assert!(missing.to_string().contains("not installed"));
-    assert!(fake.stopped.lock().unwrap().is_empty());
+    // Only the resumed stream, stopped above: a refused start leaves the running one alone.
+    assert_eq!(fake.stopped.lock().unwrap().len(), 1);
 
     service.set_device_grants(&device.fingerprint, device.permissions, false, false).unwrap();
     assert_eq!(client.app_details().unwrap().len(), 1);
     assert!(client.start(request, Count(Arc::default())).is_err());
-    assert_eq!(*fake.launched.lock().unwrap(), ["steam:123"]);
+    // The resume and the fresh start.
+    assert_eq!(*fake.launched.lock().unwrap(), ["steam:123", "steam:123"]);
 }
 
 #[test]

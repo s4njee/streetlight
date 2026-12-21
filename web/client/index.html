@@ -45,6 +45,7 @@
   .app-tile { min-height: 150px; justify-content: flex-end; background:
     linear-gradient(180deg, transparent 30%, #0008), var(--tile, linear-gradient(135deg, #2c3442, #1a1f29)); }
   .app-tile .title { font-size: 20px; }
+  .app-tile.running { outline: 3px solid var(--ok); outline-offset: -3px; }
   .app-tile.art { min-height: 0; aspect-ratio: 460 / 215; background:
     linear-gradient(180deg, transparent 45%, #000b), var(--art) center / cover no-repeat, #1a1f29; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -261,8 +262,8 @@ async function showApps() {
   current = { back: () => { sl.call("disconnect"); showHosts(); } };
   const grid = h("div", { class: "grid" }, h("span", { class: "spinner" }));
   const displays = h("div", {});
-  screen(connected.host_name, "Desktops & apps", displays, grid,
-    h("div", { class: "row", style: "margin-top:26px" }, h("button", { class: "btn", onclick: current.back }, "Disconnect")));
+  const actions = h("div", { class: "row", style: "margin-top:26px" }, h("button", { class: "btn", onclick: current.back }, "Disconnect"));
+  screen(connected.host_name, "Desktops & apps", displays, grid, actions);
   try {
     const host = connected;
     if (host.capabilities?.extensions?.includes(1)) {
@@ -279,12 +280,33 @@ async function showApps() {
       } catch (e) { if (connected === host) displays.replaceChildren(h("p", {}, e.message)); }
     }
     const apps = await sl.call("apps");
+    // The game the host kept running (GAME-2): its tile resumes it, others switch to them.
+    const game = host.capabilities?.extensions?.includes(21) ? await sl.call("appSession").catch(() => null) : null;
     if (connected !== host) return;
+    let armed = null;
     grid.replaceChildren(...apps.map((a, i) => {
       const [c1, c2] = tileColors[i % tileColors.length].split(",");
-      return h("button", { class: "card app-tile", "data-app": a.id, style: `--tile: linear-gradient(135deg, ${c1}, ${c2})`, onclick: () => start(a) },
-        h("span", { class: "title" }, a.name), h("span", { class: "sub" }, "Launch"));
+      const mine = game?.id === a.id, sub = h("span", { class: "sub" });
+      const label = mine ? (game.live ? "Running on another viewer · Take over" : `Running · Resume${game.keep_seconds != null ? ` · quits in ${Math.ceil(game.keep_seconds / 60)} min unless resumed` : ""}`) : "Launch";
+      sub.textContent = label;
+      const tile = h("button", { class: "card app-tile" + (mine ? " running" : ""), "data-app": a.id,
+        style: `--tile: linear-gradient(135deg, ${c1}, ${c2})`, onclick: () => {
+          // Starting another game quits the one running: ask with a second click.
+          if (game && !mine && a.id !== "desktop" && armed !== tile) {
+            if (armed) armed.querySelector(".sub").textContent = "Launch";
+            armed = tile;
+            sub.textContent = `Click again to quit ${game.name} and start this`;
+            return;
+          }
+          start(a);
+        } }, h("span", { class: "title" }, a.name), sub);
+      return tile;
     }));
+    if (game) actions.prepend(h("button", { class: "btn", onclick: async e => {
+      e.target.disabled = true;
+      try { await sl.call("appSession", { quit: game.id }); } catch (err) { toast(err.message, true); }
+      if (connected === host) showApps();
+    } }, `Quit ${game.name}`));
     grid.querySelector(".card")?.focus();
     if (host.capabilities?.extensions?.includes(20)) void loadArtwork(host, apps, grid);
   } catch (e) { toast(e.message, true); }
@@ -337,8 +359,21 @@ async function reconnect(saved, app) {
       await cancel(); toast("The host no longer accepts this saved identity. Connect manually to continue.", true); return;
     }
     connected = {addr:saved.addr, ...w};
-    // Resume the desktop only. Reconnection must not relaunch a remote command.
-    if (app.id !== "desktop") { showApps(); return; }
+    // An app comes back only if the host kept it running: reconnecting must not relaunch a
+    // remote command.
+    if (app.id !== "desktop") {
+      const game = w.capabilities?.extensions?.includes(21) ? await sl.call("appSession").catch(() => null) : null;
+      if (id !== flow) return;
+      if (game?.id !== app.id || game.live) { showApps(); return; }
+      try {
+        const info = await sl.call("start", {app:app.id, view_only:true});
+        if (id !== flow) return;
+        activeApp = app;
+        document.body.className = "streaming";
+        toast(`Back in ${app.name} · ${info.width}×${info.height} · View only`);
+      } catch (e) { if (id === flow) { toast(e.message, true); showApps(); } }
+      return;
+    }
     try {
       // A layout change goes back to the picker instead of silently sharing a different screen.
       const info = await sl.call("start", {app:"desktop", target:app.target, view_only:true});

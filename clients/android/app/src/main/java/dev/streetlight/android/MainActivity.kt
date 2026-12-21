@@ -360,27 +360,53 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
 
 /** The host's apps as banner tiles, the desktop first. Pictures come from the host. */
 @Composable private fun AppLauncher(model: ViewerModel, close: () -> Unit) {
+    LaunchedEffect(Unit) { model.refreshGame() }
+    val game = model.hostGame
+    var switching by remember { mutableStateOf<HostApp?>(null) }
+    // Starting another game while the host keeps one quits it: ask first.
+    val choose = { app: HostApp? ->
+        if (app != null && game != null && game.id != app.id) switching = app else { close(); model.launch(app) }
+    }
     AlertDialog(onDismissRequest = close, title = { Text("Start on ${model.hostName.orEmpty()}") }, text = {
-        LazyVerticalGrid(GridCells.Adaptive(170.dp), Modifier.heightIn(max = 420.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item { AppTile("Desktop", null, model.runningApp == null) { close(); model.launch(null) } }
-            items(model.apps, key = { it.id }) { app ->
-                AppTile(app.name, model.artwork[app.id], model.runningApp == app.id, app.id) { close(); model.launch(app) }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (game != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (game.live) "${game.name} is running" else "${game.name} is kept running" +
+                    (game.keepSeconds?.let { ": it quits in ${maxOf(1, (it + 59) / 60)} min unless resumed" } ?: ""),
+                    Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { model.quitGame() }) { Text("Quit ${game.name}") }
+            }
+            LazyVerticalGrid(GridCells.Adaptive(170.dp), Modifier.heightIn(max = 420.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { AppTile("Desktop", null, model.runningApp == null) { choose(null) } }
+                items(model.apps, key = { it.id }) { app ->
+                    AppTile(app.name, model.artwork[app.id], model.runningApp == app.id, app.id,
+                        kept = game?.id == app.id && model.runningApp != app.id) { choose(app) }
+                }
             }
         }
     }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+    switching?.let { app ->
+        AlertDialog(onDismissRequest = { switching = null }, title = { Text("Quit ${game?.name ?: "the game"} and start ${app.name}?") },
+            text = { Text("The host runs one game at a time.") },
+            confirmButton = { TextButton(onClick = { switching = null; close(); model.launch(app) }) { Text("Quit and start") } },
+            dismissButton = { TextButton(onClick = { switching = null }) { Text("Cancel") } })
+    }
 }
 
-@Composable private fun AppTile(name: String, picture: ImageBitmap?, running: Boolean, id: String = "desktop", open: () -> Unit) {
+@Composable private fun AppTile(name: String, picture: ImageBitmap?, running: Boolean, id: String = "desktop",
+                                kept: Boolean = false, open: () -> Unit) {
     val hue = (id.hashCode().toLong() and 0xffff).toFloat() / 0xffff * 360f
     val shape = RoundedCornerShape(8.dp)
     Box(Modifier.fillMaxWidth().aspectRatio(460f / 215f).clip(shape)
         .background(Brush.linearGradient(listOf(Color.hsv(hue, 0.55f, 0.42f), Color.hsv(hue, 0.6f, 0.2f))))
         .border(if (running) 3.dp else 0.dp, if (running) Amber else Color.Transparent, shape)
         .clickable(onClickLabel = "Start") { open() }
-        .semantics { contentDescription = if (running) "$name, running" else name }) {
+        .semantics { contentDescription = if (running) "$name, on screen" else if (kept) "$name, running, resume" else name }) {
         if (picture != null) Image(picture, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 1f to Color(0xC0000000))))
+        if (kept) Text("Running", Modifier.align(Alignment.TopEnd).padding(6.dp)
+            .background(Color(0xCC15803D), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp),
+            color = Color.White, style = MaterialTheme.typography.labelSmall)
         Text(name + if (running) "  ✓" else "", Modifier.align(Alignment.BottomStart).padding(8.dp), color = Color.White,
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
     }

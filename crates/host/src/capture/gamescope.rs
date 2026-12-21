@@ -41,8 +41,9 @@ pub struct Launched {
 }
 
 /// Starts `app` in a headless gamescope of `width`×`height` at `fps` and waits
-/// for its video node. gamescope always stops with the stream: it has no
-/// screen, so a game left running in it would be out of sight and reach.
+/// for its video node. gamescope has no screen, so a game left running in it is
+/// out of sight: the KDE host keeps it only for a while after its stream stops,
+/// for its viewer to come back to (`game_keepalive_secs`), then quits it.
 pub fn launch(app: &App, width: u32, height: u32, fps: u32) -> Result<Launched> {
     let command = app.command.as_deref().context("an app in gamescope needs a command")?;
     if !installed() {

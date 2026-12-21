@@ -437,6 +437,21 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_apps(
     })
 }
 
+/// The host's running game as JSON (`null` for none). A non-null `quit` quits that app first.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_appSession(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    quit: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let peer = lookup(handle)?.peer()?;
+        let session = if quit.is_null() { peer.app_session()? } else { peer.quit_app(&string(env, &quit)?)? };
+        output(env, serde_json::to_value(session)?)
+    })
+}
+
 /// An app's JPEG or PNG from the host, or null when it has none.
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_artwork(

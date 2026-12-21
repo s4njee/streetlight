@@ -1,6 +1,6 @@
 //! The KDE platform, from xv's Linux backend (`xv-server/src/linux.rs`, XV-501).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,20 @@ pub struct Kde {
     service: OnceLock<Weak<Service>>,
     session: Mutex<Option<Session>>,
     input: Arc<Mutex<Input>>,
+    /// A game whose stream stopped, kept running for `keep_game` so its viewer can come back.
+    parked: Arc<Mutex<Option<Parked>>>,
+    parkings: Arc<AtomicU64>,
+    /// `settings.game_keepalive_secs`; zero quits a game with its stream.
+    keep_game: Mutex<Duration>,
+}
+
+struct Parked {
+    id: String,
+    /// The picture size the game was started at; a resume must ask for the same.
+    size: (u32, u32),
+    game: Arc<Mutex<Game>>,
+    until: Instant,
+    generation: u64,
 }
 
 struct Session {
@@ -77,6 +91,9 @@ struct Session {
     _curtain: Option<Arc<Mutex<Curtain>>>,
     _virtual_outputs: Vec<ScreencastHandle>,
     game: Option<Arc<Mutex<Game>>>,
+    /// The game's app id and size, when this stream is a game. Cleared when a viewer quits it,
+    /// so the stop that follows doesn't keep it.
+    game_app: Option<(String, (u32, u32))>,
     running: Arc<AtomicBool>,
     controls: Option<std::thread::JoinHandle<()>>,
 }
@@ -355,6 +372,9 @@ impl Kde {
             service: OnceLock::new(),
             session: Mutex::new(None),
             input: Arc::new(Mutex::new(Input::default())),
+            parked: Arc::new(Mutex::new(None)),
+            parkings: Arc::new(AtomicU64::new(0)),
+            keep_game: Mutex::new(Duration::from_secs(300)),
         })
     }
 
@@ -369,6 +389,63 @@ impl Kde {
     pub fn apply(&self, settings: &Settings) {
         self.embed_cursor.store(settings.embed_cursor, Ordering::Relaxed);
         *self.rc_mode.lock().unwrap() = settings.rc_mode.clone();
+        *self.keep_game.lock().unwrap() = Duration::from_secs(settings.game_keepalive_secs.into());
+    }
+
+    /// Keeps the stopped session's game running, if it still runs and games are kept, and quits
+    /// it when its time is up. A parked game already there is quit: there is one at a time.
+    fn park(&self, session: &mut Session) {
+        // The controls thread holds the game too: stop it first.
+        session.running.store(false, Ordering::Relaxed);
+        if let Some(thread) = session.controls.take() {
+            let _ = thread.join();
+        }
+        let keep = *self.keep_game.lock().unwrap();
+        let (Some(game), Some((id, size))) = (session.game.take(), session.game_app.take()) else {
+            return;
+        };
+        if keep.is_zero() || !game.lock().unwrap().running() {
+            return;
+        }
+        let generation = self.parkings.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(app = %id, seconds = keep.as_secs(), "keeping the game running for its viewer");
+        let old = self.parked.lock().unwrap().replace(Parked { id, size, game, until: Instant::now() + keep, generation });
+        drop(old);
+        let parked = self.parked.clone();
+        std::thread::Builder::new()
+            .name("sl-parked-game".into())
+            .spawn(move || {
+                std::thread::sleep(keep);
+                let mut slot = parked.lock().unwrap();
+                if slot.as_ref().is_some_and(|parked| parked.generation == generation) {
+                    let expired = slot.take();
+                    drop(slot);
+                    tracing::info!(app = expired.as_ref().map(|p| p.id.as_str()), "quitting the kept game: nobody came back for it");
+                    drop(expired);
+                }
+            })
+            .ok();
+    }
+
+    /// Quits a kept game: for the host shutting down, after its streams have stopped. Nothing
+    /// would be left to reach it.
+    pub fn quit_kept_game(&self) {
+        let parked = self.parked.lock().unwrap().take();
+        if let Some(parked) = parked {
+            tracing::info!(app = %parked.id, "quitting the kept game: the host is stopping");
+        }
+    }
+
+    /// The parked game, taken out to stream again if it is `id` at `size` and still running.
+    /// Any other parked game is quit: starting a different one switches games.
+    fn unpark(&self, id: &str, size: (u32, u32)) -> Option<Arc<Mutex<Game>>> {
+        let parked = self.parked.lock().unwrap().take()?;
+        if parked.id == id && parked.size == size && parked.game.lock().unwrap().running() {
+            tracing::info!(app = id, "resuming the kept game");
+            return Some(parked.game);
+        }
+        tracing::info!(app = %parked.id, "quitting the kept game for another start");
+        None
     }
 
     /// For the person at the host using a file picker: lets go of all remote input held down and
@@ -420,7 +497,7 @@ impl Kde {
         &self,
         epoch: u64,
         format: &StreamFormat,
-        game: Option<Game>,
+        game: Option<(Arc<Mutex<Game>>, String)>,
     ) -> Result<Session> {
         let service = self.service().context("server is shutting down")?;
         let bitrate = service
@@ -429,10 +506,12 @@ impl Kde {
         let force_idr = Arc::new(AtomicBool::new(true));
         // For All: the layout the stream was set up for. A change ends it.
         let mut watched = None;
+        let game_app = game.as_ref().map(|(_, id)| (id.clone(), (format.width, format.height)));
+        let game = game.map(|(game, _)| game);
         let (source, target, capture_size, virtual_outputs, curtain) = if let Some(game) = &game
         {
             let size = (format.width, format.height);
-            let (node, input) = game.capture(size);
+            let (node, input) = game.lock().unwrap().capture(size);
             let (outputs, curtain) = if let Some(mode) = format.curtain {
                 // The game is captured in gamescope. Keep a separate virtual output for KWin
                 // while its local outputs are disabled.
@@ -540,7 +619,6 @@ impl Kde {
         };
 
         // Follow the service's bitrate and keyframe requests.
-        let game = game.map(|game| Arc::new(Mutex::new(game)));
         let running = Arc::new(AtomicBool::new(true));
         let curtain = curtain.map(|curtain| Arc::new(Mutex::new(curtain)));
         let controls = {
@@ -691,6 +769,7 @@ impl Kde {
             _curtain: curtain,
             _virtual_outputs: virtual_outputs,
             game,
+            game_app,
             app: None,
             _placement: None,
             running,
@@ -702,7 +781,7 @@ impl Kde {
         &self,
         epoch: u64,
         format: &StreamFormat,
-        game: Option<Game>,
+        game: Option<(Arc<Mutex<Game>>, String)>,
     ) -> Result<(), String> {
         let previous = self.session.lock().unwrap().take();
         self.release_input();
@@ -1127,8 +1206,11 @@ impl DesktopPlatform for Kde {
                 format!("{e:#}")
             });
         }
-        let game = start_game(app, format, allowed).map_err(|e| format!("{e:#}"))?;
-        self.begin(epoch, format, Some(game))
+        let game = match self.unpark(&app.id, (format.width, format.height)) {
+            Some(game) => game,
+            None => Arc::new(Mutex::new(start_game(app, format, allowed).map_err(|e| format!("{e:#}"))?)),
+        };
+        self.begin(epoch, format, Some((game, app.id.clone())))
     }
 
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
@@ -1144,11 +1226,60 @@ impl DesktopPlatform for Kde {
                 None
             }
         };
-        if let Some(session) = session {
+        if let Some(mut session) = session {
+            self.park(&mut session);
             drop(session);
             self.release_input();
             tracing::info!(epoch, "capture stopped");
         }
+    }
+
+    fn app_session(&self) -> Option<(String, bool, Option<Duration>)> {
+        if let Some((id, _)) = self.session.lock().unwrap().as_ref().and_then(|s| s.game_app.as_ref()) {
+            return Some((id.clone(), true, None));
+        }
+        let mut parked = self.parked.lock().unwrap();
+        if parked.as_ref().is_some_and(|p| !p.game.lock().unwrap().running()) {
+            // It quit on its own while kept.
+            let gone = parked.take();
+            drop(parked);
+            drop(gone);
+            return None;
+        }
+        parked.as_ref().map(|p| (p.id.clone(), false, Some(p.until.saturating_duration_since(Instant::now()))))
+    }
+
+    fn quit_app(&self, id: &str) -> bool {
+        let parked = {
+            let mut slot = self.parked.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.id == id) { slot.take() } else { None }
+        };
+        if parked.is_some() {
+            drop(parked);
+            return true;
+        }
+        // The live game: end its stream without keeping it.
+        let epoch = {
+            let mut session = self.session.lock().unwrap();
+            match session.as_mut() {
+                Some(s) if s.game_app.as_ref().is_some_and(|(app, _)| app == id) => {
+                    s.game_app = None;
+                    Some(s.epoch)
+                }
+                _ => None,
+            }
+        };
+        let Some(epoch) = epoch else { return false };
+        if let Some(service) = self.service() {
+            service.disconnect_viewer_epoch(epoch, b"the game was quit");
+        }
+        self.stop(epoch);
+        true
+    }
+
+    fn resume_size(&self, id: &str) -> Option<(u32, u32)> {
+        let parked = self.parked.lock().unwrap();
+        parked.as_ref().filter(|p| p.id == id).map(|p| p.size)
     }
 
     fn accepts_gamepads(&self) -> bool {

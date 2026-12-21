@@ -111,9 +111,13 @@ page's **Game library** hides games. *Left:* Lutris, Heroic and emulators. None 
 the test PC.
 *Done when:* a fresh host lists installed games with no hand editing.
 
-**GAME-2 · Resume, quit and switch games (M).** Show what's running and offer **Resume**,
-**Quit** and **Switch**. Keep the game alive for a set time after a dropout. gamescope apps
-currently stop with the stream, so a network blip can end a game.
+**GAME-2 · Resume, quit and switch games (M). Built 2026-12-20.** Show what's running and offer **Resume**,
+**Quit** and **Switch**. Keep the game alive for a set time after a dropout.
+*Built:* the KDE host keeps a gamescope game for `game_keepalive_secs` (default 5 min) after any
+stop, and resumes it at its own size (extension 21, `APP_SESSION`). After a dropout, every viewer
+goes back into it, but only if it is still kept. App lists and the host page show it with
+**Quit**, and starting another game asks first. Checked live with the Linux viewer and a test game
+in gamescope. Not covered: KWin apps, which still follow `stop_on_disconnect`.
 *Done when:* a dropped viewer returns to the same game, including in gamescope.
 
 **GAME-3 · Verified 120, 144 and 165 Hz (M).** The host accepts up to 240 fps, but high

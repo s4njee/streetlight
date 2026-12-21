@@ -61,6 +61,8 @@ final class ViewerModel: ObservableObject {
         let id = UUID()
         let fingerprint: String
         let routes: [String]
+        /// The app on screen when the connection dropped: resumed only if the host kept it.
+        var app: String?
         var attempts = 0
     }
 
@@ -83,6 +85,8 @@ final class ViewerModel: ObservableObject {
     /// The host's apps, when this device may start them, and the one on screen (nil: the desktop).
     @Published private(set) var apps: [RemoteApp] = []
     @Published private(set) var runningApp: String?
+    /// The game the host keeps running (GAME-2), as last asked.
+    @Published private(set) var hostGame: RemoteAppSession?
     /// Pictures for `apps`, from the host.
     @Published private(set) var artwork: [String: Image] = [:]
     @Published private(set) var pictureNotice: String?
@@ -126,6 +130,7 @@ final class ViewerModel: ObservableObject {
     private var hasDisplaySelection = false
     /// The app the next start asks for. A reconnect clears it: it never relaunches a remote command.
     private var wantedApp: String?
+    private var hasAppSessions = false
     private weak var appsLoaded: ViewerAttempt?
     private var hostAllowsHEVC = false
     private var hostAllowsHighMotion = false
@@ -292,6 +297,7 @@ final class ViewerModel: ObservableObject {
         hasGamepad = welcome.capabilities?.gamepad == true
         hasClipboard = welcome.capabilities?.textClipboard == true
         hasChat = welcome.capabilities?.sessionChat == true
+        hasAppSessions = welcome.capabilities?.appSessions == true
         hasFiles = welcome.capabilities?.fileExchange == true
         if !hasTouch { inputMode = .trackpad }
         else if !hasKeyboardMouse { inputMode = .directTouch }
@@ -347,13 +353,17 @@ final class ViewerModel: ObservableObject {
         let hasDisplaySelection = hasDisplaySelection
         let wanted = requested ?? displayTarget
         let quality = quality
-        let app = wantedApp
+        let wantedApp = wantedApp
+        // Back after a dropout: into the same game if the host kept it, never relaunching one.
+        let resume = wantedApp == nil && hasAppSessions ? recovery?.app : nil
         work.async { [weak self] in
             guard !attempt.isCancelled, let peer = attempt.peer else { return }
+            var app = wantedApp
             let result = Result {
                 // The previous receiver must leave all native callbacks before
                 // a replacement attaches to this same authenticated transport.
                 if replacing { peer.stop() }
+                if let resume, ((try? peer.appSession(quit: nil)) ?? nil)?.resumes(resume) == true { app = resume }
                 if let app {
                     let format = try peer.start(media, app: app, quality: quality)
                     return (format, RemoteDisplayList?.none, RemoteDisplayTarget?.none, false)
@@ -364,7 +374,7 @@ final class ViewerModel: ObservableObject {
                 let format = try peer.start(media, target: target, quality: quality)
                 return (format, displays, target, changed)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [app] in
                 guard let self, self.current === attempt, self.media === media else { return }
                 switch result {
                 case let .success((format, displays, target, changed)):
@@ -372,6 +382,8 @@ final class ViewerModel: ObservableObject {
                     self.displayList = displays
                     self.displayTarget = target
                     self.runningApp = app
+                    self.wantedApp = app // A codec fallback restarts the same thing.
+                    if let app, let game = self.hostGame, game.id != app { self.hostGame = nil }
                     self.loadApps(attempt)
                     self.pictureNotice = changed ? "The selected display is no longer shared. Showing the host’s default in view-only mode." : nil
                     self.grant = attempt.peer?.grant
@@ -409,7 +421,7 @@ final class ViewerModel: ObservableObject {
                                 .reduce(into: [String]()) { routes, route in
                                     if !routes.contains(route) { routes.append(route) }
                                 }
-                            self.recovery = Recovery(fingerprint: fingerprint, routes: routes)
+                            self.recovery = Recovery(fingerprint: fingerprint, routes: routes, app: self.runningApp)
                         }
                         self.scheduleRecovery()
                     } else { self.end(reason) }
@@ -662,14 +674,42 @@ final class ViewerModel: ObservableObject {
         start(current, replacing: true)
     }
 
+    /// Asks the host again which game it keeps, for the app grid as it opens.
+    func refreshGame() {
+        guard hasAppSessions, let current, let peer = current.peer else { return }
+        chatWork.async { [weak self] in
+            let game = (try? peer.appSession(quit: nil)) ?? nil
+            DispatchQueue.main.async {
+                guard let self, self.current === current else { return }
+                self.hostGame = game
+            }
+        }
+    }
+
+    /// Quits the game the host keeps. If it is on screen here, the desktop comes back first:
+    /// leaving the game hands it to the host to keep, and then it is quit.
+    func quitGame() {
+        guard let game = hostGame, let current, let peer = current.peer else { return }
+        if runningApp == game.id { launch(nil) }
+        work.async { [weak self] in
+            let after = (try? peer.appSession(quit: game.id)) ?? nil
+            DispatchQueue.main.async {
+                guard let self, self.current === current else { return }
+                self.hostGame = after
+            }
+        }
+    }
+
     private func loadApps(_ attempt: ViewerAttempt) {
         guard appsLoaded !== attempt, let peer = attempt.peer else { return }
         appsLoaded = attempt
         chatWork.async { [weak self] in
             let apps = (try? peer.apps()) ?? []
+            let game = (try? peer.appSession(quit: nil)) ?? nil
             DispatchQueue.main.async {
                 guard let self, self.current === attempt else { return }
                 self.apps = apps
+                self.hostGame = game
             }
             // One at a time, behind clipboard and chat; a tile shows its colours until then.
             for app in apps {
@@ -741,6 +781,7 @@ final class ViewerModel: ObservableObject {
         media = nil
         displayList = nil
         apps = []
+        hostGame = nil
         artwork = [:]
         runningApp = nil
         wantedApp = nil

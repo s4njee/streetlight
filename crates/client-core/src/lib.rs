@@ -161,6 +161,7 @@ enum Cmd {
     ListApps { reply: oneshot::Sender<Result<Vec<AppInfo>>> },
     ListAppDetails { reply: oneshot::Sender<Result<Vec<AppDetails>>> },
     AppArtwork { id: String, reply: oneshot::Sender<Result<Option<Vec<u8>>>> },
+    AppSession { quit: Option<String>, reply: oneshot::Sender<Result<Option<control::AppSession>>> },
     ListWakeTargets { reply: oneshot::Sender<Result<Vec<WakeTarget>>> },
     RelayWake { targets: Vec<WakeTarget>, reply: oneshot::Sender<Result<control::WakeRelayReply>> },
     ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
@@ -422,6 +423,25 @@ impl Client {
     pub fn app_artwork(&self, id: &str) -> Result<Option<Vec<u8>>> {
         if !self.supports_app_artwork() { return Ok(None); }
         self.call(|reply| Cmd::AppArtwork { id: id.to_owned(), reply })
+    }
+
+    /// Whether the host keeps games running after their stream stops and reports them.
+    pub fn supports_app_sessions(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::APP_SESSION))
+    }
+
+    /// The game the host is running for viewers: live on a stream, or kept to be resumed by
+    /// starting the same app. None from hosts that don't keep games.
+    pub fn app_session(&self) -> Result<Option<control::AppSession>> {
+        if !self.supports_app_sessions() { return Ok(None); }
+        self.call(|reply| Cmd::AppSession { quit: None, reply })
+    }
+
+    /// Quits that game. Stop this viewer's own stream of it first: quitting a live game ends
+    /// its viewer's connection. Returns the game session as it is afterwards.
+    pub fn quit_app(&self, id: &str) -> Result<Option<control::AppSession>> {
+        anyhow::ensure!(self.supports_app_sessions(), "this host does not keep games running");
+        self.call(|reply| Cmd::AppSession { quit: Some(id.to_owned()), reply })
     }
 
     pub fn wake_targets(&self) -> Result<Option<Vec<WakeTarget>>> {
@@ -1087,6 +1107,18 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
                 }
             }.await;
             let _ = reply.send(r);
+        }
+        Cmd::AppSession { quit, reply } => {
+            let result = async {
+                let msg = match quit { Some(id) => ClientMsg::QuitApp(id), None => ClientMsg::AppSession };
+                net::send_msg(tx, &msg).await?;
+                match next_reply(rx, shared).await? {
+                    HostMsg::AppSession(session) => Ok(session),
+                    HostMsg::Error(error) => bail!("{error}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(result);
         }
         Cmd::AppArtwork { id, reply } => {
             let result = async {

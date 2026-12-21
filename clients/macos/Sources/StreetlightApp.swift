@@ -154,10 +154,12 @@ struct ViewerWindow: View {
                     Button { launcher.toggle() } label: { Label("Apps", systemImage: "square.grid.2x2").labelStyle(.iconOnly) }
                         .buttonStyle(ChromeButton()).help("Start an app or game on the host")
                         .popover(isPresented: $launcher, arrowEdge: .bottom) {
-                            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp) { app in
+                            AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp,
+                                        game: model.hostGame, quit: { model.quitGame() }) { app in
                                 launcher = false
                                 model.launch(app)
                             }
+                            .onAppear { model.refreshGame() }
                         }
                 }
                 Button { model.control.toggle() } label: {

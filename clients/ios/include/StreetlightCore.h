@@ -27,6 +27,8 @@ int32_t sl_pair(const SLClient *c, const char *pin, char **err);
 char *sl_apps_json(const SLClient *c, char **err);
 // An app's JPEG or PNG from the host: its length, 0 for none, or -1 with err set.
 #define SL_MAX_APP_ARTWORK (768 * 1024)
+// The host's running game as JSON ("null" for none); a non-NULL quit quits that app id first.
+char *sl_app_session_json(const SLClient *c, const char *quit, char **err);
 intptr_t sl_app_artwork(const SLClient *c, const char *id, uint8_t *out, size_t capacity, char **err);
 char *sl_start(const SLClient *c, const char *request_json, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
 // configure runs synchronously before any media callback. Return false to reject the format.

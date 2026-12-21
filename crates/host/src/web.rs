@@ -400,6 +400,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/viewer/disconnect", post(service_disconnect))
         .route("/api/settings", get(service_settings).put(service_save_settings))
         .route("/api/library", get(service_library))
+        .route("/api/game/quit", post(service_quit_game))
         .fallback(get(static_file).with_state(token))
         .with_state(host)
         .layer(middleware::from_fn_with_state(api, guard));
@@ -436,6 +437,9 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
             "app_id": app.as_ref().map(|a| a.0.clone()),
             "app_pid": app.as_ref().map(|a| a.1),
             "app_running": app.as_ref().is_some_and(|a| a.2),
+            // A game kept running after its stream stopped, and how long it has left.
+            "kept_game": host.kde.app_session().filter(|game| !game.1)
+                .map(|(id, _, left)| json!({ "id": id, "seconds_left": left.map_or(0, |left| left.as_secs()) })),
         },
         "pending": pending,
         "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
@@ -462,6 +466,17 @@ async fn service_pin(State(host): State<Arc<crate::desktop::Host>>, Json(b): Jso
 async fn service_sharing(State(host): State<Arc<crate::desktop::Host>>, Json(sharing): Json<Sharing>) -> StatusCode {
     match tokio::task::spawn_blocking(move || host.service.set_sharing(sharing.enabled)).await {
         Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Quits the kept game, for the person at the host.
+async fn service_quit_game(State(host): ServiceHost, Json(body): Json<serde_json::Value>) -> StatusCode {
+    use streetlight_host_core::desktop::DesktopPlatform;
+    let Some(id) = body["id"].as_str().map(str::to_owned) else { return StatusCode::BAD_REQUEST };
+    match tokio::task::spawn_blocking(move || host.kde.quit_app(&id)).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

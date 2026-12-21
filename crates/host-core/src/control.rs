@@ -170,6 +170,10 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn app_details(&self, _fingerprint: &str) -> Vec<AppDetails> {
         self.apps().into_iter().map(AppDetails::from).collect()
     }
+    /// The game running for viewers, for a device allowed to start apps.
+    fn app_session(&self, _fingerprint: &str) -> Option<streetlight_proto::control::AppSession> { None }
+    /// Quits that game; returns the session as it is afterwards.
+    fn quit_app(&self, _fingerprint: &str, _id: &str) -> Option<streetlight_proto::control::AppSession> { None }
     /// A picture for an app this device may see in `app_details`, at most `MAX_APP_ARTWORK`.
     fn app_artwork(&self, _fingerprint: &str, _id: &str) -> Option<Vec<u8>> { None }
     fn start(&self, req: StreamRequest, owner: u64, client: String, fingerprint: &str, peer: std::net::SocketAddr, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)>;
@@ -262,6 +266,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut encoder_profiles = None;
     let mut app_details = false;
     let mut app_artwork = false;
+    let mut app_session = false;
     let mut wake_targets = false;
     let mut wake_relay = false;
     let mut curtain = false;
@@ -278,6 +283,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         files = capabilities.extensions.contains(&transfer::FILE_TRANSFER);
         app_details = capabilities.extensions.contains(&APP_DETAILS);
         app_artwork = capabilities.extensions.contains(&streetlight_proto::control::APP_ARTWORK);
+        app_session = capabilities.extensions.contains(&streetlight_proto::control::APP_SESSION);
         wake_targets = capabilities.extensions.contains(&WAKE_TARGETS);
         wake_relay = capabilities.extensions.contains(&streetlight_proto::control::WAKE_RELAY);
         curtain = capabilities.extensions.contains(&streetlight_proto::control::CURTAIN);
@@ -349,6 +355,15 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 HostMsg::WakeRelayResult(reply)
             }
             ClientMsg::RelayWake(_) => HostMsg::WakeRelayResult(streetlight_proto::control::WakeRelayReply::Denied),
+            ClientMsg::AppSession | ClientMsg::QuitApp(_) if !app_session => HostMsg::Error("app sessions are unavailable".into()),
+            ClientMsg::AppSession | ClientMsg::QuitApp(_) => {
+                let (state, fingerprint) = (state.clone(), if guest { String::new() } else { fingerprint.clone() });
+                let session = tokio::task::spawn_blocking(move || match msg {
+                    ClientMsg::QuitApp(id) => state.quit_app(&fingerprint, &id),
+                    _ => state.app_session(&fingerprint),
+                }).await?;
+                HostMsg::AppSession(session)
+            }
             ClientMsg::AppArtwork(_) if !app_artwork => HostMsg::Error("app artwork is unavailable".into()),
             ClientMsg::AppArtwork(id) => {
                 let (state, fingerprint, wanted) = (state.clone(), fingerprint.clone(), id.clone());

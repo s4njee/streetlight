@@ -10,10 +10,51 @@ import AppKit
 struct AppLauncher: View {
     let apps: [RemoteApp]
     let artwork: [String: Image]
+    /// What this viewer shows now; nil is the desktop.
     let running: String?
+    /// The game the host keeps running, which starting another one quits.
+    var game: RemoteAppSession? = nil
+    var quit: (() -> Void)? = nil
     let launch: (RemoteApp?) -> Void
+    @State private var switching: RemoteApp?
 
     var body: some View {
+        VStack(spacing: 0) {
+            if let game, let quit {
+                HStack {
+                    Text(game.live ? "\(game.name) is running" : "\(game.name) is kept running\(Self.left(game))")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Quit \(game.name)", role: .destructive, action: quit)
+                        .accessibilityIdentifier("quitGame")
+                }
+                .padding([.horizontal, .top], 14)
+            }
+            grid
+        }
+        .confirmationDialog(switching.map { "Quit \(game?.name ?? "the game") and start \($0.name)?" } ?? "",
+                            isPresented: Binding(get: { switching != nil }, set: { if !$0 { switching = nil } }),
+                            titleVisibility: .visible) {
+            Button("Quit and start", role: .destructive) {
+                if let app = switching { launch(app) }
+                switching = nil
+            }
+            Button("Cancel", role: .cancel) { switching = nil }
+        } message: { Text("The host runs one game at a time.") }
+    }
+
+    private static func left(_ game: RemoteAppSession) -> String {
+        guard let seconds = game.keep_seconds else { return "" }
+        return ": it quits in \(max(1, (Int(seconds) + 59) / 60)) min unless resumed"
+    }
+
+    /// Starting another game while the host keeps one quits it: ask first.
+    private func choose(_ app: RemoteApp?) {
+        if let app, let game, game.id != app.id { switching = app; return }
+        launch(app)
+    }
+
+    private var grid: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 12)], spacing: 12) {
                 tile(nil)
@@ -27,7 +68,8 @@ struct AppLauncher: View {
     private func tile(_ app: RemoteApp?) -> some View {
         let name = app?.name ?? "Desktop"
         let current = running == app?.id
-        return Button { launch(app) } label: {
+        let kept = app != nil && game?.id == app?.id && !current
+        return Button { choose(app) } label: {
             Color.clear
                 .aspectRatio(460 / 215, contentMode: .fit)
                 .background { picture(app) }
@@ -36,6 +78,8 @@ struct AppLauncher: View {
                         Text(name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
                         Spacer(minLength: 4)
                         if current { Image(systemName: "checkmark.circle.fill") }
+                        else if kept { Text("Running").font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(.green.opacity(0.8), in: Capsule()) }
                     }
                     .foregroundStyle(.white)
                     .padding(8)
@@ -47,7 +91,7 @@ struct AppLauncher: View {
                 .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(current ? "\(name), running" : name)
+        .accessibilityLabel(current ? "\(name), on screen" : kept ? "\(name), running, resume" : name)
         .accessibilityIdentifier("app-\(app?.id ?? "desktop")")
     }
 

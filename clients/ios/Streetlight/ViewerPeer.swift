@@ -24,6 +24,7 @@ struct ViewerCapabilities: Decodable {
     var displaySelection: Bool { extensions.contains(1) }
     var textClipboard: Bool { extensions.contains(2) }
     var sessionChat: Bool { extensions.contains(3) }
+    var appSessions: Bool { extensions.contains(21) }
     var fileExchange: Bool { extensions.contains(4) }
 
     init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
@@ -197,6 +198,8 @@ extension ViewerPeer {
     func apps() throws -> [RemoteApp] { [] }
     /// An app's JPEG or PNG from the host itself, or nil.
     func artwork(_ id: String) -> Data? { nil }
+    /// The game the host keeps running; with `quit`, quits that app first.
+    func appSession(quit: String?) throws -> RemoteAppSession? { nil }
     /// A stream of one app from `apps()`, on a monitor of its own when the host can make one.
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         throw CoreError("This viewer cannot start apps.")
@@ -339,6 +342,14 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
 
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         try start(media, target: nil, quality: quality, app: app)
+    }
+
+    func appSession(quit: String?) throws -> RemoteAppSession? {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = CoreClient.take(sl_app_session_json(handle, quit, &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "The host did not say which game is running.")
+        }
+        return RemoteAppSession.decode(json)
     }
 
     func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat {

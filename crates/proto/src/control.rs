@@ -30,6 +30,9 @@ pub const SEALED_PROBE: u16 = 19;
 pub const APP_ARTWORK: u16 = 20;
 /// The largest picture the host sends: Steam's portrait capsules are well under this.
 pub const MAX_APP_ARTWORK: usize = 768 * 1024;
+/// The host keeps a game running for a while after its stream stops, and answers
+/// `ClientMsg::AppSession` and `ClientMsg::QuitApp` about it.
+pub const APP_SESSION: u16 = 21;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
@@ -160,6 +163,16 @@ pub struct AppDetails {
     pub artwork_url: Option<String>,
 }
 
+/// The game the host is running for viewers: on a stream now (`live`), or kept running after its
+/// stream stopped, to be resumed by starting the same app id within `keep_seconds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSession {
+    pub id: String,
+    pub name: String,
+    pub live: bool,
+    pub keep_seconds: Option<u32>,
+}
+
 /// A JPEG or PNG for one app, or none when the host has no picture for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppArtwork {
@@ -215,6 +228,10 @@ pub enum ClientMsg {
     ResizePlayVideo { epoch: u64, width: u32, height: u32 },
     /// The picture for an app id from the app list. Needs `APP_ARTWORK`.
     AppArtwork(String),
+    /// Which game is running, if any. Needs `APP_SESSION`; answered with `HostMsg::AppSession`.
+    AppSession,
+    /// Quit that game, live or kept. Answered with `HostMsg::AppSession` as it is afterwards.
+    QuitApp(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +256,7 @@ pub enum HostMsg {
     WakeRelayResult(WakeRelayReply),
     InputOnlyStarted { epoch: u64 },
     AppArtwork(AppArtwork),
+    AppSession(Option<AppSession>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

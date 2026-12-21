@@ -70,6 +70,7 @@
     <p id="state"><span class="dot"></span>Idle — waiting for a client.</p>
     <div class="row"><button id="sharing">Pause sharing</button><button id="disconnect" hidden>Disconnect viewer</button></div>
     <div class="stat" id="stats" hidden></div>
+    <div class="row" id="kept" hidden><span id="kept-text"></span><button id="kept-quit" class="danger">Quit game</button></div>
   </section>
 
   <section>
@@ -111,6 +112,7 @@
       <select id="rc_mode"><option>VBR</option><option>CBR</option><option>QVBR</option></select>
       <label for="adaptive_bitrate">Adapt bitrate to network</label><input id="adaptive_bitrate" type="checkbox" style="justify-self:start">
       <label for="embed_cursor">Draw cursor in video</label><input id="embed_cursor" type="checkbox" style="justify-self:start">
+      <label for="game_keepalive_secs">Keep a game running after its viewer leaves (seconds, 0 to quit at once)</label><input id="game_keepalive_secs" type="number" min="0" max="86400" step="30">
       <span></span><div class="row"><button class="primary">Save</button><span id="savemsg" class="muted"></span></div>
     </form>
   </section>
@@ -333,6 +335,12 @@ async function refresh() {
   $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
   $("sharing").textContent = isSharing ? "Pause sharing" : "Resume sharing";
   $("disconnect").hidden = !st.streaming;
+  const kept = st.kept_game;
+  $("kept").hidden = !kept;
+  if (kept) {
+    text($("kept-text"), `${kept.id} keeps running for its viewer to come back: it quits in ${Math.ceil(kept.seconds_left / 60)} min.`);
+    $("kept-quit").onclick = async () => { await api("/api/game/quit", { method: "POST", body: JSON.stringify({ id: kept.id }) }).catch(() => {}); refresh(); };
+  }
   $("stats").hidden = !st.streaming;
   if (st.streaming) {
     const fb = st.last_feedback || {};
@@ -442,7 +450,7 @@ async function loadLibrary() {
 async function loadSettings() {
   settings = await api("/api/settings");
   savedCommands = commands();
-  for (const k of ["host_name", "render_node", "max_bitrate_kbps", "rc_mode"]) $(k).value = settings[k];
+  for (const k of ["host_name", "render_node", "max_bitrate_kbps", "rc_mode", "game_keepalive_secs"]) $(k).value = settings[k];
   $("embed_cursor").checked = settings.embed_cursor;
   $("adaptive_bitrate").checked = settings.adaptive_bitrate;
   renderApps();
@@ -466,6 +474,7 @@ $("settings").onsubmit = e => {
   settings.render_node = $("render_node").value;
   settings.max_bitrate_kbps = +$("max_bitrate_kbps").value;
   settings.rc_mode = $("rc_mode").value;
+  settings.game_keepalive_secs = Math.max(0, Math.min(86400, Math.round(+$("game_keepalive_secs").value || 0)));
   settings.embed_cursor = $("embed_cursor").checked;
   settings.adaptive_bitrate = $("adaptive_bitrate").checked;
   saveSettings();

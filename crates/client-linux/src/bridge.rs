@@ -238,6 +238,15 @@ fn handle(msg: Value) {
             let Some(c) = client() else { return resolve(id, Err("not connected".into())) };
             background(id, move || c.apps().map(|a| json!(a.iter().map(|a| json!({"id": a.id, "name": a.name})).collect::<Vec<_>>())).map_err(err));
         }
+        // The game the host is running for viewers (null for none); {quit: id} quits it first.
+        "appSession" => {
+            let Some(c) = client() else { return resolve(id, Err("not connected".into())) };
+            let quit = args.get("quit").and_then(Value::as_str).map(str::to_owned);
+            background(id, move || {
+                let session = match quit { Some(app) => c.quit_app(&app), None => c.app_session() };
+                session.map(|session| json!(session)).map_err(err)
+            });
+        }
         // An app's picture from the host, as a data URL, or null when it has none.
         "appArtwork" => {
             let Some(c) = client() else { return resolve(id, Err("not connected".into())) };

@@ -581,3 +581,30 @@ read from Steam's local cache, and the host page hides games.
   picture, but it didn't run: the MacBook's simulator support still needs updating.
 - **Android:** the app and its device tests built (JNI ABI 2 gains `artwork`). The device tests
   didn't run: no device was attached.
+
+## Resume, quit and switch games (GAME-2, 2026-12-20)
+
+The KDE host keeps a game in gamescope running after its stream stops (`game_keepalive_secs`,
+default 300). Viewers learn about it through extension 21, `APP_SESSION`. Both live tests run
+`vkcube` in a headless gamescope as the game, in private network and mount namespaces beside the
+installed host. Nothing appeared on the desktop, and no real game was started.
+
+- **`scripts/game-resume.sh` passed** (command-line viewer, keep time 12 s):
+  - a viewer killed mid-stream left the game running and kept
+  - starting it again, asking for 1920×1080, resumed the same gamescope at its 1280×720
+  - Quit on the host page ended it
+  - an unclaimed game quit after 12 s
+  - stopping the host quit a kept game (this found a bug, now fixed: the host left it running)
+- **`scripts/viewer-games.sh` passed** (the Linux viewer):
+  - an 8 s network blip (100% loss on loopback) cut the viewer off mid-game
+  - it reconnected by itself, into the same gamescope ("Back in Cube")
+  - leaving the stream showed the game in the app list as "Running · Resume", with **Quit Cube**
+  - Quit ended it, and no gamescope was left
+- **Service tests** (`desktop_service`, 19 passed): kept games are reported only to devices
+  allowed to start apps, Quit works, and a resume asks for the kept size.
+- **Mac:** a new check covers decoding a kept game, and that a viewer resumes only its own game,
+  with time left.
+- **iOS:** two new tests: a dropped viewer comes back only to a kept game, and Quit and Switch.
+  They compile but didn't run, because the MacBook's simulator support still needs updating.
+- **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
+  The device tests didn't run: no device was attached.

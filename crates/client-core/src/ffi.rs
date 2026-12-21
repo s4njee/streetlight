@@ -277,6 +277,24 @@ pub unsafe extern "C" fn sl_app_artwork(c: *const Client, id: *const c_char, out
     }
 }
 
+/// The game the host is running for viewers, as JSON (`null` for none): `{"id","name","live",
+/// "keep_seconds"}`. With `quit` non-null, quits that game first; stop this viewer's own stream
+/// of it before. Returns NULL with `err` set on failure.
+///
+/// # Safety
+/// `c` must be a live handle, and `quit` NULL or a NUL-terminated string. Every non-null output
+/// pointer must point to writable, aligned pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_app_session_json(c: *const Client, quit: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    let c = unsafe { &*c };
+    let result = if quit.is_null() { c.app_session() }
+        else { c.quit_app(&unsafe { std::ffi::CStr::from_ptr(quit) }.to_string_lossy()) };
+    match result.and_then(|session| Ok(serde_json::to_string(&session)?)) {
+        Ok(json) => out_string(json),
+        Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
+    }
+}
+
 struct CSink {
     ctx: *mut c_void,
     configure: Option<ConfigureCb>,

@@ -40,6 +40,8 @@ final class ViewerModel: ObservableObject {
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
     /// The host's apps, when this Mac may start them, and the one on screen (nil: the desktop).
     @Published private(set) var apps: [RemoteApp] = []
+    /// The game the host keeps running (GAME-2), as last asked.
+    @Published private(set) var hostGame: RemoteAppSession?
     /// Pictures for `apps`, as the host sends them.
     @Published private(set) var artwork: [String: Image] = [:]
     @Published private(set) var runningApp: String?
@@ -64,6 +66,8 @@ final class ViewerModel: ObservableObject {
 
     private struct Retry {
         let target, fingerprint: String
+        /// The app on screen when the connection dropped: resumed only if the host kept it.
+        var app: String?
         var number = 0
     }
 
@@ -185,12 +189,30 @@ final class ViewerModel: ObservableObject {
     private func start(_ peer: CorePeer, id: UUID, capabilities: DesktopCapabilities?) {
         self.capabilities = capabilities
         guard let (request, listDisplays) = desktopRequest(capabilities) else { return }
-        runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+        if let resume = retry?.app, capabilities?.appSessions == true {
+            // Back after a dropout: into the same game if the host kept it, never relaunching one.
+            phase = .starting
+            work.async { [weak self] in
+                let game = (try? peer.appSession()) ?? nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == id else { return }
+                    if game?.resumes(resume) == true, let app = self.appRequest(resume, codec: request.codec) {
+                        self.runStream(peer, id: id, request: app, selection: nil, listDisplays: false)
+                    } else {
+                        self.runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+                    }
+                }
+            }
+        } else {
+            runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+        }
         exchanges.async { [weak self] in
             let apps = (try? peer.apps()) ?? []
+            let game = (try? peer.appSession()) ?? nil
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == id else { return }
                 self.apps = apps
+                self.hostGame = game
             }
             // One at a time, behind any other exchange; a tile shows its colours until then.
             for app in apps {
@@ -229,10 +251,8 @@ final class ViewerModel: ObservableObject {
         guard phase == .viewing, app?.id != runningApp, let peer, let previous = media, let info else { return }
         let request: StreamRequest, listDisplays: Bool
         if let app {
-            guard apps.contains(app) else { return }
-            let own = capabilities?.virtual_display != false
-            let (width, height) = own ? virtualResolution.dimensions : (1920, 1080)
-            request = StreamRequest(display: .init(width: width, height: height, virtual_display: own), codec: info.codec, app: app.id)
+            guard apps.contains(app), let wanted = appRequest(app.id, codec: info.codec) else { return }
+            request = wanted
             listDisplays = false
         } else {
             guard let desktop = desktopRequest(capabilities) else { return }
@@ -242,6 +262,42 @@ final class ViewerModel: ObservableObject {
         input.peer = nil
         focused = false
         runStream(peer, id: generation, request: request, selection: nil, listDisplays: listDisplays, previous: previous)
+    }
+
+    /// An app stream, on a monitor of its own when the host can make one. A kept game resumes at
+    /// its own size whatever this asks for.
+    private func appRequest(_ id: String, codec: Codec) -> StreamRequest? {
+        let own = capabilities?.virtual_display != false
+        let (width, height) = own ? virtualResolution.dimensions : (1920, 1080)
+        return StreamRequest(display: .init(width: width, height: height, virtual_display: own), codec: codec, app: id)
+    }
+
+    /// Asks the host again which game it keeps, for the app grid as it opens.
+    func refreshGame() {
+        guard let peer, capabilities?.appSessions == true else { return }
+        let id = generation
+        exchanges.async { [weak self] in
+            let game = (try? peer.appSession()) ?? nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.hostGame = game
+            }
+        }
+    }
+
+    /// Quits the game the host keeps. If it is on this Mac's screen, the desktop comes back first:
+    /// leaving the game hands it to the host to keep, and then it is quit.
+    func quitGame() {
+        guard let game = hostGame, let peer else { return }
+        if runningApp == game.id { launch(nil) }
+        let id = generation
+        work.async { [weak self] in
+            let after = (try? peer.appSession(quit: game.id)) ?? nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                self.hostGame = after
+            }
+        }
     }
 
     private func runStream(_ peer: CorePeer, id: UUID, request: StreamRequest, selection: RemoteDisplayTarget?,
@@ -267,6 +323,9 @@ final class ViewerModel: ObservableObject {
                     self.displayList = list
                     self.target = chosen
                     self.runningApp = request.app
+                    if let app = request.app, let game = self.hostGame, game.id != app {
+                        self.hostGame = nil // Starting another game quit the kept one.
+                    }
                     self.access = peer.access
                     self.epoch = peer.sessionEpoch
                     self.retry = nil
@@ -300,7 +359,7 @@ final class ViewerModel: ObservableObject {
     func tick() {
         guard phase == .viewing, let peer else { return }
         if let reason = peer.stopReason {
-            let plan = currentFingerprint.map { Retry(target: address.trimmingCharacters(in: .whitespacesAndNewlines), fingerprint: $0) }
+            let plan = currentFingerprint.map { Retry(target: address.trimmingCharacters(in: .whitespacesAndNewlines), fingerprint: $0, app: runningApp) }
             if peer.reconnectable, let plan {
                 end()
                 retry = plan
@@ -402,6 +461,7 @@ final class ViewerModel: ObservableObject {
         access = nil
         capabilities = nil
         apps = []
+        hostGame = nil
         artwork = [:]
         runningApp = nil
         epoch = 0

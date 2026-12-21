@@ -21,6 +21,23 @@ this stream is managed. A program that delegates to an existing daemon or escape
 its process group cannot be stopped through that group. The host never kills by
 process name or adopts an already-running Steam instance.
 
+## Keeping a game running
+
+A game in gamescope (an app with `"compositor": "gamescope"`, or a Steam game) keeps running for
+`game_keepalive_secs` (default 300, set on the host page) after its stream stops, whether the
+viewer left or the network dropped. Zero quits it with the stream.
+
+- **Resume:** starting the same app again within that time picks the game up where it was, at the
+  size it was started at. A viewer that lost its connection does this by itself when it reconnects,
+  and only then: it never starts a game that is no longer running.
+- **Quit:** the viewers' app lists and the host page have a **Quit** button for the kept game.
+- **Switch:** starting a different game quits the kept one first. The viewers ask before they do.
+- The host runs one game at a time. A kept game quits when the host stops, and when its time is up.
+- The game's sound still plays on the PC while it is kept, as it does while streaming.
+- KWin apps aren't kept: they follow `stop_on_disconnect` as before.
+
+Viewers learn about the kept game through extension 21, `APP_SESSION` ([PROTOCOL.md](PROTOCOL.md)).
+
 ## Installed Steam games
 
 The KDE host lists installed Steam games on its own (tools, runtimes and Proton are left out), and
@@ -72,7 +89,7 @@ refresh rate, and can't open on the PC's monitors:
 
 - `compositor` is `"kwin"` (the default; omitted when saved) or `"gamescope"`. `gamescope_args` go before gamescope's `--`. Changing either through the web API needs the same confirmation as changing a command.
 - The host runs `gamescope --backend headless -W <width> -H <height> -r <fps> … -- sh -c '<command>'` in the app's process group, waits up to 10 s for its PipeWire stream, and reads video from it. No KWin output is created and no placement script is loaded. `STREETLIGHT_OUTPUT` is `gamescope`.
-- **gamescope apps always stop when their stream ends**, whatever `stop_on_disconnect` says. A headless gamescope has no screen, so a game left running in it would be out of sight and reach.
+- **gamescope apps are kept running for a while when their stream ends**, whatever `stop_on_disconnect` says, then quit. See [Keeping a game running](#keeping-a-game-running).
 - **Steam:** Steam allows one client per user. If the command starts Steam (`steam …`) while Steam is running on the PC, the host refuses with "quit Steam on the PC first", because Steam would hand the request to the desktop's instance and the game would open there. For a Steam game with Steam open, set its launch options to
   `streetlight-host steam-run %command%` and start it from the viewer's app list ([GAMESCOPE.md](GAMESCOPE.md) section 2B).
 - **Input:** gamepads work as usual, through uinput. A headless gamescope can't see the host's uinput keyboard and mice (they'd type into the desktop), so keyboard, mouse and wheel go to **that gamescope's own libei socket** instead, found among its open sockets when it starts. Nothing typed during the stream reaches the desktop.

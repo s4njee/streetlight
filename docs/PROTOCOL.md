@@ -54,6 +54,11 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
   already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only
   devices allowed to start apps get any, and only for entries the host lists to them.
+- **Kept games.** When the host lists extension 21, `APP_SESSION`, it keeps a game running for a while after its
+  stream stops. `AppSession` asks which game is running: its id and name, whether it is live on a stream, and how
+  many seconds it is kept otherwise. `QuitApp(id)` quits it and answers the same way. Starting the same app id
+  resumes the game. Only devices allowed to start apps get any of this. Quitting a game that is live on a stream ends
+  that viewer's connection, so a viewer leaves its own stream of the game first.
 - **Epochs.** Each stream has a number. Messages from an earlier stream are dropped, and datagrams that arrive out of
   order are too.
 

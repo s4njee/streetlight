@@ -80,6 +80,12 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// Sends Wake-on-LAN on a matching local link. A successful send does not prove the target woke.
     fn send_wake(&self, _targets: &[WakeTarget]) -> Result<bool, String> { Ok(false) }
     fn app_details(&self) -> Vec<AppDetails> { Vec::new() }
+    /// The game running for viewers: (app id, on a stream now, how long it is kept otherwise).
+    fn app_session(&self) -> Option<(String, bool, Option<std::time::Duration>)> { None }
+    /// Quits the game with this app id, live or kept. Whether there was one.
+    fn quit_app(&self, _id: &str) -> bool { false }
+    /// The size a kept game was started at, so resuming it asks for the same picture.
+    fn resume_size(&self, _id: &str) -> Option<(u32, u32)> { None }
     /// A JPEG or PNG for an entry from `app_details`, read from files on this computer.
     fn app_artwork(&self, _app: &AppDetails) -> Option<Vec<u8>> { None }
     /// Limits of an app's independent capture surface, when the backend provides one.
@@ -511,7 +517,7 @@ impl Host for State {
         if self.config.hardware_video.is_some() { extensions.push(streetlight_proto::control::VIDEO_CAPABILITIES); }
         if self.config.hdr_metadata.is_some() { extensions.push(streetlight_proto::control::HDR10_CAPTURE); }
         if self.platform.supports_apps() {
-            extensions.extend([APP_DETAILS, streetlight_proto::control::APP_ARTWORK]);
+            extensions.extend([APP_DETAILS, streetlight_proto::control::APP_ARTWORK, streetlight_proto::control::APP_SESSION]);
         }
         if !self.config.wake_targets.is_empty() { extensions.push(WAKE_TARGETS); }
         if self.platform.supports_wake_relay() { extensions.push(WAKE_RELAY); }
@@ -603,6 +609,20 @@ impl Host for State {
             }
         }
         apps
+    }
+
+    fn app_session(&self, fingerprint: &str) -> Option<streetlight_proto::control::AppSession> {
+        if !Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint) { return None; }
+        let (id, live, kept) = self.platform.app_session()?;
+        let name = self.platform.app_details().into_iter().find(|app| app.id == id).map_or_else(|| id.clone(), |app| app.name);
+        Some(streetlight_proto::control::AppSession { id, name, live,
+            keep_seconds: kept.map(|left| left.as_secs().min(u64::from(u32::MAX)) as u32) })
+    }
+
+    fn quit_app(&self, fingerprint: &str, id: &str) -> Option<streetlight_proto::control::AppSession> {
+        if !Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint) { return None; }
+        if self.platform.quit_app(id) { tracing::info!(app = id, "game quit by a viewer"); }
+        self.app_session(fingerprint)
     }
 
     fn app_artwork(&self, fingerprint: &str, id: &str) -> Option<Vec<u8>> {
@@ -991,7 +1011,11 @@ impl State {
                 ensure!(width <= cap_w && height <= cap_h, "virtual display layout exceeds the requested frame size");
             }
             (width, height)
-        } else if app_limits.is_some() { (cap_w, cap_h) }
+        } else if app_limits.is_some() {
+            // A kept game resumes at the size it was started at, if this viewer can take it.
+            app.as_ref().and_then(|app| self.platform.resume_size(&app.id))
+                .filter(|&(w, h)| w <= decoder_w && h <= decoder_h).unwrap_or((cap_w, cap_h))
+        }
         else { fit(source_w, source_h, cap_w, cap_h) };
         ensure!(width >= 32 && height >= 32, "display does not fit the requested frame");
         let fps = req.display.fps.min(caps.max_fps).clamp(1, self.config.max_fps.max(1));

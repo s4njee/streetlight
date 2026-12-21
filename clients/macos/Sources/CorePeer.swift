@@ -14,6 +14,7 @@ struct DesktopCapabilities: Decodable {
     var displaySelection: Bool { extensions.contains(1) }
     var textClipboard: Bool { extensions.contains(2) }
     var sessionChat: Bool { extensions.contains(3) }
+    var appSessions: Bool { extensions.contains(21) }
 }
 
 struct AccessFlags: Codable, Equatable {
@@ -126,6 +127,16 @@ final class CorePeer: InputPeer, @unchecked Sendable {
             throw ViewerError(Self.take(err) ?? "The host did not return its apps.")
         }
         return RemoteApp.launchable(json)
+    }
+
+    /// The game the host keeps running; with `quit`, quits that app first. Stop this Mac's own
+    /// stream of it before quitting.
+    func appSession(quit: String? = nil) throws -> RemoteAppSession? {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let json = Self.take(sl_app_session_json(handle, quit, &err)) else {
+            throw ViewerError(Self.take(err) ?? "The host did not say which game is running.")
+        }
+        return RemoteAppSession.decode(json)
     }
 
     /// An app's JPEG or PNG from the host, or nil when it has none or doesn't send pictures.

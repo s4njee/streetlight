@@ -53,6 +53,25 @@ internal object Endpoint {
     }
 }
 
+internal fun JSONObject?.hasExtension(id: Int): Boolean {
+    val list = this?.optJSONArray("extensions") ?: return false
+    return (0 until list.length()).any { list.optInt(it) == id }
+}
+
+/** The game the host keeps running (GAME-2): live on a stream, or kept for [keepSeconds]. */
+internal data class HostGame(val id: String, val name: String, val live: Boolean, val keepSeconds: Long?) {
+    /** Whether a viewer coming back for [app] should resume it: kept, not live, with time left. */
+    fun resumes(app: String?): Boolean = app == id && !live && (keepSeconds ?: 0) >= 3
+
+    companion object {
+        fun parse(json: String): HostGame? = runCatching {
+            val game = org.json.JSONObject(json)
+            HostGame(game.getString("id"), game.getString("name"), game.getBoolean("live"),
+                if (game.isNull("keep_seconds")) null else game.getLong("keep_seconds"))
+        }.getOrNull()
+    }
+}
+
 /** An entry in the host's app list. The host lists more than the desktop only to devices it lets start apps. */
 internal data class HostApp(val id: String, val name: String) {
     companion object {
@@ -172,6 +191,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         private set
     var runningApp by mutableStateOf<String?>(null)
         private set
+    /** The game the host keeps running, as last asked. */
+    var hostGame by mutableStateOf<HostGame?>(null)
+        private set
+    private var appSessions = false
     /** Pictures for [apps], from the host itself. */
     var artwork by mutableStateOf(emptyMap<String, ImageBitmap>())
         private set
@@ -307,6 +330,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 pin = null
                 if (dataDir == profileRoot) prefs.edit().putString("last_address", endpoint).apply()
                 loadProfiles()
+                appSessions = welcome.optJSONObject("capabilities").hasExtension(21)
                 beginView(peer, welcome.optJSONObject("capabilities"))
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -443,6 +467,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             surfaceMissingSince = SystemClock.elapsedRealtime()
             if (app == null) selectedDisplay = target
             runningApp = app
+            if (app != null && hostGame?.id != app) hostGame = null
             directTouch = false
             error = null
             metrics = VideoMetrics()
@@ -498,7 +523,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         appsLoaded = peer
         viewModelScope.launch {
             val list = try { peer.apps() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
-            if (session === peer) apps = list
+            val game = if (appSessions) try { peer.appSession() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null } else null
+            if (session === peer) { apps = list; hostGame = game }
             // One at a time; a tile shows its colours until its picture arrives.
             for (app in list) {
                 if (session !== peer) return@launch
@@ -506,6 +532,30 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 val image = bytes?.let { withContext(Dispatchers.Default) { HostApp.decode(it) } } ?: continue
                 if (session === peer) artwork = artwork + (app.id to image)
             }
+        }
+    }
+
+    /** Asks the host again which game it keeps, for the app grid as it opens. */
+    fun refreshGame() {
+        val peer = session ?: return
+        if (!appSessions) return
+        viewModelScope.launch {
+            val game = try { peer.appSession() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { return@launch }
+            if (session === peer) hostGame = game
+        }
+    }
+
+    /** Quits the kept game. If it is on screen here, the desktop comes back first: leaving the
+     *  game hands it to the host to keep, and then it is quit. */
+    fun quitGame() {
+        val peer = session ?: return
+        val game = hostGame ?: return
+        if (runningApp == game.id) launch(null)
+        val leaving = work
+        viewModelScope.launch {
+            leaving?.join()
+            val after = try { peer.appSession(game.id) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { return@launch }
+            if (session === peer) hostGame = after
         }
     }
 
@@ -636,6 +686,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         surface = null
         metrics = VideoMetrics()
         phase = Phase.Reconnecting
+        // Back into the same game only if the host kept it: a reconnect never relaunches one.
+        val resume = runningApp
+        wantedApp = null
+        appsLoaded = null
         liveDelivery = null
         work = viewModelScope.launch {
             for (wait in listOf(1, 2, 4, 8)) {
@@ -649,7 +703,11 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                     if (session !== peer) return@launch
                     check(welcome.getBoolean("paired")) { "The host no longer trusts this tablet. Connect manually to pair again." }
                     hostName = welcome.getString("host_name")
-                    beginView(peer, welcome.optJSONObject("capabilities"), chooseDisplay)
+                    val capabilities = welcome.optJSONObject("capabilities")
+                    appSessions = capabilities.hasExtension(21)
+                    if (resume != null && appSessions && peer.appSession()?.resumes(resume) == true) wantedApp = resume
+                    if (session !== peer) return@launch
+                    beginView(peer, capabilities, chooseDisplay && wantedApp == null)
                     return@launch
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -815,6 +873,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                     selectedDisplay = null
                     displays = emptyList()
                     apps = emptyList()
+                    hostGame = null
                     artwork = emptyMap()
                     runningApp = null
                     wantedApp = null

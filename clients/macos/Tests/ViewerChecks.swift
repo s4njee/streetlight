@@ -519,8 +519,14 @@ struct ViewerChecks {
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
         precondition(Image(artwork: png) != nil && Image(artwork: Data("<html>".utf8)) == nil
             && Image(artwork: Data([0xff, 0xd8, 0xff, 0])) == nil, "artwork accepts only pictures that decode")
+        let kept = RemoteAppSession.decode(#"{"id":"steam:620","name":"Portal 2","live":false,"keep_seconds":240}"#)
+        precondition(kept?.resumes("steam:620") == true && kept?.resumes("steam:1") == false && kept?.resumes(nil) == false
+            && RemoteAppSession.decode("null") == nil && RemoteAppSession.decode("{}") == nil
+            && RemoteAppSession.decode(#"{"id":"a","name":"A","live":true,"keep_seconds":null}"#)?.resumes("a") == false
+            && RemoteAppSession.decode(#"{"id":"a","name":"A","live":false,"keep_seconds":1}"#)?.resumes("a") == false,
+            "a dropped viewer resumes only its own kept game, with time left")
         focusAndMenus()
-        print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list and artwork, and AppKit focus, drag and release")
+        print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
     }
 
     private static func focusAndMenus(upstream: InputPeer? = nil) {

@@ -69,3 +69,20 @@ struct RemoteApp: Identifiable, Decodable, Equatable, Sendable {
         return all.filter { $0.id != "desktop" && !$0.id.isEmpty }
     }
 }
+
+/// The game the host keeps running for viewers (GAME-2): `live` on a stream now, or kept for
+/// `keep_seconds` after its stream stopped, to be resumed by starting the same app.
+struct RemoteAppSession: Decodable, Equatable, Sendable {
+    let id, name: String
+    let live: Bool
+    let keep_seconds: UInt32?
+
+    /// From `sl_app_session_json`: nil for `null` or anything unreadable.
+    static func decode(_ json: String) -> RemoteAppSession? {
+        try? JSONDecoder().decode(RemoteAppSession?.self, from: Data(json.utf8)) ?? nil
+    }
+
+    /// Whether a viewer coming back for `app` should resume it: kept, not live on another viewer,
+    /// and with time left to start it.
+    func resumes(_ app: String?) -> Bool { app == id && !live && (keep_seconds ?? 0) >= 3 }
+}
