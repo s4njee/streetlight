@@ -227,6 +227,21 @@ impl Session {
         true
     }
 
+    /// What the host sends for the controllers of the stream `generation`: whether it can present
+    /// a DualSense, and the rumble and light bars to play since the last call.
+    fn pad_feedback(&self, generation: i64) -> Value {
+        let state = self.state.lock().unwrap();
+        let Some(client) = state.peer.clone().filter(|_| state.running && state.generation == generation) else {
+            return json!({ "dualsense": false, "rumble": [], "lights": [] });
+        };
+        drop(state);
+        let rumble: Vec<Value> = client.take_gamepad_rumble().iter()
+            .map(|r| json!({ "id": r.id, "low": r.low, "high": r.high, "duration_ms": r.duration_ms })).collect();
+        let lights: Vec<Value> = client.take_gamepad_lights().iter()
+            .map(|l| json!({ "id": l.id, "rgb": l.rgb, "player": l.player })).collect();
+        json!({ "dualsense": client.presents_dualsense(), "rumble": rumble, "lights": lights })
+    }
+
     fn refresh(&self, generation: i64) -> bool {
         let state = self.state.lock().unwrap();
         if !state.running || state.generation != generation || !self.media.clear_video(generation) {
@@ -559,6 +574,19 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_input(
     call(env, 0, |env| {
         let event = serde_json::from_str(&string(env, &event)?).context("invalid input event")?;
         Ok(lookup(handle)?.input(generation, event).into())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_padFeedback(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let feedback = lookup(handle)?.pad_feedback(generation);
+        Ok(env.new_string(feedback.to_string())?.into_raw())
     })
 }
 

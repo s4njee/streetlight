@@ -609,6 +609,25 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Controllers on the Mac and Android viewers (GAME-5, 2026-12-21)
+
+No real controller was attached to the Mac or to an Android device, so these are the checks that run without one.
+
+```bash
+cargo test -p streetlight-client-android-jni                 # the JSON the Android viewer sends, and the input gate
+clients/macos/build.sh --checks                              # on a Mac
+cd clients/android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+```
+
+| Check | Result |
+|---|---|
+| Mac: Game Controller buttons, sticks and triggers in the core's layout; motion in SDL's axes; touchpad fingers; player lights | Pass |
+| Mac and iPad apps build with the new C calls | Pass |
+| Android: every controller message parses as the core's event; motion, touchpad and battery need a controller the host has; losing control disconnects each controller once | Pass |
+| Android app, test app and lint | Pass |
+| An Xbox pad and a DualSense on the Mac: buttons, rumble, and Steam Input's gyro | Not run |
+| An Xbox pad and a DualSense on Android: buttons, rumble, and Steam Input's gyro | Not run |
+
 ## DualSense controllers (GAME-4, 2026-12-21)
 
 Not yet run live: it needs `/dev/uhid`, which the updated `packaging/60-streetlight-uinput.rules` grants.

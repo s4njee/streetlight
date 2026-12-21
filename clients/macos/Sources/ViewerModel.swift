@@ -31,7 +31,12 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var media: DesktopMedia?
     @Published private(set) var access: AccessFlags?
     @Published private(set) var backoffSeconds = 0
-    @Published var control = false { didSet { if !control { input.release(); focused = false } } }
+    @Published var control = false {
+        didSet {
+            if !control { input.release(); focused = false; controllers.stop() }
+            else if let peer, phase == .viewing, access?.control != false { controllers.start(peer) }
+        }
+    }
     @Published var focused = false
     @Published var actualPixels = false
     @Published private(set) var displayList: RemoteDisplayList?
@@ -49,6 +54,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var clipboardMessage: String?
 
     let input = RemoteInput()
+    /// The Mac's controllers, forwarded while this Mac controls the host
+    let controllers = ControllerInput()
     let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
     private let work = DispatchQueue(label: "dev.streetlight.connection", qos: .userInitiated)
     private var generation = UUID()

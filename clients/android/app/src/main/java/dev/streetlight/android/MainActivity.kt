@@ -1,5 +1,6 @@
 package dev.streetlight.android
 
+import android.annotation.SuppressLint
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +23,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.background
@@ -128,6 +131,15 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         viewer.windowFocusChanged(hasFocus)
     }
+
+    // Controllers go to the host whatever has focus, while the viewer controls it. Lint flags
+    // androidx's restricted override of this public Activity method, not a restricted API.
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        viewer.controllers.key(event) || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        viewer.controllers.motion(event) || super.dispatchGenericMotionEvent(event)
 }
 
 @Composable

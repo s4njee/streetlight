@@ -72,13 +72,15 @@ Streetlight does it the other way round:
 | Sound | ✅ | ✅ | ✅ | ✅ |
 | Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
 | Touch | ➖ | ✅ | ➖ | ✅ |
-| Controllers, with rumble† | ✅ | ✅ | ➖ | ➖ |
+| Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
+| A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
-† Rumble is tested with virtual controllers only.
+† Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
+‡ Light bar and battery too. The Linux and Mac viewers send the touchpad; Android needs Android 12 for gyro, light bar and battery.
 
 A Windows viewer is [planned](backlog-windows.md).
 

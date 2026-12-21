@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import GameController
 import SwiftUI
 
 @main
@@ -441,6 +442,31 @@ struct ViewerChecks {
         try png.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
+    /// Controllers (GAME-5): Apple's readings in the shared core's layout and SDL's axes.
+    private static func controllerChecks() {
+        let pad = GCController.withExtendedGamepad().extendedGamepad!
+        pad.buttonA.setValue(1)
+        pad.dpad.setValueForXAxis(-1, yAxis: 1)
+        pad.leftThumbstick.setValueForXAxis(0.5, yAxis: -1)
+        pad.rightTrigger.setValue(1)
+        let state = ControllerState.read(pad)
+        precondition(state.buttons == (1 << 0) | (1 << 11) | (1 << 13), "A, up and left: \(state.buttons)")
+        precondition(state.lx == 16383 && state.ly == -32767 && state.rt == 255 && state.lt == 0)
+        // Turning about Apple's y is SDL's -z; gravity along Apple's -y is SDL's +y.
+        let (gyro, accel) = controllerMotion(rate: GCRotationRate(x: 1, y: 2, z: 3), acceleration: GCAcceleration(x: 0, y: -1, z: 0))
+        precondition(gyro == SIMD3(1, 3, -2) && abs(accel.y - 9.80665) < 0.001 && accel.x == 0)
+        let touch = GCController.withExtendedGamepad().extendedGamepad!.dpad
+        precondition(controllerFinger(touch) == nil, "a lifted finger")
+        touch.setValueForXAxis(1, yAxis: 1)
+        precondition(controllerFinger(touch) == SIMD2(65535, 0), "top right")
+        touch.setValueForXAxis(-1, yAxis: -1)
+        precondition(controllerFinger(touch) == SIMD2(0, 65535), "bottom left")
+        precondition(ControllerLight(id: 0, red: 0, green: 0, blue: 0, player: 0x04).playerIndex == .index1)
+        precondition(ControllerLight(id: 0, red: 0, green: 0, blue: 0, player: 0x1B).playerIndex == .index4)
+        precondition(ControllerLight(id: 0, red: 0, green: 0, blue: 0, player: 0x1F).playerIndex == .indexUnset)
+        print("Controller checks passed: buttons, sticks, triggers, motion axes, touchpad and player lights.")
+    }
+
     private static func unit() {
         let bounds = CGRect(x: 0, y: 0, width: 500, height: 400)
         let picture = VideoGeometry.picture(in: bounds, width: 1920, height: 1080)!
@@ -453,6 +479,7 @@ struct ViewerChecks {
         precondition(center == sameRetina)
         let drag = VideoGeometry.pointer(CGPoint(x: 520, y: 10), in: picture, clamp: true)!
         precondition(drag.0 == 65535 && drag.1 == 65535)
+        controllerChecks()
 
         let actual = VideoGeometry.actual(in: bounds, width: 1920, height: 1080,
                                           backingScale: 2, pan: CGPoint(x: 500, y: -450))!

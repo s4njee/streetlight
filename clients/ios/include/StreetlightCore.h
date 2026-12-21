@@ -86,3 +86,20 @@ typedef struct { uint8_t id; uint16_t low, high, duration_ms; } SLRumble;
 // Writes the commands received since the last call (up to 4) and returns how many. Poll while
 // controllers are in use: unread commands expire after 100 ms.
 size_t sl_take_rumble(const SLClient *c, SLRumble *out, size_t capacity);
+
+// DualSense support (host extension 22). When true, send sl_input_pad_state instead of
+// sl_input_gamepad, with kind 0 Xbox, 1 DualSense, 2 DualSense Edge, and for a DualSense its
+// motion, touchpad and battery. Motion is gyro in rad/s and acceleration in m/s² in SDL's axes
+// (x right, y up, z toward the player), stamped in microseconds. Touchpad positions are 0-65535.
+bool sl_presents_dualsense(const SLClient *c);
+void sl_input_pad_state(const SLClient *c, uint8_t kind, uint8_t id, uint32_t buttons, int16_t lx, int16_t ly,
+                        int16_t rx, int16_t ry, uint8_t lt, uint8_t rt);
+void sl_input_pad_motion(const SLClient *c, uint8_t id, uint32_t timestamp_us, float gx, float gy, float gz,
+                         float ax, float ay, float az);
+void sl_input_pad_touchpad(const SLClient *c, uint8_t id, bool down0, uint16_t x0, uint16_t y0,
+                           bool down1, uint16_t x1, uint16_t y1);
+void sl_input_pad_battery(const SLClient *c, uint8_t id, uint8_t percent, bool charging);
+// The light bar colour and player lights (five bits, lowest leftmost) a game set on a controller.
+typedef struct { uint8_t id, r, g, b, player; } SLLight;
+// Writes the light bars changed since the last call (up to 4) and returns how many.
+size_t sl_take_lights(const SLClient *c, SLLight *out, size_t capacity);

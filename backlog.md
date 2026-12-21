@@ -137,8 +137,12 @@ gyro, touchpad, light bar, battery and, as a DualSense Edge, back paddles (exten
 itself with a real DualSense.
 *Done when:* Steam Input sees gyro from a DualSense connected to a viewer.
 
-**GAME-5 · Controller support on Mac and Android (S each).** The protocol and host are ready.
-*Done when:* an Xbox pad and a DualSense work on both.
+**GAME-5 · Controller support on Mac and Android (S each). Built 2026-12-21, not yet tested with
+real controllers.** Both viewers forward up to four controllers while they control the host, with
+rumble. A DualSense becomes a DualSense when the host can present one, with gyro, light bar and
+battery, and on the Mac its touchpad (the C interface gained `sl_input_pad_*` and
+`sl_take_lights`; Android gained `padFeedback`). *Done when:* an Xbox pad and a DualSense work on
+both. *Left:* try each with real controllers; Android's touchpad.
 
 **GAME-6 · On-screen controls for touch (M).** Virtual sticks and buttons with editable
 layouts saved per game, plus gyro aiming from the phone.

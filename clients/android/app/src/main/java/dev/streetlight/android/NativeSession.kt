@@ -37,6 +37,7 @@ internal object RustBindings {
     external fun stop(handle: Long, generation: Long)
     external fun close(handle: Long)
     external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
+    external fun padFeedback(handle: Long, generation: Long): String
     external fun profiles(directory: String): String
     external fun editProfile(directory: String, fingerprint: String, alias: String, endpoint: String): Boolean
     external fun forgetProfile(directory: String, fingerprint: String): Boolean
@@ -111,6 +112,13 @@ internal class NativeSession {
         val owner = handle.get()
         return owner != 0L && isCurrent(token) &&
             runCatching { RustBindings.input(owner, token, event.toString()) }.getOrDefault(false)
+    }
+
+    /** Whether the host presents DualSense controllers, and the rumble and light bars it sent since the last call. */
+    fun padFeedback(token: Long): JSONObject? {
+        val owner = handle.get()
+        if (owner == 0L || !isCurrent(token)) return null
+        return runCatching { JSONObject(RustBindings.padFeedback(owner, token)) }.getOrNull()
     }
 
     suspend fun refresh(thisGeneration: Long): Boolean =

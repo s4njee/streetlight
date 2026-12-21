@@ -77,7 +77,7 @@ protocol InputPeer: AnyObject {
     func scroll(_ x: Int32, _ y: Int32)
 }
 
-final class CorePeer: InputPeer, @unchecked Sendable {
+final class CorePeer: InputPeer, ControllerPeer, @unchecked Sendable {
     private let handle: OpaquePointer
     private init(_ handle: OpaquePointer) { self.handle = handle }
     deinit { sl_free(handle) }
@@ -200,6 +200,33 @@ final class CorePeer: InputPeer, @unchecked Sendable {
     func point(_ x: UInt16, _ y: UInt16) { sl_input_mouse_abs(handle, x, y) }
     func button(_ number: UInt8, _ down: Bool) { sl_input_mouse_button(handle, number, down) }
     func scroll(_ x: Int32, _ y: Int32) { sl_input_scroll(handle, x, y) }
+
+    var presentsDualSense: Bool { sl_presents_dualsense(handle) }
+    func padState(_ kind: ControllerKind, _ id: UInt8, _ s: ControllerState) {
+        if kind == .xbox && !presentsDualSense {
+            sl_input_gamepad(handle, id, s.buttons, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt)
+        } else {
+            sl_input_pad_state(handle, kind.rawValue, id, s.buttons, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt)
+        }
+    }
+    func padMotion(_ id: UInt8, timestampUs: UInt32, gyro: SIMD3<Float>, accel: SIMD3<Float>) {
+        sl_input_pad_motion(handle, id, timestampUs, gyro.x, gyro.y, gyro.z, accel.x, accel.y, accel.z)
+    }
+    func padTouchpad(_ id: UInt8, _ first: SIMD2<UInt16>?, _ second: SIMD2<UInt16>?) {
+        sl_input_pad_touchpad(handle, id, first != nil, first?.x ?? 0, first?.y ?? 0, second != nil, second?.x ?? 0, second?.y ?? 0)
+    }
+    func padBattery(_ id: UInt8, percent: UInt8, charging: Bool) { sl_input_pad_battery(handle, id, percent, charging) }
+    func padDisconnected(_ id: UInt8) { sl_input_gamepad_disconnected(handle, id) }
+    func takeRumble() -> [ControllerRumble] {
+        var commands = [SLRumble](repeating: SLRumble(), count: 4)
+        let count = sl_take_rumble(handle, &commands, commands.count)
+        return commands.prefix(count).map { ControllerRumble(id: $0.id, low: $0.low, high: $0.high, durationMs: $0.duration_ms) }
+    }
+    func takeLights() -> [ControllerLight] {
+        var lights = [SLLight](repeating: SLLight(), count: 4)
+        let count = sl_take_lights(handle, &lights, lights.count)
+        return lights.prefix(count).map { ControllerLight(id: $0.id, red: $0.r, green: $0.g, blue: $0.b, player: $0.player) }
+    }
 
     var stopReason: String? { Self.take(sl_stopped_reason(handle)) }
     var reconnectable: Bool { sl_reconnectable(handle) }

@@ -166,7 +166,7 @@ struct ViewerWindow: View {
                     Label(model.control ? "View only" : "Take control", systemImage: model.control ? "eye" : "cursorarrow.rays")
                 }.buttonStyle(ChromeButton(prominent: !model.control))
                     .disabled(model.access?.control == false)
-                    .help(model.access?.control == false ? "The host granted view-only access" : "Toggle remote keyboard and mouse")
+                    .help(model.access?.control == false ? "The host granted view-only access" : "Toggle remote keyboard, mouse and controllers")
                 Button { model.muted.toggle() } label: {
                     Label(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "speaker.slash" : "speaker.wave.2")
                 }.buttonStyle(ChromeButton()).disabled(model.media?.audioWarning != nil)

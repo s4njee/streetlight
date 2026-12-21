@@ -245,7 +245,8 @@ A DualSense is different. Steam Input and SDL read it through `hidraw`, not as a
 `uhid`, as a USB DualSense with its own report descriptor. The kernel's driver runs it as it would a real one, and a
 thread per controller answers the feature reports the driver and Steam ask for (calibration, address, firmware) and
 reads the light bar and motors games write. The Linux viewer reads a real DualSense through `hidraw` too, so the gyro
-leaves it at the controller's own rate and with its own timestamps. The host tells KWin to ignore the controller's
+leaves it at the controller's own rate and with its own timestamps. The Mac viewer reads it through Game Controller and
+Android through the controller's own sensors (Android 12 and later), both turned into SDL's axes. The host tells KWin to ignore the controller's
 touchpad, which would otherwise move the desktop pointer.
 
 **What we give up.** The host needs write access to `/dev/uinput`, which can type anything into the session, and to

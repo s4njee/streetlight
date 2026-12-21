@@ -916,7 +916,27 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val info = stream ?: return false
         if (!canControl || phase != Phase.Viewing || metrics.presented == 0 || surface?.isValid != true) return false
         controlling = session?.controlGate(info.generation, true) == true
+        if (controlling) startControllers(info.generation)
         return controlling
+    }
+
+    /** Game controllers, forwarded while this viewer controls the host */
+    val controllers = RemoteControllers(app)
+    private var controllerFeedback: Job? = null
+
+    private fun startControllers(generation: Long) {
+        val peer = session ?: return
+        val presents = peer.padFeedback(generation)?.optBoolean("dualsense") == true
+        controllers.start(presents) { type, fields -> input(generation, type, fields) }
+        controllerFeedback?.cancel()
+        controllerFeedback = viewModelScope.launch {
+            var tick = 0
+            while (controlling && session === peer && stream?.generation == generation) {
+                peer.padFeedback(generation)?.let { controllers.feedback(it, battery = tick % 100 == 0) }
+                tick++
+                delay(15)
+            }
+        }
     }
 
     fun windowFocusChanged(focused: Boolean) {
@@ -978,6 +998,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun pauseControl() {
         if (!controlling) return
         controlling = false
+        controllerFeedback?.cancel()
+        controllerFeedback = null
+        controllers.stop()
         stream?.let { session?.controlGate(it.generation, false) }
     }
 

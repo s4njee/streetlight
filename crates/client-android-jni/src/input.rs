@@ -1,4 +1,4 @@
-use streetlight_client_core::{InputEvent, MouseButton, TouchPhase};
+use streetlight_client_core::{InputEvent, MouseButton, PadMotion, TouchPhase};
 
 /// Tracks only events actually accepted by the current local control lease.
 /// Focus loss drains this while input is still enabled, before closing the gate.
@@ -7,6 +7,8 @@ pub(crate) struct Held {
     keys: Vec<u16>,
     buttons: Vec<MouseButton>,
     touches: Vec<(u8, u16, u16)>,
+    /// Controllers the host has from this viewer, which a release disconnects
+    pads: Vec<u8>,
 }
 
 impl Held {
@@ -47,6 +49,19 @@ impl Held {
                 }
                 true
             }
+            InputEvent::Gamepad(state) | InputEvent::PadState { state, .. } if state.id < 4 => {
+                if !self.pads.contains(&state.id) { self.pads.push(state.id); }
+                true
+            }
+            InputEvent::GamepadDisconnected { id } => {
+                let known = self.pads.contains(&id);
+                self.pads.retain(|pad| *pad != id);
+                known
+            }
+            // Only for a controller the host already has
+            InputEvent::PadMotion(PadMotion { id, .. }) | InputEvent::PadTouchpad { id, .. } | InputEvent::PadBattery { id, .. } => {
+                self.pads.contains(&id)
+            }
             _ => false,
         }
     }
@@ -68,6 +83,9 @@ impl Held {
         }
         for code in self.keys.drain(..).rev() {
             send(InputEvent::Key { code, down: false });
+        }
+        for id in self.pads.drain(..) {
+            send(InputEvent::GamepadDisconnected { id });
         }
     }
 }
@@ -138,5 +156,43 @@ mod tests {
             }
         ));
         held.release(|_| panic!("second release"));
+    }
+
+    #[test]
+    fn controllers_are_disconnected_once_and_extras_need_one() {
+        use streetlight_client_core::GamepadState;
+        use streetlight_client_core::PadKind;
+        let mut held = Held::default();
+        let motion = InputEvent::PadMotion(PadMotion { id: 1, ..Default::default() });
+        assert!(!held.accept(&motion), "no motion for a controller the host doesn't have");
+        let state = GamepadState { id: 1, ..Default::default() };
+        assert!(held.accept(&InputEvent::PadState { kind: PadKind::DualSense, state }));
+        assert!(held.accept(&motion));
+        assert!(held.accept(&InputEvent::PadBattery { id: 1, percent: 50, charging: false }));
+        assert!(held.accept(&InputEvent::Gamepad(GamepadState { id: 2, ..Default::default() })));
+        assert!(!held.accept(&InputEvent::Gamepad(GamepadState { id: 4, ..Default::default() })), "four at most");
+        assert!(held.accept(&InputEvent::GamepadDisconnected { id: 2 }));
+        assert!(!held.accept(&InputEvent::GamepadDisconnected { id: 2 }));
+        let mut releases = Vec::new();
+        held.release(|event| releases.push(event));
+        assert!(matches!(releases[..], [InputEvent::GamepadDisconnected { id: 1 }]));
+    }
+
+    /// The JSON RemoteControllers.kt sends, as the shared core reads it.
+    #[test]
+    fn android_controller_messages_parse() {
+        use streetlight_client_core::{GamepadState, PadKind};
+        let state = r#"{"id":1,"buttons":4294934528,"lx":-32767,"ly":32767,"rx":0,"ry":0,"lt":255,"rt":0}"#;
+        let parse = |json: String| format!("{:?}", serde_json::from_str::<InputEvent>(&json).unwrap());
+        let event = |event: InputEvent| format!("{event:?}");
+        let expected = GamepadState { id: 1, buttons: 0xFFFF_8000, lx: -32767, ly: 32767, lt: 255, ..Default::default() };
+        assert_eq!(parse(format!(r#"{{"Gamepad":{state}}}"#)), event(InputEvent::Gamepad(expected)));
+        assert_eq!(parse(format!(r#"{{"PadState":{{"kind":"DualSenseEdge","state":{state}}}}}"#)),
+            event(InputEvent::PadState { kind: PadKind::DualSenseEdge, state: expected }));
+        assert_eq!(parse(r#"{"PadMotion":{"id":1,"timestamp_us":4294967295,"gyro":[0.5,-1.0,0.0],"accel":[0.0,9.80665,0.0]}}"#.into()),
+            event(InputEvent::PadMotion(PadMotion { id: 1, timestamp_us: u32::MAX, gyro: [0.5, -1.0, 0.0], accel: [0.0, 9.80665, 0.0] })));
+        assert_eq!(parse(r#"{"PadBattery":{"id":1,"percent":40,"charging":true}}"#.into()),
+            event(InputEvent::PadBattery { id: 1, percent: 40, charging: true }));
+        assert_eq!(parse(r#"{"GamepadDisconnected":{"id":1}}"#.into()), event(InputEvent::GamepadDisconnected { id: 1 }));
     }
 }

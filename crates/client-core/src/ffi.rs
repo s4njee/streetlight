@@ -573,6 +573,88 @@ pub unsafe extern "C" fn sl_input_gamepad_disconnected(c: *const Client, id: u8)
     unsafe { &*c }.send_input(InputEvent::GamepadDisconnected { id });
 }
 
+/// Whether the host can present a controller as a DualSense (`PAD_DUALSENSE`): then send
+/// `sl_input_pad_state` and the other `sl_input_pad_*` calls, and show `sl_take_lights`.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_presents_dualsense(c: *const Client) -> bool {
+    unsafe { &*c }.presents_dualsense()
+}
+
+/// `sl_input_gamepad` with the kind of controller the host should present: 0 Xbox, 1 DualSense,
+/// 2 DualSense Edge.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sl_input_pad_state(c: *const Client, kind: u8, id: u8, buttons: u32, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8) {
+    use streetlight_proto::control::PadKind;
+    let kind = match kind { 1 => PadKind::DualSense, 2 => PadKind::DualSenseEdge, _ => PadKind::Xbox };
+    unsafe { &*c }.send_input(InputEvent::PadState { kind, state: GamepadState { id, buttons, lx, ly, rx, ry, lt, rt } });
+}
+
+/// One motion reading: gyro in rad/s and acceleration in m/s², in SDL's axes (x right, y up,
+/// z toward the player), stamped in microseconds on a clock that only goes forward.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sl_input_pad_motion(c: *const Client, id: u8, timestamp_us: u32, gx: f32, gy: f32, gz: f32, ax: f32, ay: f32, az: f32) {
+    use streetlight_proto::control::PadMotion;
+    unsafe { &*c }.send_input(InputEvent::PadMotion(PadMotion { id, timestamp_us, gyro: [gx, gy, gz], accel: [ax, ay, az] }));
+}
+
+/// Up to two touchpad fingers, 0-65535 across and down; a finger that isn't down is left out.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sl_input_pad_touchpad(c: *const Client, id: u8, down0: bool, x0: u16, y0: u16, down1: bool, x1: u16, y1: u16) {
+    let fingers = [down0.then_some((x0, y0)), down1.then_some((x1, y1))];
+    unsafe { &*c }.send_input(InputEvent::PadTouchpad { id, fingers });
+}
+
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_input_pad_battery(c: *const Client, id: u8, percent: u8, charging: bool) {
+    unsafe { &*c }.send_input(InputEvent::PadBattery { id, percent: percent.min(100), charging });
+}
+
+/// `SLLight` in StreetlightCore.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SlLight {
+    pub id: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    /// The five player lights, lowest bit leftmost
+    pub player: u8,
+}
+
+/// Writes the light bars a game changed since the last call (at most one per controller) and
+/// returns how many.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, and `out` must have room for
+/// `capacity` entries; both valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_take_lights(c: *const Client, out: *mut SlLight, capacity: usize) -> usize {
+    if out.is_null() { return 0; }
+    let lights = unsafe { &*c }.take_gamepad_lights();
+    let count = lights.len().min(capacity);
+    for (i, l) in lights.into_iter().take(count).enumerate() {
+        unsafe { out.add(i).write(SlLight { id: l.id, r: l.rgb[0], g: l.rgb[1], b: l.rgb[2], player: l.player }) };
+    }
+    count
+}
+
 /// `SLRumble` in StreetlightCore.h.
 #[repr(C)]
 #[derive(Clone, Copy)]
