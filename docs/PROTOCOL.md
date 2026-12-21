@@ -51,6 +51,14 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   cursor gets it in the picture.
 - **Rumble** uses datagrams: controller, strong motor, weak motor and a length of at most one second. The host repeats
   a command every 400 ms while the motors should run, and sends each stop three times.
+- **DualSense.** When the host lists extension 22, `PAD_DUALSENSE`, a viewer may send `PadState`: a controller's
+  state with the kind the host should present, Xbox 360, DualSense or DualSense Edge. A change of kind replaces the
+  host's controller. With a DualSense, `PadMotion` carries each sensor reading: gyro in radians per second and
+  acceleration in m/s², in SDL's axes (x right, y up, z toward the player), stamped with the controller's own clock
+  in microseconds. `PadTouchpad` carries up to two fingers, and `PadBattery` the charge. Extra buttons are the
+  touchpad click, the microphone button and four back paddles. The host sends back `GamepadLight` datagrams with the
+  light bar colour and player lights a game set, again every second. Rumble works as for any controller. All of
+  these need the controller grant.
 - **App pictures.** When the host lists extension 20, `APP_ARTWORK`, a viewer may send `AppArtwork(id)` for an
   entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
   already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only

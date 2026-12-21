@@ -359,6 +359,7 @@ impl Host for AppState {
         } else {
             let mut extensions = vec![DISPLAY_SELECTION, SESSION_CHAT, FILE_TRANSFER, SEALED_PROBE];
             if self.clipboard_available() { extensions.push(TEXT_CLIPBOARD); }
+            if input::dualsense::available() { extensions.push(control::PAD_DUALSENSE); }
             DesktopCapabilities { codecs, mirror: true, virtual_display: true, keyboard_mouse: true,
                 touch: true, gamepad: true, audio: true, extensions }
         }
@@ -870,7 +871,7 @@ async fn input_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
 /// Answers games' rumble requests for as long as this owner has virtual pads, and passes the
 /// result to the viewer. It can't depend on input arriving: a game waits on the reply.
 async fn rumble_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) {
-    use streetlight_proto::cursor::{Datagram, GamepadRumble};
+    use streetlight_proto::cursor::{Datagram, GamepadLight, GamepadRumble};
     let mut tick = tokio::time::interval(Duration::from_millis(4));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut serial = 0u32;
@@ -879,13 +880,16 @@ async fn rumble_task(conn: quinn::Connection, state: Arc<AppState>, owner: u64) 
         let (epoch, commands) = {
             let mut delivery = state.input_delivery.lock().await;
             match delivery.injector.as_mut() {
-                Some((id, epoch, injector)) if *id == owner && injector.has_pads() => (*epoch, injector.take_rumble()),
+                Some((id, epoch, injector)) if *id == owner && injector.has_pads() => (*epoch, injector.take_feedback()),
                 _ => continue,
             }
         };
-        for c in commands {
+        for feedback in commands {
             serial = serial.wrapping_add(1);
-            let message = Datagram::GamepadRumble(GamepadRumble { epoch, serial, id: c.id, low: c.low, high: c.high, duration_ms: c.duration_ms });
+            let message = match feedback {
+                input::PadFeedback::Rumble(c) => Datagram::GamepadRumble(GamepadRumble { epoch, serial, id: c.id, low: c.low, high: c.high, duration_ms: c.duration_ms }),
+                input::PadFeedback::Light(l) => Datagram::GamepadLight(GamepadLight { epoch, serial, id: l.id, rgb: l.rgb, player: l.player }),
+            };
             // Viewers without rumble ignore this, and a lost one is renewed.
             let _ = conn.send_datagram(control::encode(&message)[4..].to_vec().into());
         }

@@ -46,6 +46,7 @@ Streetlight does it the other way round:
   Raspberry Pi 5, the display hardware shows the decoded frame directly.
 - **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
 - **Real input devices.** Keyboard, mouse, touch and controllers arrive as Linux devices, so Steam sees a gamepad.
+  A DualSense on the Linux viewer arrives as a DualSense, with its gyro, touchpad, light bar and battery.
 - **Native viewers.** SwiftUI on Apple devices, Compose on Android and GTK on Linux, around one shared Rust core.
 
 **When to use something else.** [Sunshine](https://github.com/LizardByte/Sunshine) with
@@ -139,6 +140,9 @@ Pick **Desktop**, and your PC has one more monitor. Press **Ctrl+Alt+Shift+Q** t
    ```bash
    sudo cp packaging/60-streetlight-uinput.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
    ```
+
+   The same rule gives `/dev/uhid`, through which a viewer's DualSense becomes one the kernel's own driver runs.
+   Without it, a DualSense arrives as an Xbox pad.
 
 2. **Open the firewall** on your local network for UDP 47800, 47801 and 5353. The web page on port 47990 is only for
    the PC itself.
@@ -293,6 +297,7 @@ scripts/viewer-apps.sh                                  # the Linux viewer's app
 scripts/game-resume.sh                                  # games kept after their stream, resumed and quit
 scripts/viewer-games.sh                                 # the Linux viewer back in its game after a dropout
 scripts/high-refresh.sh                                 # 1440p at 120, 144 and 165 fps; SOAK=1800 for 30 minutes
+scripts/dualsense.sh                                    # a viewer's DualSense, read by SDL as Steam Input reads it
 ```
 
 > [!CAUTION]

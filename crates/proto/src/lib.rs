@@ -7,6 +7,7 @@ pub mod hdr;
 pub mod cursor;
 pub mod crypto;
 pub mod display_layout;
+pub mod dualsense;
 pub mod fec;
 pub mod media;
 #[cfg(feature = "net")]

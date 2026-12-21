@@ -2928,6 +2928,7 @@ dependencies = [
  "serde",
  "serde_json",
  "streetlight-client-core",
+ "streetlight-proto",
  "tracing",
  "tracing-subscriber",
  "wayland-backend",

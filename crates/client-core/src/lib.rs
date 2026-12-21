@@ -39,7 +39,7 @@ use streetlight_proto::fec::{Assembled, Reassembler};
 use streetlight_proto::media::{self, StreamKind};
 pub use streetlight_proto::media::FrameOrigin;
 pub use streetlight_proto::video_caps::VideoProfile;
-pub use streetlight_proto::cursor::GamepadRumble;
+pub use streetlight_proto::cursor::{GamepadLight, GamepadRumble};
 use streetlight_proto::net::{self, Identity};
 use streetlight_proto::pair::{self, PairSide};
 pub use streetlight_proto::transfer;
@@ -199,6 +199,8 @@ struct Shared {
     cursor: Mutex<streetlight_proto::cursor::Snapshot>,
     cursor_epoch: AtomicU64,
     rumble: Mutex<[Option<RumbleSlot>; 4]>,
+    /// Each controller's light bar from the host, and whether the viewer has yet to show it
+    lights: Mutex<[Option<(GamepadLight, bool)>; 4]>,
     latency: Mutex<latency::Window>,
     stats: Mutex<Stats>,
     clock: Mutex<clock::Clock>,
@@ -344,6 +346,7 @@ impl Client {
             cursor: Mutex::new(Default::default()),
             cursor_epoch: AtomicU64::new(0),
             rumble: Mutex::new(Default::default()),
+            lights: Mutex::new(Default::default()),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
             clock: Mutex::new(clock::Clock::default()),
@@ -482,6 +485,12 @@ impl Client {
 
     pub fn supports_display_layout(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|c| c.virtual_display && c.extensions.contains(&control::MATCH_DISPLAY_LAYOUT))
+    }
+
+    /// The host can present a controller as a DualSense: send `InputEvent::PadState` and the
+    /// other pad events, and show what `take_gamepad_lights` returns.
+    pub fn presents_dualsense(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.gamepad && caps.extensions.contains(&control::PAD_DUALSENSE))
     }
 
     pub fn supports_gamepad_grants(&self) -> bool {
@@ -960,6 +969,14 @@ impl Client {
         }).collect()
     }
 
+    /// Light bars a game changed since the last call, for this stream.
+    pub fn take_gamepad_lights(&self) -> Vec<GamepadLight> {
+        let epoch = self.shared.cursor_epoch.load(Ordering::Relaxed);
+        self.shared.lights.lock().unwrap().iter_mut().flatten()
+            .filter_map(|(light, pending)| (std::mem::take(pending) && light.epoch == epoch).then_some(*light))
+            .collect()
+    }
+
     pub fn stats(&self) -> Stats {
         let mut s = self.shared.stats.lock().unwrap().clone();
         s.decode_ms = self.shared.decode_us.load(Ordering::Relaxed) as f32 / 1000.0;
@@ -1278,6 +1295,19 @@ async fn cursor_positions(conn:quinn::Connection,shared:Arc<Shared>) {
                     *slot = Some(RumbleSlot { message, received: Instant::now(), pending: true });
                 }
             }
+            Ok(Datagram::GamepadLight(light)) if light.epoch == epoch && shared.streaming.load(Ordering::Acquire) => {
+                let mut lights = shared.lights.lock().unwrap();
+                if let Some(slot) = lights.get_mut(usize::from(light.id)) {
+                    match slot {
+                        Some((previous, _)) if previous.epoch == epoch && light.serial.wrapping_sub(previous.serial) as i32 <= 0 => {}
+                        // A renewal of what the viewer has keeps its pending flag as it was.
+                        Some((previous, _)) if previous.epoch == epoch && (previous.rgb, previous.player) == (light.rgb, light.player) => {
+                            *previous = light;
+                        }
+                        _ => *slot = Some((light, true)),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1582,6 +1612,7 @@ mod media_tests {
             cursor: Mutex::new(Default::default()),
             cursor_epoch: AtomicU64::new(0),
             rumble: Mutex::new(Default::default()),
+            lights: Mutex::new(Default::default()),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
             clock: Mutex::new(clock::Clock::default()),

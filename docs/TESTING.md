@@ -609,6 +609,28 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## DualSense controllers (GAME-4, 2026-12-21)
+
+Not yet run live: it needs `/dev/uhid`, which the updated `packaging/60-streetlight-uinput.rules` grants.
+
+```bash
+cargo test -p streetlight-proto dualsense                     # reports, calibration, output reports
+cargo test -p streetlight-host-core --all-features --test desktop_service dualsense
+cargo test -p streetlight-client --bins dualsense
+cargo test -p streetlight-host --lib -- dualsense --include-ignored   # needs /dev/uhid
+scripts/dualsense.sh                                          # needs /dev/uhid and SDL 3
+```
+
+| Check | Result |
+|---|---|
+| Input reports, USB and Bluetooth, round trip: buttons, hat, sticks, triggers, gyro, accelerometer, sensor time, touch, charge | Pass |
+| Motion through the presented calibration, and SDL's own sanity check of it | Pass, within 0.002 |
+| Output reports as the kernel, SDL and the viewer write them: motors, light bar, player lights | Pass |
+| Service: pad events need the controller grant; light bars reach the viewer once, renewals don't repeat, stale streams can't set them | Pass |
+| Viewer: every report becomes motion, the rest only on change | Pass |
+| The host's controller read back through hidraw, and Steam-style writes coming back (ignored test) | Not run |
+| `scripts/dualsense.sh`: a stand-in DualSense through the Linux viewer and host, read by SDL 3 | Not run |
+
 ## High refresh rates (GAME-3, 2026-12-20)
 
 `scripts/high-refresh.sh` streams `vkcube` at 1440p to the command-line viewer, in a headless

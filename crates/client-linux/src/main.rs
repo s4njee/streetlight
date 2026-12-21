@@ -9,6 +9,7 @@ mod audio;
 mod bridge;
 mod decode;
 mod drm;
+mod dualsense;
 mod session;
 mod selftest;
 mod settings;
@@ -194,6 +195,9 @@ fn dump(args: Args) -> Result<()> {
     let target = display_target(&client, &req, args.display)?;
     let info = client.start_display(req, target, sink)?;
     println!("stream: {}x{}@{} {:?} {:?}", info.width, info.height, info.fps, info.codec, info.color);
+    // Without a window there's no keyboard or mouse, but controllers still go to the host.
+    let pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { session::spawn_gamepads(Arc::downgrade(&client), pads.clone()); }
     for second in 1..=args.seconds {
         std::thread::sleep(Duration::from_secs(1));
         if args.report_json { println!("{}", serde_json::to_string(&client.stats())?); }
@@ -204,6 +208,7 @@ fn dump(args: Args) -> Result<()> {
             break;
         }
     }
+    pads.store(true, std::sync::atomic::Ordering::Relaxed);
     client.stop();
     let stats = client.stats();
     if args.decode_only && (stats.frames_decoded == 0 || stats.decode_errors > 0) { bail!("decode check failed: {} frames, {} errors", stats.frames_decoded, stats.decode_errors); }

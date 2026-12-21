@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 streetlight-client-core.workspace = true
+streetlight-proto.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

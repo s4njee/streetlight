@@ -135,7 +135,28 @@ pub fn start_async(client: Arc<Client>, req: StreamRequest, target: Option<stree
     });
 }
 
-fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
+/// Who reads a controller. Each keeps its number for the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PadOwner {
+    Gilrs(gilrs::GamepadId),
+    Hid(std::path::PathBuf),
+}
+
+fn pad_slot(owners: &mut Vec<PadOwner>, owner: PadOwner) -> u8 {
+    let index = owners.iter().position(|o| *o == owner).unwrap_or_else(|| { owners.push(owner); owners.len() - 1 });
+    index as u8
+}
+
+/// gilrs leaves this controller to the DualSense reader, or to nobody: a Streetlight host on
+/// this computer made it, and sending it back would make another.
+fn left_to_others(p: &gilrs::Gamepad<'_>, reading_dualsenses: bool) -> bool {
+    use streetlight_proto::dualsense as ds;
+    let sony = p.vendor_id() == Some(ds::VENDOR_SONY)
+        && [Some(ds::PRODUCT_DUALSENSE), Some(ds::PRODUCT_DUALSENSE_EDGE)].contains(&p.product_id());
+    p.os_name().starts_with("Streetlight") || (sony && reading_dualsenses)
+}
+
+pub(crate) fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
     thread::Builder::new()
         .name("gamepads".into())
         .spawn(move || {
@@ -143,41 +164,64 @@ fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
                 tracing::warn!("gamepad support unavailable");
                 return;
             };
-            let mut ids: Vec<gilrs::GamepadId> = Vec::new();
-            let mut states: Vec<GamepadState> = Vec::new();
+            let mut owners: Vec<PadOwner> = Vec::new();
+            let mut states: HashMap<u8, GamepadState> = HashMap::new();
             // Dropping an effect stops it, so ending the session silences the controllers.
             let mut rumble: HashMap<u8, gilrs::ff::Effect> = HashMap::new();
+            // DualSenses read through hidraw when the host can present one
+            let mut hid: HashMap<u8, Arc<crate::dualsense::Output>> = HashMap::new();
+            let gone: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+            let mut refused: Vec<std::path::PathBuf> = Vec::new();
+            let mut scanned: Option<std::time::Instant> = None;
             while !stop.load(Ordering::Relaxed) {
                 let Some(c) = client.upgrade() else { return };
+                for id in gone.lock().unwrap().drain(..) { hid.remove(&id); }
+                if c.presents_dualsense() && scanned.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    scanned = Some(std::time::Instant::now());
+                    for found in crate::dualsense::find() {
+                        let id = pad_slot(&mut owners, PadOwner::Hid(found.node.clone()));
+                        if hid.contains_key(&id) || refused.contains(&found.node) { continue; }
+                        let gone = gone.clone();
+                        match crate::dualsense::spawn(&found, id, client.clone(), stop.clone(), move || gone.lock().unwrap().push(id)) {
+                            Ok(output) => { hid.insert(id, output); }
+                            Err(error) => {
+                                tracing::warn!("{} is used as an ordinary controller, as it can't be opened: {error}", found.node.display());
+                                refused.push(found.node);
+                            }
+                        }
+                    }
+                }
                 let mut dirty = false;
                 // Block briefly for the first event, then drain whatever else is queued.
                 // Rumble waits for this too, so keep it short.
                 let mut next = g.next_event_blocking(Some(Duration::from_millis(15)));
                 while let Some(ev) = next {
                     next = g.next_event();
-                    let idx = match ids.iter().position(|i| *i == ev.id) {
-                        Some(i) => i,
-                        None => {
-                            ids.push(ev.id);
-                            states.push(GamepadState { id: (ids.len() - 1) as u8, ..Default::default() });
-                            ids.len() - 1
-                        }
-                    };
+                    if left_to_others(&g.gamepad(ev.id), !hid.is_empty()) { continue; }
+                    let id = pad_slot(&mut owners, PadOwner::Gilrs(ev.id));
                     if let gilrs::EventType::Disconnected = ev.event {
-                        rumble.remove(&(idx as u8));
-                        c.send_input(InputEvent::GamepadDisconnected { id: idx as u8 });
+                        rumble.remove(&id);
+                        states.remove(&id);
+                        c.send_input(InputEvent::GamepadDisconnected { id });
                         continue;
                     }
-                    states[idx] = snapshot(idx as u8, &g.gamepad(ev.id));
+                    states.insert(id, snapshot(id, &g.gamepad(ev.id)));
                     dirty = true;
                 }
                 if dirty {
-                    for s in &states {
+                    for s in states.values() {
                         c.send_input(InputEvent::Gamepad(*s));
                     }
                 }
+                for light in c.take_gamepad_lights() {
+                    if let Some(output) = hid.get(&light.id) { output.light(&light); }
+                }
                 for command in c.take_gamepad_rumble() {
-                    let Some(&pad) = ids.get(usize::from(command.id)) else { continue };
+                    if let Some(output) = hid.get(&command.id) {
+                        output.rumble(&command);
+                        continue;
+                    }
+                    let Some(PadOwner::Gilrs(pad)) = owners.get(usize::from(command.id)).cloned() else { continue };
                     let effect = rumble_effect(&mut g, pad, &command);
                     // The new effect starts before the old one is dropped, so a renewal has no gap.
                     match effect {
@@ -185,6 +229,7 @@ fn spawn_gamepads(client: std::sync::Weak<Client>, stop: Arc<AtomicBool>) {
                         None => drop(rumble.remove(&command.id)),
                     }
                 }
+                for output in hid.values() { output.expire(); }
             }
         })
         .ok();

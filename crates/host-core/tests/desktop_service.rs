@@ -30,6 +30,7 @@ struct Fake {
     input_only_epochs: Mutex<Vec<u64>>,
     input_only_stops: Mutex<Vec<u64>>,
     gamepads: AtomicBool,
+    dualsense: AtomicBool,
     displays: Mutex<Option<DisplayList>>,
     cursor: AtomicBool,
     touch: AtomicBool,
@@ -97,6 +98,7 @@ impl DesktopPlatform for Fake {
     }
     fn input(&self, epoch: u64, event: InputEvent) { self.input.lock().unwrap().push((epoch, event)); }
     fn accepts_gamepads(&self) -> bool { self.gamepads.load(Ordering::Relaxed) }
+    fn presents_dualsense(&self) -> bool { self.dualsense.load(Ordering::Relaxed) }
     fn supports_display_selection(&self) -> bool { self.displays.lock().unwrap().is_some() }
     fn display_list(&self) -> Result<DisplayList, String> { self.displays.lock().unwrap().clone().ok_or("none".into()) }
     fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
@@ -569,6 +571,50 @@ fn rumble_reaches_the_viewer_once_and_needs_the_controller_grant() {
         wait("rumble", || { received.extend(client.take_gamepad_rumble()); !received.is_empty() });
         assert_eq!(received.iter().map(|r| (r.id, r.low, r.high, r.duration_ms)).collect::<Vec<_>>(), [(2, 40_000, 1_000, 400)]);
         assert!(client.take_gamepad_rumble().is_empty(), "a command is handed out once");
+        client.stop();
+    }
+}
+
+/// A DualSense's motion, touchpad and battery need the controller grant like its buttons, and
+/// its light bar goes only to the viewer holding the controllers.
+#[test]
+fn dualsense_events_need_the_controller_grant_and_lights_reach_the_viewer() {
+    use streetlight_proto::control::{GamepadState, PadKind, PadMotion};
+    let fake = Arc::new(Fake::default());
+    fake.gamepads.store(true, Ordering::Relaxed);
+    let (service, _host, viewer, fingerprint) = paired(&fake, |_| {});
+    assert!(!connect(service.port(), viewer.path()).presents_dualsense(), "only a host that can make one says so");
+    fake.dualsense.store(true, Ordering::Relaxed);
+    let pad = [
+        InputEvent::PadState { kind: PadKind::DualSense, state: GamepadState { id: 1, buttons: 1, ..Default::default() } },
+        InputEvent::PadMotion(PadMotion { id: 1, timestamp_us: 4000, gyro: [0.5, 0.0, 0.0], accel: [0.0, 9.8, 0.0] }),
+        InputEvent::PadTouchpad { id: 1, fingers: [Some((100, 200)), None] },
+        InputEvent::PadBattery { id: 1, percent: 40, charging: false },
+    ];
+    for granted in [false, true] {
+        service.set_device_policy_with_gamepad(&fingerprint, Permissions::basic(true, true, false), granted).unwrap();
+        let client = connect(service.port(), viewer.path());
+        assert!(client.presents_dualsense());
+        client.start(small_request(), Count(Default::default())).unwrap();
+        let epoch = fake.started.lock().unwrap().last().unwrap().0;
+        fake.input.lock().unwrap().clear();
+        for event in &pad { client.send_input(event.clone()); }
+        client.send_input(InputEvent::Key { code: 30, down: true });
+        wait("the key", || fake.input.lock().unwrap().iter().any(|(_, e)| matches!(e, InputEvent::Key { .. })));
+        let pads = fake.input.lock().unwrap().iter().filter(|(_, e)| e.is_gamepad()).count();
+        assert_eq!(pads, if granted { pad.len() } else { 0 });
+        assert_eq!(service.gamepad_light(epoch, 1, [255, 0, 64], 0x04), granted);
+        if !granted { continue; }
+        let mut lights = Vec::new();
+        wait("light bar", || { lights.extend(client.take_gamepad_lights()); !lights.is_empty() });
+        assert_eq!(lights.iter().map(|l| (l.id, l.rgb, l.player)).collect::<Vec<_>>(), [(1, [255, 0, 64], 0x04)]);
+        // Renewing it changes nothing on the controller; a new colour does.
+        assert!(service.gamepad_light(epoch, 1, [255, 0, 64], 0x04));
+        assert!(service.gamepad_light(epoch, 1, [0, 0, 255], 0x04));
+        lights.clear();
+        wait("new colour", || { lights.extend(client.take_gamepad_lights()); !lights.is_empty() });
+        assert_eq!(lights.last().map(|l| l.rgb), Some([0, 0, 255]));
+        assert!(!service.gamepad_light(epoch + 1, 1, [1, 1, 1], 0), "a stale stream can't set it");
         client.stop();
     }
 }

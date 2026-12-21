@@ -31,7 +31,7 @@ impl Held {
                 button,
                 down: false,
             } => self.buttons.retain(|b| *b != button),
-            InputEvent::Gamepad(state) => {
+            InputEvent::Gamepad(state) | InputEvent::PadState { state, .. } => {
                 self.pads.insert(state.id);
             }
             InputEvent::GamepadDisconnected { id } => {

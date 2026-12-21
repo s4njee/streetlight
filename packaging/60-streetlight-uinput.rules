@@ -1,3 +1,8 @@
 # Lets the logged-in seat user create virtual input devices (keyboard/mouse/gamepads).
 # sudo cp packaging/60-streetlight-uinput.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+# A viewer's DualSense becomes one the kernel's own driver runs, made through uhid...
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
+# ...and games and Steam Input read it through hidraw, as Steam's own rules also allow.
+KERNEL=="hidraw*", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"

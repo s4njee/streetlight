@@ -11,7 +11,7 @@ use crate::capture::layout::{self, AbsMap, Rect};
 use crate::capture::virtual_output::{self, CursorMode, ScreencastHandle, Source};
 use crate::config::{App, Compositor, Settings};
 use crate::encode::{Encoder, EncoderConfig};
-use crate::input::{GamescopeInput, Injector, OutputTarget, SharedTarget};
+use crate::input::{GamescopeInput, Injector, OutputTarget, PadFeedback, SharedTarget};
 use crate::app::RunningApp;
 use crate::clipboard::DesktopClipboard;
 use crate::placement::{self, Placement};
@@ -734,28 +734,35 @@ impl Kde {
                         if c.keyframe {
                             video.request_idr();
                         }
-                        let (rumble, delay) = {
+                        let (feedback, delay) = {
                             let mut input = input.lock().unwrap();
                             if input.held.has_pads() {
                                 (
                                     input
                                         .injector
                                         .as_mut()
-                                        .map_or_else(Vec::new, Injector::take_rumble),
+                                        .map_or_else(Vec::new, Injector::take_feedback),
                                     3,
                                 )
                             } else {
                                 (Vec::new(), 5)
                             }
                         };
-                        for effect in rumble {
-                            service.gamepad_rumble(
-                                epoch,
-                                effect.id,
-                                effect.low,
-                                effect.high,
-                                effect.duration_ms,
-                            );
+                        for item in feedback {
+                            match item {
+                                PadFeedback::Rumble(effect) => {
+                                    service.gamepad_rumble(
+                                        epoch,
+                                        effect.id,
+                                        effect.low,
+                                        effect.high,
+                                        effect.duration_ms,
+                                    );
+                                }
+                                PadFeedback::Light(light) => {
+                                    service.gamepad_light(epoch, light.id, light.rgb, light.player);
+                                }
+                            }
                         }
                         std::thread::sleep(Duration::from_millis(delay));
                     }
@@ -1395,6 +1402,10 @@ impl DesktopPlatform for Kde {
 
     fn accepts_gamepads(&self) -> bool {
         true
+    }
+
+    fn presents_dualsense(&self) -> bool {
+        crate::input::dualsense::available()
     }
 
     fn supports_touch(&self) -> bool {

@@ -2,6 +2,7 @@
 //! exposes real gamepads to games / Steam Input). An app in gamescope gets its
 //! keyboard and mouse through gamescope's libei server instead ([`ei`]).
 
+pub mod dualsense;
 pub mod ei;
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use anyhow::Result;
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent as Ev, InputId, KeyCode, RelativeAxisCode, UinputAbsSetup};
 use evdev::{EventSummary, FFEffectCode, FFEffectData, FFEffectKind, UInputCode};
-use streetlight_proto::control::{GamepadState, InputEvent, MouseButton, TouchPhase, pad_buttons as pb};
+use streetlight_proto::control::{GamepadState, InputEvent, MouseButton, PadKind, TouchPhase, pad_buttons as pb};
 
 use crate::capture::layout::AbsMap;
 
@@ -54,6 +55,8 @@ pub struct Injector {
     last_abs: (u16, u16),
     /// Keyboard and mouse for an app in gamescope, for one target generation
     ei: Option<GamescopeSink>,
+    /// Set once making a DualSense failed, after which viewers' DualSenses become Xbox pads
+    no_dualsense: bool,
 }
 
 /// What a controller's motors should do now. It replaces the pad's previous command and
@@ -73,6 +76,23 @@ const RUMBLE_RENEW: Duration = Duration::from_millis(400);
 const RUMBLE_STOP_REPEAT: Duration = Duration::from_millis(30);
 const RUMBLE_STOP_REPEATS: u8 = 2;
 const MAX_EFFECTS: u32 = 16;
+/// A game's light bar is sent again this often, as datagrams can be lost.
+const LIGHT_RENEW: Duration = Duration::from_millis(1000);
+
+/// The light bar and player lights a game set on a DualSense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadLight {
+    pub id: u8,
+    pub rgb: [u8; 3],
+    pub player: u8,
+}
+
+/// What to send a viewer about one of its controllers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadFeedback {
+    Rumble(PadRumble),
+    Light(PadLight),
+}
 
 struct PlayingEffect {
     start: Instant,
@@ -88,6 +108,8 @@ struct Rumble {
     sent: (u16, u16),
     sent_at: Option<Instant>,
     stops_left: u8,
+    /// Motors a DualSense's game set, which run until it sets them again
+    level: (u16, u16),
 }
 
 impl Rumble {
@@ -119,7 +141,8 @@ impl Rumble {
     /// Effects playing together add up.
     fn poll(&mut self, pad: u8, now: Instant) -> Option<PadRumble> {
         self.playing.retain(|_, p| p.end.is_none_or(|end| end > now));
-        let (mut low, mut high, mut hold) = (0u16, 0u16, Duration::ZERO);
+        let (mut low, mut high) = self.level;
+        let mut hold = if (low, high) == (0, 0) { Duration::ZERO } else { RUMBLE_HOLD };
         for (id, p) in self.playing.iter().filter(|(_, p)| p.start <= now) {
             if let Some(FFEffectKind::Rumble { strong_magnitude, weak_magnitude }) = self.effects.get(id).map(|e| e.kind) {
                 low = low.saturating_add(strong_magnitude);
@@ -144,32 +167,70 @@ impl Rumble {
     }
 }
 
+enum PadDevice {
+    Xbox(VirtualDevice),
+    DualSense(dualsense::VirtualDualSense),
+}
+
 struct VirtualPad {
-    dev: VirtualDevice,
+    dev: PadDevice,
+    /// What the viewer asked for, which may be more than `dev` is
+    kind: PadKind,
     state: GamepadState,
     rumble: Rumble,
+    light: Option<PadLight>,
+    light_sent: Option<Instant>,
 }
 
 impl VirtualPad {
-    fn new(id: u8) -> Result<Self> {
-        Ok(Self { dev: new_pad(id)?, state: GamepadState { id, ..Default::default() }, rumble: Rumble::default() })
+    fn new(id: u8, kind: PadKind, dualsense: bool) -> Result<Self> {
+        let dev = match kind {
+            PadKind::DualSense | PadKind::DualSenseEdge if dualsense =>
+                PadDevice::DualSense(dualsense::VirtualDualSense::new(id, kind == PadKind::DualSenseEdge)?),
+            _ => PadDevice::Xbox(new_pad(id)?),
+        };
+        Ok(Self { dev, kind, state: GamepadState { id, ..Default::default() }, rumble: Rumble::default(), light: None, light_sent: None })
+    }
+
+    /// What to tell the viewer now: rumble, and a DualSense's light bar when it changed or is
+    /// due again.
+    fn poll(&mut self, now: Instant) -> std::io::Result<Vec<PadFeedback>> {
+        let mut out = Vec::new();
+        match &mut self.dev {
+            PadDevice::Xbox(_) => {}
+            PadDevice::DualSense(pad) => {
+                let requests = pad.requests();
+                self.rumble.level = (u16::from(requests.motors.0) * 257, u16::from(requests.motors.1) * 257);
+                let light = requests.light.map(|(rgb, player)| PadLight { id: self.state.id, rgb, player });
+                drop(requests);
+                if light.is_some() && (light != self.light || self.light_sent.is_none_or(|at| now - at >= LIGHT_RENEW)) {
+                    self.light = light;
+                    self.light_sent = Some(now);
+                    out.extend(light.map(PadFeedback::Light));
+                }
+            }
+        }
+        out.extend(self.poll_rumble(now)?.map(PadFeedback::Rumble));
+        Ok(out)
     }
 
     /// Answer the games using this pad. The kernel blocks an upload or erase until this
-    /// replies, or for 30 s, so it must run for as long as the pad exists.
+    /// replies, or for 30 s, so it must run for as long as the pad exists. A DualSense's driver
+    /// does this itself, and its motors come in its output reports.
     fn poll_rumble(&mut self, now: Instant) -> std::io::Result<Option<PadRumble>> {
+        let PadDevice::Xbox(dev) = &mut self.dev else { return Ok(self.rumble.poll(self.state.id, now)) };
         loop {
-            let mut fd = libc::pollfd { fd: self.dev.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut fd = libc::pollfd { fd: dev.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: fd identifies this open uinput device and only this code reads from it.
             let ready = unsafe { libc::poll(&mut fd, 1, 0) };
             if ready < 0 { return Err(std::io::Error::last_os_error()); }
             if fd.revents & libc::POLLIN == 0 { break; }
-            let events: Vec<_> = self.dev.fetch_events()?.collect();
+            let events: Vec<_> = dev.fetch_events()?.collect();
             for event in events {
                 match event.destructure() {
                     EventSummary::UInput(event, UInputCode::UI_FF_UPLOAD, _) => {
                         // One failed request (its game gave up) mustn't leave the others waiting.
-                        match self.dev.process_ff_upload(event) {
+                        match dev.process_ff_upload(event) {
                             Ok(mut upload) => if !self.rumble.upload(upload.effect_id(), upload.effect()) {
                                 upload.set_retval(-libc::EINVAL);
                             },
@@ -177,7 +238,7 @@ impl VirtualPad {
                         }
                     }
                     EventSummary::UInput(event, UInputCode::UI_FF_ERASE, _) => {
-                        match self.dev.process_ff_erase(event) {
+                        match dev.process_ff_erase(event) {
                             Ok(erase) => self.rumble.erase(erase.effect_id() as i16),
                             Err(error) => tracing::debug!(%error, "answer a rumble erase"),
                         }
@@ -306,7 +367,7 @@ impl Injector {
             kwin_set(&sys, "pointerAccelerationProfileFlat", "b", "true");
             kwin_set(&sys, "pointerAcceleration", "d", "0");
         }
-        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None })
+        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None, no_dualsense: false })
     }
 
     /// Pick up a new stream target: rescale absolute pointer coordinates into the whole
@@ -365,7 +426,7 @@ impl Injector {
     }
 
     pub fn inject(&mut self, ev: &InputEvent) -> Result<()> {
-        if !matches!(ev, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. })
+        if !ev.is_gamepad()
             && let Some(sink) = self.gamescope_sink()
         {
             let evs = sink.translator.translate(ev, sink.app_size);
@@ -412,7 +473,11 @@ impl Injector {
                 self.kbm.emit(&evs)?
             }
             InputEvent::Touch { id, phase, x, y } => self.touch(id, phase, x, y)?,
-            InputEvent::Gamepad(state) => self.gamepad(state)?,
+            InputEvent::Gamepad(state) => self.gamepad(PadKind::Xbox, state)?,
+            InputEvent::PadState { kind, state } => self.gamepad(kind, state)?,
+            InputEvent::PadMotion(m) => if let Some(pad) = self.dualsense(m.id) { pad.motion(&m)? },
+            InputEvent::PadTouchpad { id, fingers } => if let Some(pad) = self.dualsense(id) { pad.touchpad(fingers)? },
+            InputEvent::PadBattery { id, percent, charging } => if let Some(pad) = self.dualsense(id) { pad.battery(percent, charging)? },
             InputEvent::Scoped { .. } => {},
             InputEvent::GamepadDisconnected { id } => {
                 self.pads.remove(&id);
@@ -451,12 +516,38 @@ impl Injector {
         Ok(())
     }
 
-    fn gamepad(&mut self, s: GamepadState) -> Result<()> {
+    fn dualsense(&mut self, id: u8) -> Option<&mut dualsense::VirtualDualSense> {
+        match self.pads.get_mut(&id).map(|p| &mut p.dev) {
+            Some(PadDevice::DualSense(pad)) => Some(pad),
+            _ => None,
+        }
+    }
+
+    fn gamepad(&mut self, kind: PadKind, s: GamepadState) -> Result<()> {
+        if self.pads.get(&s.id).is_some_and(|p| p.kind != kind) {
+            self.pads.remove(&s.id);
+        }
         if !self.pads.contains_key(&s.id) {
-            self.pads.insert(s.id, VirtualPad::new(s.id)?);
+            let pad = match VirtualPad::new(s.id, kind, !self.no_dualsense) {
+                Err(error) if kind != PadKind::Xbox => {
+                    tracing::warn!("gamepad {} is an Xbox pad, as a DualSense can't be made: {error:#}", s.id);
+                    self.no_dualsense = true;
+                    VirtualPad::new(s.id, kind, false)?
+                }
+                pad => pad?,
+            };
+            self.pads.insert(s.id, pad);
             tracing::info!("gamepad {} connected", s.id);
         }
         let VirtualPad { dev, state: prev, .. } = self.pads.get_mut(&s.id).unwrap();
+        let dev = match dev {
+            PadDevice::DualSense(pad) => {
+                pad.set_state(&s)?;
+                *prev = s;
+                return Ok(());
+            }
+            PadDevice::Xbox(dev) => dev,
+        };
         let mut evs = Vec::with_capacity(24);
         const MAP: [(u32, KeyCode); 11] = [
             (pb::A, KeyCode::BTN_SOUTH),
@@ -501,13 +592,13 @@ impl Injector {
 
     pub fn has_pads(&self) -> bool { !self.pads.is_empty() }
 
-    /// Motor commands to send to the viewer now. Call every few milliseconds while there are
-    /// pads: a game that uses rumble is blocked until it's answered here.
-    pub fn take_rumble(&mut self) -> Vec<PadRumble> {
+    /// Motor commands and light bars to send to the viewer now. Call every few milliseconds
+    /// while there are pads: a game that uses rumble is blocked until it's answered here.
+    pub fn take_feedback(&mut self) -> Vec<PadFeedback> {
         let now = Instant::now();
-        self.pads.values_mut().filter_map(|pad| match pad.poll_rumble(now) {
-            Ok(effect) => effect,
-            Err(error) => { tracing::debug!(%error, "read virtual pad force feedback"); None }
+        self.pads.values_mut().flat_map(|pad| match pad.poll(now) {
+            Ok(feedback) => feedback,
+            Err(error) => { tracing::debug!(%error, "read virtual pad force feedback"); Vec::new() }
         }).collect()
     }
 }

@@ -70,7 +70,7 @@ impl Held {
                 if let Some(position) = self.touches.get_mut(&id) { *position = (x, y); }
             }
             InputEvent::Touch { id, phase: TouchPhase::Up, .. } => { self.touches.remove(&id); }
-            InputEvent::Gamepad(state) => { self.pads.insert(state.id); }
+            InputEvent::Gamepad(state) | InputEvent::PadState { state, .. } => { self.pads.insert(state.id); }
             InputEvent::GamepadDisconnected { id } => { self.pads.remove(&id); }
             _ => {}
         }

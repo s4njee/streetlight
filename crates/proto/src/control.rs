@@ -33,6 +33,10 @@ pub const MAX_APP_ARTWORK: usize = 768 * 1024;
 /// The host keeps a game running for a while after its stream stops, and answers
 /// `ClientMsg::AppSession` and `ClientMsg::QuitApp` about it.
 pub const APP_SESSION: u16 = 21;
+/// The host can present a viewer's controller as a DualSense, so games and Steam Input get its
+/// motion sensors, touchpad, light bar and battery: `InputEvent::PadState` and the other `Pad`
+/// events, and `cursor::Datagram::GamepadLight` back.
+pub const PAD_DUALSENSE: u16 = 22;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
@@ -591,6 +595,42 @@ pub mod pad_buttons {
     pub const DOWN: u32 = 1 << 12;
     pub const LEFT: u32 = 1 << 13;
     pub const RIGHT: u32 = 1 << 14;
+    /// Pressing the touchpad down (PAD_DUALSENSE)
+    pub const TOUCHPAD: u32 = 1 << 15;
+    /// The DualSense's microphone button
+    pub const MISC: u32 = 1 << 16;
+    /// Back paddles, in SDL's order. A DualSense Edge has the upper pair as its paddles and
+    /// the lower pair as its two Fn buttons.
+    pub const RIGHT_PADDLE1: u32 = 1 << 17;
+    pub const LEFT_PADDLE1: u32 = 1 << 18;
+    pub const RIGHT_PADDLE2: u32 = 1 << 19;
+    pub const LEFT_PADDLE2: u32 = 1 << 20;
+}
+
+/// What the host presents a controller as.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PadKind {
+    /// An Xbox 360 pad: buttons, sticks, triggers and rumble
+    #[default]
+    Xbox,
+    /// Adds motion, touchpad, light bar and battery
+    DualSense,
+    /// A DualSense with back paddles
+    DualSenseEdge,
+}
+
+/// One reading of a controller's motion sensors, in SDL's axes: x to the right, y up and z
+/// toward the player, holding the controller level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PadMotion {
+    pub id: u8,
+    /// When the controller took it, in microseconds on any clock that only goes forward
+    /// (wrapping). Games integrate the gyro over these steps, so they must be the sensor's own.
+    pub timestamp_us: u32,
+    /// Radians per second around x (pitch), y (yaw) and z (roll)
+    pub gyro: [f32; 3],
+    /// Metres per second squared, gravity included
+    pub accel: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,9 +648,34 @@ pub enum InputEvent {
     GamepadDisconnected { id: u8 },
     /// Display-selection sessions reject input queued for an earlier stream.
     Scoped { epoch: u64, body: Vec<u8> },
+    /// `Gamepad` with the kind of controller the host should present (PAD_DUALSENSE).
+    /// A change of kind replaces the host's controller.
+    PadState { kind: PadKind, state: GamepadState },
+    /// Sent with every sensor reading while a DualSense is connected (PAD_DUALSENSE).
+    PadMotion(PadMotion),
+    /// Up to two fingers on a controller's touchpad, 0..=65535 across and down (PAD_DUALSENSE).
+    PadTouchpad { id: u8, fingers: [Option<(u16, u16)>; 2] },
+    /// A wireless controller's charge, 0..=100 (PAD_DUALSENSE).
+    PadBattery { id: u8, percent: u8, charging: bool },
 }
 
 impl InputEvent {
+    /// Controller input, which the desktop host only takes from devices with the gamepad grant.
+    pub fn is_gamepad(&self) -> bool {
+        matches!(self, Self::Gamepad(_) | Self::GamepadDisconnected { .. } | Self::PadState { .. }
+            | Self::PadMotion(_) | Self::PadTouchpad { .. } | Self::PadBattery { .. })
+    }
+
+    /// The controller the event is for.
+    pub fn pad_id(&self) -> Option<u8> {
+        match *self {
+            Self::Gamepad(GamepadState { id, .. }) | Self::GamepadDisconnected { id }
+            | Self::PadState { state: GamepadState { id, .. }, .. } | Self::PadMotion(PadMotion { id, .. })
+            | Self::PadTouchpad { id, .. } | Self::PadBattery { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn for_epoch(self, expected: Option<u64>) -> Option<Self> {
         match (self, expected) {
             (Self::Scoped { epoch, body }, Some(expected)) if epoch == expected && body.len() <= 64 => {
@@ -689,6 +754,25 @@ mod desktop_tests {
         assert_eq!(encode(&ClientMsg::Ping { client_us: 0 })[4], 8);
         assert_eq!(encode(&HostMsg::SessionAccess(Permissions::legacy()))[4], 10);
         assert_eq!(encode(&ClientMsg::ListDisplays)[4], 9);
+    }
+
+    #[test]
+    fn pad_events_keep_old_variants_and_fit_in_a_scope() {
+        assert_eq!(encode(&InputEvent::GamepadDisconnected { id: 1 })[4], 7);
+        assert_eq!(encode(&InputEvent::Scoped { epoch: 1, body: vec![] })[4], 8);
+        let motion = InputEvent::PadMotion(PadMotion { id: 3, timestamp_us: u32::MAX, gyro: [1e9; 3], accel: [-1e9; 3] });
+        let state = InputEvent::PadState { kind: PadKind::DualSenseEdge, state: GamepadState { id: 3, buttons: u32::MAX,
+            lx: i16::MIN, ly: i16::MIN, rx: i16::MIN, ry: i16::MIN, lt: 255, rt: 255 } };
+        let touch = InputEvent::PadTouchpad { id: 3, fingers: [Some((u16::MAX, u16::MAX)); 2] };
+        for event in [motion, state, touch, InputEvent::PadBattery { id: 3, percent: 100, charging: true }] {
+            let body = encode(&event)[4..].to_vec();
+            assert!(body.len() <= 64, "{event:?} is {} bytes", body.len());
+            assert!(event.is_gamepad());
+            assert_eq!(event.pad_id(), Some(3));
+            let scoped = InputEvent::Scoped { epoch: 9, body }.for_epoch(Some(9)).unwrap();
+            assert_eq!(format!("{scoped:?}"), format!("{event:?}"));
+        }
+        assert!(!InputEvent::Key { code: 1, down: true }.is_gamepad());
     }
 
     #[test]

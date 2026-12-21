@@ -130,9 +130,11 @@ capture really gives. At 1440p, 120, 144 and 165 fps hold through KWin and games
 gamescope fell to about 114 fps after five minutes, while the host's encode time stayed flat.
 *Done when:* 1440p120 runs for 30 minutes with the actual rate reported to the viewer.
 
-**GAME-4 · Better controllers (L).** Everything appears as an Xbox 360 pad today. Add a
-DualSense-style pad with gyro, touchpad, light bar and battery level, then back paddles.
-Needs a new protocol pad type.
+**GAME-4 · Better controllers (L). Built 2026-12-21, not yet tested live.** A DualSense on the
+Linux viewer becomes a DualSense on the host, made through uhid for the kernel's own driver, with
+gyro, touchpad, light bar, battery and, as a DualSense Edge, back paddles (extension 22,
+`PAD_DUALSENSE`). *Left:* install the updated udev rule and run `scripts/dualsense.sh`; then Steam
+itself with a real DualSense.
 *Done when:* Steam Input sees gyro from a DualSense connected to a viewer.
 
 **GAME-5 · Controller support on Mac and Android (S each).** The protocol and host are ready.

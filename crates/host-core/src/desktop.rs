@@ -115,6 +115,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn input(&self, epoch: u64, event: InputEvent);
     /// Receive controller snapshots and disconnects through `input` on this platform.
     fn accepts_gamepads(&self) -> bool { false }
+    /// Can present a viewer's controller as a DualSense (`PAD_DUALSENSE`).
+    fn presents_dualsense(&self) -> bool { false }
     /// Viewers may send touch (`InputEvent::Touch`), for a touchscreen on the host.
     fn supports_touch(&self) -> bool { false }
     /// Channel count of the current audio source, bounded by supported layouts.
@@ -489,8 +491,7 @@ impl State {
             if keyboard_or_mouse { self.platform.input_only(epoch, event); }
         } else if keyboard_or_mouse
             || (matches!(event, InputEvent::Touch { .. }) && self.platform.supports_touch())
-            || (gamepad && self.platform.accepts_gamepads()
-                && matches!(event, InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. })) {
+            || (gamepad && self.platform.accepts_gamepads() && event.is_gamepad()) {
             self.platform.input(epoch, event);
         }
     }
@@ -537,6 +538,7 @@ impl Host for State {
         if self.config.files { extensions.push(transfer::FILE_TRANSFER); }
         if self.config.files && self.platform.supports_dragged_file() { extensions.push(transfer::DRAGGED_FILE); }
         if self.platform.accepts_gamepads() { extensions.push(streetlight_proto::control::GAMEPAD_GRANT); }
+        if self.platform.accepts_gamepads() && self.platform.presents_dualsense() { extensions.push(streetlight_proto::control::PAD_DUALSENSE); }
         let virtual_display = self.platform.virtual_display_limit().is_some();
         if virtual_display { extensions.push(MATCH_DISPLAY_LAYOUT); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
@@ -1356,6 +1358,19 @@ impl Service {
     /// Exchange force feedback only with the current controller owner.
     pub fn gamepad_rumble(&self, epoch: u64, id: u8, low: u16, high: u16, duration_ms: u16) -> bool {
         use streetlight_proto::cursor::{Datagram, GamepadRumble};
+        let serial = self.state.rumble_serial.fetch_add(1, Ordering::Relaxed);
+        self.gamepad_datagram(epoch, id, Datagram::GamepadRumble(GamepadRumble { epoch, id, low, high, duration_ms: duration_ms.min(5000), serial }))
+    }
+
+    /// The light bar and player lights a game set on a DualSense, for the controller owner.
+    pub fn gamepad_light(&self, epoch: u64, id: u8, rgb: [u8; 3], player: u8) -> bool {
+        use streetlight_proto::cursor::{Datagram, GamepadLight};
+        let serial = self.state.rumble_serial.fetch_add(1, Ordering::Relaxed);
+        self.state.platform.presents_dualsense()
+            && self.gamepad_datagram(epoch, id, Datagram::GamepadLight(GamepadLight { epoch, id, rgb, player, serial }))
+    }
+
+    fn gamepad_datagram(&self, epoch: u64, id: u8, message: streetlight_proto::cursor::Datagram) -> bool {
         let state = &self.state;
         if id >= 4 || state.closed.load(Ordering::Acquire)
             || !state.control_enabled.load(Ordering::Acquire) || !state.platform.accepts_gamepads()
@@ -1368,10 +1383,6 @@ impl Service {
         if !state.trust.lock().unwrap().iter().any(|p| p.fingerprint == s.fingerprint && p.gamepad && p.permissions.control) {
             return false;
         }
-        let message = Datagram::GamepadRumble(GamepadRumble {
-            epoch, id, low, high, duration_ms: duration_ms.min(5000),
-            serial: state.rumble_serial.fetch_add(1, Ordering::Relaxed),
-        });
         state.pairing.send_datagram(s.owner, streetlight_proto::control::encode(&message)[4..].to_vec())
     }
 

@@ -40,6 +40,19 @@ pub struct Position {
 pub enum Datagram {
     Cursor(Position),
     GamepadRumble(GamepadRumble),
+    GamepadLight(GamepadLight),
+}
+
+/// The light bar and player lights a game set on a DualSense the host presents
+/// (`control::PAD_DUALSENSE`). The host repeats it now and then, as it's a datagram.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamepadLight {
+    pub epoch: u64,
+    pub serial: u32,
+    pub id: u8,
+    pub rgb: [u8; 3],
+    /// The five player lights under the touchpad, lowest bit leftmost
+    pub player: u8,
 }
 
 /// A session-scoped force feedback command for one controller's two motors.
