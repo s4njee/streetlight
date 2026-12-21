@@ -258,7 +258,8 @@ struct ViewerWindow: View {
 
     @ViewBuilder private var detail: some View {
         if let info = model.info, let media = model.media, model.phase == .viewing {
-            VideoSurface(input: model.input, media: media, info: info, control: model.control, actualPixels: model.actualPixels) { model.focused = $0 }
+            VideoSurface(input: model.input, media: media, info: info, control: model.control, actualPixels: model.actualPixels,
+                         pointer: model.pointerSource, relativeAllowed: model.target != .all) { model.focused = $0 }
                 .background(Color.black)
         } else {
             ScrollView {

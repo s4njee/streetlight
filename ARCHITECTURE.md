@@ -249,10 +249,11 @@ leaves it at the controller's own rate and with its own timestamps. The Mac view
 Android through the controller's own sensors (Android 12 and later), both turned into SDL's axes. The host tells KWin to ignore the controller's
 touchpad, which would otherwise move the desktop pointer.
 
-**The pointer.** The Linux viewer draws the host's pointer itself, from KWin's cursor metadata, so it moves without the
-video's delay. That metadata also shows when a game takes the mouse: games hide the pointer, which KWin sends as an
+**The pointer.** The Linux and Mac viewers draw the host's pointer themselves, from KWin's cursor metadata, so it moves
+without the video's delay; the others get it in the picture. That metadata also shows when a game takes the mouse: games hide the pointer, which KWin sends as an
 empty image (a transparent one for X11 games). The host reports a pointer hidden this way at its position, and one that
-is off the stream or hidden by KWin at -1, -1. After 100 ms of the first, the viewer locks its own pointer and sends
+is off the stream or hidden by KWin at -1, -1. After 100 ms of the first, the viewer locks its own pointer (Wayland's pointer constraints on Linux,
+`CGAssociateMouseAndMouseCursorPosition` on the Mac) and sends
 relative motion, which a game's locked pointer takes; when the pointer reappears it lets go there. gamescope sends no
 pointer at all, so for its games the host sends one where the viewer last put the mouse, hidden 3 s after the mouse
 rests or as soon as relative motion takes it somewhere only the game knows.

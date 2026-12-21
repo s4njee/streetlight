@@ -553,7 +553,83 @@ struct ViewerChecks {
             && RemoteAppSession.decode(#"{"id":"a","name":"A","live":false,"keep_seconds":1}"#)?.resumes("a") == false,
             "a dropped viewer resumes only its own kept game, with time left")
         focusAndMenus()
+        pointerChecks()
         print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
+    }
+
+    /// The host's pointer drawn on the Mac, and the Mac's pointer taken while a game hides the
+    /// host's (GAME-7). A stand-in lock: the checks never take the real pointer.
+    private static func pointerChecks() {
+        let picture = CGRect(x: 0, y: 59.375, width: 500, height: 281.25)
+        let source = CGSize(width: 1920, height: 1080)
+        precondition(VideoGeometry.viewPoint(x: 960, y: 540, source: source, in: picture) == CGPoint(x: 250, y: 200))
+        precondition(VideoGeometry.viewPoint(x: 0, y: 0, source: source, in: picture) == CGPoint(x: 0, y: 340.625))
+        let frame = VideoGeometry.pointerFrame(at: CGPoint(x: 250, y: 200), image: CGSize(width: 32, height: 32),
+                                               hotspot: CGPoint(x: 8, y: 4), source: source, in: picture)
+        let scale = 500.0 / 1920
+        precondition(abs(frame.minX - (250 - 8 * scale)) < 1e-9 && abs(frame.maxY - (200 + 4 * scale)) < 1e-9
+                     && abs(frame.width - 32 * scale) < 1e-9 && abs(frame.height - 32 * scale) < 1e-9, "hotspot on the point")
+        precondition(PointerImage(id: 1, rgba: Data(count: 15), width: 2, height: 2, hotspot: .zero) == nil, "short image")
+        let image = PointerImage(id: 1, rgba: Data(repeating: 255, count: 16), width: 2, height: 2, hotspot: .zero)!
+        precondition(image.image.width == 2 && image.size == CGSize(width: 2, height: 2))
+
+        _ = NSApplication.shared
+        let window = FocusWindow(contentRect: CGRect(x: 0, y: 0, width: 500, height: 400),
+                                 styleMask: [.titled], backing: .buffered, defer: true)
+        let held = RemoteInput(), peer = TestInput(), host = TestPointer(), lock = TestLock()
+        held.peer = peer
+        let view = StreamNSView(input: held, lock: lock)
+        window.contentView = view
+        view.setVideo(DesktopMedia(muted: true, askForKeyframe: {}), width: 1920, height: 1080)
+        view.pointerSource = host
+        view.followPointer()
+        precondition(view.drawnPointer.map { abs($0.minX - 250) < 1e-9 && abs($0.maxY - 200) < 1e-9 } == true, "at the host's pointer")
+        func mouse(_ kind: NSEvent.EventType, x: Double, y: Double) -> NSEvent {
+            NSEvent.mouseEvent(with: kind, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 2,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        func motion(_ dx: Int64, _ dy: Int64) -> NSEvent {
+            let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left)!
+            event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+            event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            return NSEvent(cgEvent: event)!
+        }
+        view.control = true
+        view.mouseDown(with: mouse(.leftMouseDown, x: 100, y: 150))
+        view.mouseUp(with: mouse(.leftMouseUp, x: 100, y: 150))
+        view.followPointer()
+        precondition(view.drawnPointer.map { abs($0.minX - 100) < 1e-9 && abs($0.maxY - 150) < 1e-9 } == true,
+                     "under this Mac's pointer while it controls the host")
+        host.now.visible = false
+        view.followPointer()
+        precondition(!view.capturing && view.drawnPointer == nil, "hidden, but no game took the mouse yet")
+        host.now.captured = true
+        view.relativeAllowed = false
+        view.followPointer()
+        precondition(!view.capturing, "not while the stream shows every monitor")
+        view.relativeAllowed = true
+        view.followPointer()
+        precondition(view.capturing && lock.locks == 1 && view.drawnPointer == nil)
+        let points = peer.events.filter { $0.hasPrefix("p") }.count
+        view.mouseMoved(with: motion(3, -2))
+        view.mouseDown(with: mouse(.leftMouseDown, x: 100, y: 150))
+        view.mouseUp(with: mouse(.leftMouseUp, x: 100, y: 150))
+        precondition(peer.events.contains("m3 -2") && peer.events.filter { $0.hasPrefix("p") }.count == points,
+                     "relative motion and clicks, no positions: \(peer.events)")
+        host.now = HostPointer(x: 480, y: 270, source: source, shapeID: 1, visible: true, captured: false)
+        view.followPointer()
+        precondition(!view.capturing && lock.unlocks == [true], "let go where the host's pointer showed")
+        precondition(view.drawnPointer.map { abs($0.minX - 125) < 1e-9 } == true)
+        host.now.captured = true
+        host.now.visible = false
+        view.followPointer()
+        precondition(view.capturing && lock.locks == 2)
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: nil)
+        precondition(!view.capturing && lock.unlocks == [true, false], "losing focus lets go where it is")
+        view.followPointer()
+        precondition(!view.capturing, "not again until this Mac takes control again")
+        window.contentView = nil
+        print("Pointer checks passed: drawn at the host's pointer and this Mac's, a game taking the mouse and letting go.")
     }
 
     private static func focusAndMenus(upstream: InputPeer? = nil) {
@@ -646,7 +722,24 @@ private final class TestInput: InputPeer {
     func key(_ code: UInt16, _ down: Bool) { events.append("k\(code) \(down)"); upstream?.key(code, down) }
     func button(_ number: UInt8, _ down: Bool) { events.append("b\(number) \(down)"); upstream?.button(number, down) }
     func point(_ x: UInt16, _ y: UInt16) { events.append("p\(x) \(y)"); upstream?.point(x, y) }
+    func moveBy(_ dx: Int32, _ dy: Int32) { events.append("m\(dx) \(dy)"); upstream?.moveBy(dx, dy) }
     func scroll(_ x: Int32, _ y: Int32) { upstream?.scroll(x, y) }
+}
+
+private final class TestPointer: PointerSource {
+    var now = HostPointer(x: 960, y: 540, source: CGSize(width: 1920, height: 1080), shapeID: 1, visible: true, captured: false)
+    func pointer() -> HostPointer? { now }
+    func pointerImage(_ id: UInt32) -> PointerImage? {
+        PointerImage(id: id, rgba: Data(repeating: 255, count: 32 * 32 * 4), width: 32, height: 32, hotspot: .zero)
+    }
+}
+
+private final class TestLock: LocalPointerLock {
+    var locks = 0
+    /// Whether each unlock had somewhere to put the pointer
+    var unlocks: [Bool] = []
+    func lock() { locks += 1 }
+    func unlock(at point: CGPoint?) { unlocks.append(point != nil) }
 }
 
 private final class FocusWindow: NSWindow {

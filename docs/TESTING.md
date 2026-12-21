@@ -626,7 +626,9 @@ scripts/gamescope-pointer.sh
 | A game's stream sends a pointer only when the platform draws one | Pass |
 | `scripts/gamescope-pointer.sh`: the pointer drawn where the mouse is, with its image; gone after 3.0 s at rest and on relative motion; back on a click; never taken for a game hiding it. Three runs | Pass |
 | A pointer image sent before the viewer's start reply is kept (it was lost, which the script found) | Pass |
-| A mouse-look game on KWin through the Linux viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
+| Mac: the host's pointer drawn at its place, or under the Mac's own pointer while controlling, scaled with its hotspot; the image from the host's pixels (`clients/macos/build.sh --checks`, a stand-in lock) | Pass |
+| Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
+| A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
 ## Controllers on the Mac and Android viewers (GAME-5, 2026-12-21)
 

@@ -87,6 +87,18 @@ typedef struct { uint8_t id; uint16_t low, high, duration_ms; } SLRumble;
 // controllers are in use: unread commands expire after 100 ms.
 size_t sl_take_rumble(const SLClient *c, SLRumble *out, size_t capacity);
 
+// The host's pointer, for viewers that draw it themselves ("cursor_metadata": true in their caps,
+// and in the stream's info when the host agreed). Positions are in pixels of a source_width x
+// source_height picture, top-left origin. Draw image shape_id (sl_pointer_image) with its hotspot
+// at x, y while visible. captured: an app on the host took the mouse, as games do; lock the
+// viewer's pointer and send sl_input_mouse_move until it turns false. Ask on every frame.
+typedef struct { int32_t x, y; uint32_t source_width, source_height, shape_id; bool visible, captured; } SLPointer;
+bool sl_pointer(const SLClient *c, SLPointer *out);
+// Premultiplied RGBA8, width * 4 bytes a row, at most 256 x 256. Returns the bytes written, or 0
+// when shape_id is no longer the host's image or capacity is short.
+size_t sl_pointer_image(const SLClient *c, uint32_t shape_id, uint32_t *width, uint32_t *height,
+                        int32_t *hotspot_x, int32_t *hotspot_y, uint8_t *rgba, size_t capacity);
+
 // DualSense support (host extension 22). When true, send sl_input_pad_state instead of
 // sl_input_gamepad, with kind 0 Xbox, 1 DualSense, 2 DualSense Edge, and for a DualSense its
 // motion, touchpad and battery. Motion is gyro in rad/s and acceleration in m/s² in SDL's axes

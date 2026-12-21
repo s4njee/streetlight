@@ -151,8 +151,9 @@ layouts saved per game, plus gyro aiming from the phone.
 on a KDE host that hides the pointer now locks the Linux viewer's pointer, which sends relative
 motion until the pointer reappears. The host reads this from KWin's cursor metadata, which it used
 to drop for a hidden pointer. Games in gamescope get a viewer-drawn pointer (gamescope G5).
-Same as WIN-505. *Left:* a real mouse-look game on KWin with the Linux viewer; the Mac, iPad and
-Android viewers draw no pointer of their own yet, so they can't tell a game took the mouse.
+The Mac viewer now draws the host's pointer too and does the same, with Escape to let go.
+Same as WIN-505. *Left:* a real mouse-look game on KWin with the Linux and Mac viewers; the iPad
+and Android viewers draw no pointer of their own yet, so they can't tell a game took the mouse.
 
 **GAME-8 · Frame pacing choices (M).** Offer **Lowest latency** and **Smoothest**, and use
 variable refresh on viewers that support it.

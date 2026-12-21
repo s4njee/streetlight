@@ -47,8 +47,8 @@ Streetlight does it the other way round:
 - **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
 - **Real input devices.** Keyboard, mouse, touch and controllers arrive as Linux devices, so Steam sees a gamepad.
   A DualSense on the Linux viewer arrives as a DualSense, with its gyro, touchpad, light bar and battery.
-- **The mouse follows the game.** When a game on a KDE host hides the pointer to take the mouse, the Linux viewer
-  locks its own and sends raw motion, and lets go where the host's pointer reappears. Games in gamescope get a
+- **The mouse follows the game.** When a game on a KDE host hides the pointer to take the mouse, the Linux and Mac
+  viewers lock their own and send raw motion, and let go where the host's pointer reappears. Games in gamescope get a
   pointer drawn by the viewer.
 - **Native viewers.** SwiftUI on Apple devices, Compose on Android and GTK on Linux, around one shared Rust core.
 
@@ -77,6 +77,7 @@ Streetlight does it the other way round:
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
+| The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Text clipboard, chat | ✅ | ✅ | ✅ | ✅ |
 | Files | ➖ | ✅ | ➖ | ➖ |

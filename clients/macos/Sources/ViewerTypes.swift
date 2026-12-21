@@ -12,6 +12,8 @@ struct StreamInfo: Decodable {
     let width, height, fps: Int
     let codec: Codec
     let audio_channels, audio_sample_rate: Int
+    /// The viewer draws the host's pointer (older hosts leave this out)
+    let cursor_metadata: Bool?
 
     var label: String { "\(width) × \(height) · \(fps) Hz · \(codec.label)" }
 }
@@ -70,6 +72,20 @@ struct VideoGeometry {
         let x = (p.x - r.midX) / r.width + 0.5, y = (r.midY - p.y) / r.height + 0.5
         guard clamp || ((0...1).contains(x) && (0...1).contains(y)) else { return nil }
         return (quantize(x), quantize(y))
+    }
+
+    /// Where a point of the host's `source` picture is on the view, for drawing its pointer.
+    static func viewPoint(x: Int32, y: Int32, source: CGSize, in r: CGRect) -> CGPoint? {
+        guard source.width > 0, source.height > 0, r.width > 0, r.height > 0 else { return nil }
+        return CGPoint(x: r.minX + CGFloat(x) * r.width / source.width, y: r.maxY - CGFloat(y) * r.height / source.height)
+    }
+
+    /// The frame of a pointer image with its hotspot at `at`, scaled like the picture. Image and
+    /// hotspot are in the source's pixels, the hotspot from the image's top left.
+    static func pointerFrame(at: CGPoint, image: CGSize, hotspot: CGPoint, source: CGSize, in r: CGRect) -> CGRect {
+        let sx = r.width / max(1, source.width), sy = r.height / max(1, source.height)
+        let top = at.y + hotspot.y * sy
+        return CGRect(x: at.x - hotspot.x * sx, y: top - image.height * sy, width: image.width * sx, height: image.height * sy)
     }
 
     private static func quantize(_ value: CGFloat) -> UInt16 {

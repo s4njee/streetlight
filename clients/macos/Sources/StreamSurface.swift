@@ -30,12 +30,68 @@ final class RemoteInput {
     }
 }
 
+/// The host's pointer now, for a stream this Mac draws it on (`cursor_metadata`).
+struct HostPointer: Equatable {
+    /// In the source picture's pixels, top-left origin
+    var x, y: Int32
+    var source: CGSize
+    var shapeID: UInt32
+    var visible: Bool
+    /// A game on the host took the mouse: lock this Mac's pointer and send relative motion.
+    var captured: Bool
+}
+
+/// A pointer image from the host, in its premultiplied RGBA pixels.
+struct PointerImage {
+    let id: UInt32
+    let image: CGImage
+    let size: CGSize
+    /// From the image's top left, in pixels
+    let hotspot: CGPoint
+
+    init?(id: UInt32, rgba: Data, width: Int, height: Int, hotspot: CGPoint) {
+        guard width > 0, height > 0, rgba.count == width * height * 4, let provider = CGDataProvider(data: rgba as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                                  space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        (self.id, self.image, self.size, self.hotspot) = (id, image, CGSize(width: width, height: height), hotspot)
+    }
+}
+
+protocol PointerSource: AnyObject {
+    func pointer() -> HostPointer?
+    func pointerImage(_ id: UInt32) -> PointerImage?
+}
+
+/// Takes this Mac's own pointer for a game, and gives it back. The checks use a stand-in.
+protocol LocalPointerLock {
+    func lock()
+    /// `at`: where to leave the pointer, in global display coordinates (top-left origin)
+    func unlock(at: CGPoint?)
+}
+
+struct SystemPointerLock: LocalPointerLock {
+    func lock() {
+        _ = CGAssociateMouseAndMouseCursorPosition(0)
+        NSCursor.hide()
+    }
+
+    func unlock(at point: CGPoint?) {
+        if let point { _ = CGWarpMouseCursorPosition(point) }
+        _ = CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+    }
+}
+
 struct VideoSurface: NSViewRepresentable {
     let input: RemoteInput
     let media: DesktopMedia
     let info: StreamInfo
     let control: Bool
     let actualPixels: Bool
+    var pointer: PointerSource? = nil
+    var relativeAllowed = true
     let onFocus: (Bool) -> Void
 
     func makeNSView(context: Context) -> StreamNSView { StreamNSView(input: input) }
@@ -45,6 +101,8 @@ struct VideoSurface: NSViewRepresentable {
         view.setVideo(media, width: info.width, height: info.height)
         view.control = control
         view.actualPixels = actualPixels
+        view.pointerSource = pointer
+        view.relativeAllowed = relativeAllowed
     }
 
     static func dismantleNSView(_ view: StreamNSView, coordinator: ()) { view.disarm() }
@@ -62,14 +120,37 @@ final class StreamNSView: NSView {
     var actualPixels = false { didSet { if oldValue != actualPixels { disarm(); pan = .zero; needsLayout = true } } }
     private var observers: [NSObjectProtocol] = []
     var onFocus: ((Bool) -> Void)?
-    var control = false { didSet { if oldValue && !control { disarm() } } }
+    var control = false { didSet { if oldValue && !control { disarm() }; pointerRectsChanged() } }
 
-    init(input: RemoteInput) {
+    /// The host's pointer, for a stream this Mac draws it on; nil when the video has it.
+    weak var pointerSource: PointerSource? {
+        didSet { if pointerSource !== oldValue { pointerImage = nil; followPointer(); pointerRectsChanged() } }
+    }
+    /// Whether the host takes relative motion: not when the stream shows all its monitors.
+    var relativeAllowed = true
+    private let pointerLayer = CALayer()
+    private var pointerImage: PointerImage?
+    /// Where this Mac's pointer is over the picture while it controls the host, to draw the
+    /// host's pointer there without waiting for the host
+    private var localPoint: CGPoint?
+    /// A game on the host has this Mac's pointer (GAME-7).
+    private(set) var capturing = false
+    private var remainder = CGPoint.zero
+    private var pointerTimer: Timer?
+    private let lock: LocalPointerLock
+    private static let blankCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+
+    init(input: RemoteInput, lock: LocalPointerLock = SystemPointerLock()) {
         self.input = input
+        self.lock = lock
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
+        pointerLayer.isHidden = true
+        pointerLayer.zPosition = 1
+        pointerLayer.contentsGravity = .resize
+        pointerLayer.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull()]
         setAccessibilityLabel("Remote desktop")
     }
 
@@ -79,13 +160,17 @@ final class StreamNSView: NSView {
     override func becomeFirstResponder() -> Bool {
         guard acceptsFirstResponder else { return false }
         reportFocus(true)
+        pointerRectsChanged()
         return true
     }
 
     override func resignFirstResponder() -> Bool {
+        releaseCapture(at: nil)
+        localPoint = nil
         input.release()
         wheel = DesktopScroll()
         reportFocus(false)
+        pointerRectsChanged()
         return true
     }
 
@@ -95,6 +180,8 @@ final class StreamNSView: NSView {
     }
 
     func disarm() {
+        releaseCapture(at: nil)
+        localPoint = nil
         input.release()
         if let window, window.firstResponder === self { window.makeFirstResponder(nil) }
     }
@@ -102,6 +189,9 @@ final class StreamNSView: NSView {
     deinit { removeMonitoring() }
 
     private func removeMonitoring() {
+        pointerTimer?.invalidate()
+        pointerTimer = nil
+        releaseCapture(at: nil)
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         mouseMonitor = nil
         if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
@@ -120,6 +210,11 @@ final class StreamNSView: NSView {
         super.viewDidMoveToWindow()
         guard let window else { return }
         window.acceptsMouseMovedEvents = true
+        let timer = Timer(timeInterval: 1.0 / 240, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followPointer() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pointerTimer = timer
         let center = NotificationCenter.default
         for (name, object) in [(NSWindow.didResignKeyNotification, window as AnyObject?),
                                (NSMenu.didBeginTrackingNotification, nil),
@@ -146,6 +241,7 @@ final class StreamNSView: NSView {
         if self.media !== media {
             layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
             layer?.addSublayer(media.layer)
+            layer?.addSublayer(pointerLayer)
             self.media = media
             pan = .zero
         }
@@ -161,6 +257,59 @@ final class StreamNSView: NSView {
         if let rect = picture { media?.layer.frame = rect }
         media?.layer.videoGravity = .resize
         CATransaction.commit()
+        pointerRectsChanged()
+        followPointer()
+    }
+
+    /// While this Mac controls the host, the host's pointer drawn here stands in for its own.
+    override func resetCursorRects() {
+        if pointerSource != nil, takingInput, let picture { addCursorRect(picture, cursor: Self.blankCursor) }
+    }
+
+    private func pointerRectsChanged() { window?.invalidateCursorRects(for: self) }
+
+    /// Where the host's pointer is drawn, if it is
+    var drawnPointer: CGRect? { pointerLayer.isHidden ? nil : pointerLayer.frame }
+
+    /// Draws the host's pointer, and takes this Mac's pointer while a game on the host has hidden
+    /// its own (GAME-7). Runs on every display refresh.
+    func followPointer() {
+        guard let source = pointerSource, let p = source.pointer(), let picture else {
+            pointerLayer.isHidden = true
+            releaseCapture(at: nil)
+            return
+        }
+        if p.shapeID != 0, p.shapeID != pointerImage?.id, let image = source.pointerImage(p.shapeID) {
+            pointerImage = image
+            pointerLayer.contents = image.image
+        }
+        let hostPoint = p.x >= 0 && p.y >= 0 ? VideoGeometry.viewPoint(x: p.x, y: p.y, source: p.source, in: picture) : nil
+        if p.captured, !capturing, relativeAllowed, takingInput, localPoint != nil {
+            lock.lock()
+            (capturing, remainder) = (true, .zero)
+        } else if capturing, !p.captured || !takingInput {
+            releaseCapture(at: p.captured ? nil : hostPoint)
+        }
+        guard p.visible, !capturing, let image = pointerImage, image.id == p.shapeID,
+              let at = (takingInput ? localPoint : nil) ?? hostPoint else {
+            pointerLayer.isHidden = true
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pointerLayer.frame = VideoGeometry.pointerFrame(at: at, image: image.size, hotspot: image.hotspot, source: p.source, in: picture)
+        pointerLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    /// Gives this Mac its pointer back, at `viewPoint` when the host's pointer showed up again there.
+    private func releaseCapture(at viewPoint: CGPoint?) {
+        guard capturing else { return }
+        capturing = false
+        let screen = viewPoint.flatMap { point in window.map { $0.convertPoint(toScreen: convert(point, to: nil)) } }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        lock.unlock(at: screen.map { CGPoint(x: $0.x, y: primaryTop - $0.y) })
+        if let viewPoint { localPoint = viewPoint }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -217,18 +366,34 @@ final class StreamNSView: NSView {
     private func press(_ event: NSEvent) {
         guard control, window?.isKeyWindow == true, let (x, y) = position(event), (0...4).contains(event.buttonNumber) else { return }
         guard window?.makeFirstResponder(self) == true else { return }
-        input.peer?.point(x, y)
+        if !capturing {
+            localPoint = convert(event.locationInWindow, from: nil)
+            input.peer?.point(x, y)
+        }
         input.button(UInt8(event.buttonNumber), true)
     }
 
     private func lift(_ event: NSEvent) {
         guard takingInput, (0...4).contains(event.buttonNumber), input.buttons.contains(UInt8(event.buttonNumber)) else { return }
-        if let (x, y) = position(event, clamp: true) { input.peer?.point(x, y) }
+        if !capturing, let (x, y) = position(event, clamp: true) { input.peer?.point(x, y) }
         input.button(UInt8(event.buttonNumber), false)
     }
 
     private func move(_ event: NSEvent, dragging: Bool = false) {
-        guard takingInput, event.timestamp - lastMotion >= 1.0 / 120,
+        guard takingInput else { return }
+        if capturing {
+            // The pointer stays put while a game has it; only the motion goes to the host.
+            remainder.x += event.deltaX
+            remainder.y += event.deltaY
+            let (dx, dy) = (remainder.x.rounded(.towardZero), remainder.y.rounded(.towardZero))
+            remainder.x -= dx
+            remainder.y -= dy
+            if dx != 0 || dy != 0 { input.peer?.moveBy(Int32(dx), Int32(dy)) }
+            return
+        }
+        let inside = position(event) != nil
+        localPoint = inside ? convert(event.locationInWindow, from: nil) : nil
+        guard event.timestamp - lastMotion >= 1.0 / 120,
               let (x, y) = position(event, clamp: dragging && !input.buttons.isEmpty) else { return }
         lastMotion = event.timestamp
         input.peer?.point(x, y)
@@ -242,7 +407,7 @@ final class StreamNSView: NSView {
             return
         }
         guard takingInput, let (px, py) = position(event) else { return }
-        input.peer?.point(px, py)
+        if !capturing { input.peer?.point(px, py) }
         let (x, y) = wheel.add(x: event.scrollingDeltaX, y: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
         if x != 0 || y != 0 { input.peer?.scroll(x, y) }
     }

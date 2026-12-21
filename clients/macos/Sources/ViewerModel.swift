@@ -41,6 +41,8 @@ final class ViewerModel: ObservableObject {
     @Published var actualPixels = false
     @Published private(set) var displayList: RemoteDisplayList?
     @Published private(set) var target: RemoteDisplayTarget?
+    /// Where the video view gets the host's pointer, for streams this Mac draws it on
+    var pointerSource: PointerSource? { info?.cursor_metadata == true ? peer : nil }
     @Published private(set) var quality: UInt32 = 20_000
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
     /// The host's apps, when this Mac may start them, and the one on screen (nil: the desktop).

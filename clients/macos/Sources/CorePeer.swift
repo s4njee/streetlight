@@ -73,11 +73,13 @@ struct LinkStats: Decodable {
 protocol InputPeer: AnyObject {
     func key(_ code: UInt16, _ down: Bool)
     func point(_ x: UInt16, _ y: UInt16)
+    /// Relative motion, for a game that took the mouse
+    func moveBy(_ dx: Int32, _ dy: Int32)
     func button(_ number: UInt8, _ down: Bool)
     func scroll(_ x: Int32, _ y: Int32)
 }
 
-final class CorePeer: InputPeer, ControllerPeer, @unchecked Sendable {
+final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Sendable {
     private let handle: OpaquePointer
     private init(_ handle: OpaquePointer) { self.handle = handle }
     deinit { sl_free(handle) }
@@ -92,7 +94,7 @@ final class CorePeer: InputPeer, ControllerPeer, @unchecked Sendable {
 
     static func connect(_ address: String, codecs: [Codec] = [.h264, .hevc], expected: String? = nil) throws -> (CorePeer, HostWelcome) {
         let caps: [String: Any] = ["codecs": codecs.map(\.rawValue), "hdr": false, "max_width": 3840,
-                                  "max_height": 2160, "max_fps": 60, "audio_channels": 2, "cursor_metadata": false]
+                                  "max_height": 2160, "max_fps": 60, "audio_channels": 2, "cursor_metadata": true]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: caps), as: UTF8.self)
         let name = Host.current().localizedName ?? "Streetlight for Mac"
         var welcome: UnsafeMutablePointer<CChar>?, err: UnsafeMutablePointer<CChar>?
@@ -198,6 +200,25 @@ final class CorePeer: InputPeer, ControllerPeer, @unchecked Sendable {
     func refreshPicture() { sl_request_idr(handle) }
     func key(_ code: UInt16, _ down: Bool) { sl_input_key(handle, code, down) }
     func point(_ x: UInt16, _ y: UInt16) { sl_input_mouse_abs(handle, x, y) }
+    func moveBy(_ dx: Int32, _ dy: Int32) { sl_input_mouse_move(handle, dx, dy) }
+
+    func pointer() -> HostPointer? {
+        var p = SLPointer()
+        guard sl_pointer(handle, &p) else { return nil }
+        return HostPointer(x: p.x, y: p.y, source: CGSize(width: Int(p.source_width), height: Int(p.source_height)),
+                           shapeID: p.shape_id, visible: p.visible, captured: p.captured)
+    }
+
+    func pointerImage(_ id: UInt32) -> PointerImage? {
+        var width: UInt32 = 0, height: UInt32 = 0, hx: Int32 = 0, hy: Int32 = 0
+        var rgba = [UInt8](repeating: 0, count: 256 * 256 * 4)
+        let count = rgba.withUnsafeMutableBufferPointer {
+            sl_pointer_image(handle, id, &width, &height, &hx, &hy, $0.baseAddress, $0.count)
+        }
+        guard count > 0 else { return nil }
+        return PointerImage(id: id, rgba: Data(rgba[..<count]), width: Int(width), height: Int(height),
+                            hotspot: CGPoint(x: Int(hx), y: Int(hy)))
+    }
     func button(_ number: UInt8, _ down: Bool) { sl_input_mouse_button(handle, number, down) }
     func scroll(_ x: Int32, _ y: Int32) { sl_input_scroll(handle, x, y) }
 

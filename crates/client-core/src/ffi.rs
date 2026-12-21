@@ -655,6 +655,65 @@ pub unsafe extern "C" fn sl_take_lights(c: *const Client, out: *mut SlLight, cap
     count
 }
 
+/// `SLPointer` in StreetlightCore.h: where to draw the host's pointer, for streams with
+/// `cursor_metadata`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SlPointer {
+    /// In the picture's pixels, top-left origin, of a `source_width` × `source_height` picture
+    pub x: i32,
+    pub y: i32,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// The image to draw (`sl_pointer_image`); 0 until the host sent one
+    pub shape_id: u32,
+    pub visible: bool,
+    /// An app on the host took the mouse (GAME-7): lock the viewer's pointer and send
+    /// `sl_input_mouse_move` until this turns false.
+    pub captured: bool,
+}
+
+/// The host's pointer now. Ask on every frame: `captured` needs it to time a game hiding the pointer.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, and `out` writable; both valid
+/// for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_pointer(c: *const Client, out: *mut SlPointer) -> bool {
+    if out.is_null() { return false; }
+    let client = unsafe { &*c };
+    let cursor = client.cursor();
+    let p = cursor.position;
+    let shape_id = cursor.bitmap.as_ref().filter(|b| b.id == p.shape_id).map_or(0, |b| b.id);
+    unsafe { out.write(SlPointer { x: p.x, y: p.y, source_width: p.source_width, source_height: p.source_height,
+        shape_id, visible: p.visible && shape_id != 0, captured: client.pointer_captured() }) };
+    true
+}
+
+/// Copies the pointer image `shape_id` as premultiplied RGBA8 rows, `width` × 4 bytes each, and
+/// returns its byte count; 0 when the host's current image is another one or `capacity` is short.
+/// Images are at most 256 × 256.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`; the out pointers writable and
+/// `rgba` writable for `capacity` bytes; all valid for the entire call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sl_pointer_image(c: *const Client, shape_id: u32, width: *mut u32, height: *mut u32,
+                                          hotspot_x: *mut i32, hotspot_y: *mut i32, rgba: *mut u8, capacity: usize) -> usize {
+    if [width, height].iter().any(|p| p.is_null()) || hotspot_x.is_null() || hotspot_y.is_null() || rgba.is_null() { return 0; }
+    let Some(bitmap) = unsafe { &*c }.cursor().bitmap.filter(|b| b.id == shape_id && b.valid()) else { return 0 };
+    if bitmap.rgba.len() > capacity { return 0; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bitmap.rgba.as_ptr(), rgba, bitmap.rgba.len());
+        width.write(bitmap.width);
+        height.write(bitmap.height);
+        hotspot_x.write(bitmap.hotspot_x);
+        hotspot_y.write(bitmap.hotspot_y);
+    }
+    bitmap.rgba.len()
+}
+
 /// `SLRumble` in StreetlightCore.h.
 #[repr(C)]
 #[derive(Clone, Copy)]
