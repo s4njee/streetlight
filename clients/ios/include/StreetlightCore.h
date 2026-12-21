@@ -99,6 +99,17 @@ bool sl_pointer(const SLClient *c, SLPointer *out);
 size_t sl_pointer_image(const SLClient *c, uint32_t shape_id, uint32_t *width, uint32_t *height,
                         int32_t *hotspot_x, int32_t *hotspot_y, uint8_t *rgba, size_t capacity);
 
+// The host's sound (GAME-9). Ask for sl_audio_channels_for_speakers(output channels) in the caps'
+// audio_channels: 2, 6 (5.1) or 8 (7.1); the stream's info says what the host sends. Decode each
+// packet with a decoder for that many channels: interleaved 48 kHz floats in WAVE order
+// (FL FR FC LFE RL RR SL SR), the frames returned, or -1. len 0 conceals a lost packet. capacity
+// counts floats; 5760 * channels always fits.
+typedef struct SLAudioDecoder SLAudioDecoder;
+uint8_t sl_audio_channels_for_speakers(uint32_t speakers);
+SLAudioDecoder *sl_audio_decoder_new(uint8_t channels);
+int32_t sl_audio_decode(SLAudioDecoder *d, const uint8_t *packet, size_t len, float *pcm, size_t capacity);
+void sl_audio_decoder_free(SLAudioDecoder *d);
+
 // DualSense support (host extension 22). When true, send sl_input_pad_state instead of
 // sl_input_gamepad, with kind 0 Xbox, 1 DualSense, 2 DualSense Edge, and for a DualSense its
 // motion, touchpad and battery. Motion is gyro in rad/s and acceleration in m/s² in SDL's axes

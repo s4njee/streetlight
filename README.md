@@ -62,7 +62,7 @@ Streetlight does it the other way round:
 
 | Host | Shares | Needs |
 |---|---|---|
-| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 and all input. Curtain mode hides the PC's own monitors | An AMD GPU with VA-API |
+| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers) and all input. Curtain mode hides the PC's own monitors | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 
@@ -73,6 +73,7 @@ Streetlight does it the other way round:
 | Video codecs | HEVC, AV1\*, H.264\* | H.264, HEVC | H.264, HEVC | H.264, HEVC |
 | Own monitor, from a KDE host | ✅ | ➖ | ✅ | ➖ |
 | Sound | ✅ | ✅ | ✅ | ✅ |
+| 5.1 and 7.1 sound, when the viewer's speakers have it§ | ✅ | ✅ | ✅ | ✅ |
 | Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
@@ -84,7 +85,9 @@ Streetlight does it the other way round:
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
-‡ Light bar and battery too. The Linux and Mac viewers send the touchpad; Android needs Android 12 for gyro, light bar and battery.
+‡ Light bar and battery too. The Linux and Mac viewers send the touchpad; Android needs Android 12 for gyro, light bar and battery.<br>
+§ From a KDE host. Linux reads the default sink's speakers (or `SL_AUDIO_CHANNELS`), the Mac its output's in Audio MIDI
+Setup, the iPad its route's, as with HDMI, and Android 13 or newer where media plays. Not yet heard on real speakers.
 
 A Windows viewer is [planned](backlog-windows.md).
 

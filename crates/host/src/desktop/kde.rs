@@ -167,6 +167,11 @@ fn stored_settings() -> Option<Settings> {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
 }
 
+/// Whether a viewer with more speakers than the PC may get a temporary sink to match (GAME-9).
+fn surround_sink() -> bool {
+    stored_settings().is_none_or(|settings| settings.surround_sink)
+}
+
 fn configured_apps(compositor: Compositor) -> Vec<App> {
     stored_settings()
         .into_iter()
@@ -605,7 +610,7 @@ impl Kde {
             let pcm_service = Arc::downgrade(&service);
             let layout = streetlight_proto::audio::Layout::from_channels(format.audio_channels)
                 .context("invalid negotiated PipeWire layout")?;
-            match AudioCapture::start_pcm_layout(layout, move |samples, _| {
+            match AudioCapture::start_pcm_surround(layout, surround_sink(), move |samples, _| {
                 if let Some(s) = pcm_service.upgrade() {
                     s.pcm(epoch, samples);
                 }
@@ -1422,7 +1427,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn audio_channels(&self) -> u8 {
-        AudioCapture::default_channels()
+        AudioCapture::capacity(surround_sink())
     }
 
     fn supports_h264_444(&self) -> bool {

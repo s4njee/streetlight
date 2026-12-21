@@ -120,6 +120,7 @@ impl Session {
         match result {
             Ok(info) => {
                 state.running = true;
+                self.audio.lock().unwrap().prepare(generation, info.audio_channels);
                 state.session_epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap());
                 // Session keys and the media probe token stay inside Rust.
                 Ok(

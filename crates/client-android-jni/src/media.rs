@@ -206,18 +206,31 @@ mod tests {
     }
 }
 
-const PCM_SAMPLES: usize = 240 * 2;
+/// 5 ms of 7.1, the most a packet holds.
+const PCM_SAMPLES: usize = 240 * 8;
 pub(crate) const PCM_BUFFER_BYTES: usize = HEADER_BYTES + PCM_SAMPLES * 2;
 
-#[derive(Default)]
 pub(crate) struct AudioDecoder {
-    generation: i64,
-    decoder: Option<opus::Decoder>,
+    /// The stream's channels (2, 6 or 8), for the generation that started with them
+    layout: (i64, u8),
+    decoder: Option<(i64, streetlight_client_core::audio::OpusDecoder)>,
+}
+
+impl Default for AudioDecoder {
+    fn default() -> Self {
+        Self { layout: (0, 2), decoder: None }
+    }
 }
 
 impl AudioDecoder {
-    /// Decode on Android's audio worker, not on the Rust transport receiver.
-    /// The wire uses one stereo 5ms Opus packet at 48 kHz.
+    /// The layout the host agreed to for `generation`.
+    pub(crate) fn prepare(&mut self, generation: i64, channels: u8) {
+        self.layout = (generation, channels);
+    }
+
+    /// Decode on Android's audio worker, not on the Rust transport receiver: one 5 ms Opus
+    /// packet at 48 kHz, in stereo, 5.1 or 7.1 (GAME-9), as interleaved 16-bit WAVE order,
+    /// which is AudioTrack's order for those channel masks.
     pub(crate) fn poll(
         &mut self,
         media: &Media,
@@ -229,18 +242,16 @@ impl AudioDecoder {
         if count <= 0 {
             return Ok(count);
         }
-        if self.generation != generation || self.decoder.is_none() {
-            self.decoder = Some(opus::Decoder::new(48_000, opus::Channels::Stereo)?);
-            self.generation = generation;
+        if self.decoder.as_ref().is_none_or(|(at, _)| *at != generation) {
+            let channels = if self.layout.0 == generation { self.layout.1 } else { 2 };
+            self.decoder = Some((generation, streetlight_client_core::audio::OpusDecoder::new(channels)?));
         }
         let payload = &encoded[HEADER_BYTES..count as usize];
         let mut pcm = [0i16; PCM_SAMPLES];
-        let samples = self
-            .decoder
-            .as_mut()
-            .unwrap()
-            .decode(payload, &mut pcm, false)?
-            * 2;
+        let decoder = &mut self.decoder.as_mut().unwrap().1;
+        let channels = decoder.channels();
+        // An empty payload is a lost packet: 5 ms of concealment.
+        let samples = decoder.decode_i16(payload, &mut pcm)? * channels;
         let peak = pcm[..samples]
             .iter()
             .map(|s| i64::from(s.unsigned_abs()))
@@ -271,7 +282,7 @@ mod audio_tests {
         let mut enc =
             opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay)
                 .unwrap();
-        let mut samples = [0i16; PCM_SAMPLES];
+        let mut samples = [0i16; 240 * 2];
         for (i, stereo) in samples.chunks_exact_mut(2).enumerate() {
             stereo.fill(((std::f32::consts::TAU * i as f32 / 48.0).sin() * 12000.0) as i16);
         }
@@ -283,15 +294,45 @@ mod audio_tests {
         let mut output = [0; PCM_BUFFER_BYTES];
         assert_eq!(
             dec.poll(&queue, 40, &mut output).unwrap(),
-            PCM_BUFFER_BYTES as i32
+            (HEADER_BYTES + 240 * 2 * 2) as i32
         );
         assert!(i64::from_le_bytes(output[16..24].try_into().unwrap()) > 100);
         assert_eq!(
             dec.poll(&queue, 40, &mut output).unwrap(),
-            PCM_BUFFER_BYTES as i32
+            (HEADER_BYTES + 240 * 2 * 2) as i32
         );
         assert_eq!(i64::from_le_bytes(output[8..16].try_into().unwrap()), 1);
         queue.reset(41);
         assert_eq!(dec.poll(&queue, 40, &mut output).unwrap(), STALE);
+    }
+
+    #[test]
+    fn decodes_the_layout_the_host_agreed_to_for_that_stream_only() {
+        use streetlight_proto::audio::Layout;
+        let queue = Media::default();
+        queue.reset(50);
+        let (streams, coupled, mapping) = Layout::Surround71.opus();
+        let mut enc = opus::MSEncoder::new(48_000, streams, coupled, mapping, opus::Application::LowDelay).unwrap();
+        let mut pcm = [0f32; 240 * 8];
+        for (i, frame) in pcm.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            frame[7] = (std::f32::consts::TAU * i as f32 / 48.0).sin() * 0.4;
+        }
+        let mut packet = [0; 4000];
+        let size = enc.encode_float(&pcm, &mut packet).unwrap();
+        let mut dec = AudioDecoder::default();
+        dec.prepare(50, 8);
+        let mut output = [0; PCM_BUFFER_BYTES];
+        for _ in 0..4 {
+            queue.push_audio(50, Some(&packet[..size]));
+            assert_eq!(dec.poll(&queue, 50, &mut output).unwrap(), PCM_BUFFER_BYTES as i32, "5 ms of 7.1");
+        }
+        let samples: Vec<i16> = output[HEADER_BYTES..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        let peak = |channel: usize| samples.as_chunks::<8>().0.iter().map(|f| f[channel].unsigned_abs()).max().unwrap();
+        assert!(peak(7) > 4000 && (0..7).all(|c| peak(c) < 1000), "only side right: {:?}", (0..8).map(peak).collect::<Vec<_>>());
+
+        // The next stream was not prepared: stereo.
+        queue.reset(51);
+        queue.push_audio(51, None);
+        assert_eq!(dec.poll(&queue, 51, &mut output).unwrap(), (HEADER_BYTES + 240 * 2 * 2) as i32);
     }
 }

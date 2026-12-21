@@ -21,11 +21,16 @@ struct Sink {
     wake: Arc<dyn Fn() + Send + Sync>,
     audio: Option<AudioOut>,
     audio_tried: bool,
+    audio_channels: u8,
     client: std::sync::Weak<Client>,
 }
 
 impl MediaSink for Sink {
-    fn configure(&mut self, info: &StreamInfo) -> Result<()> { self.codec = info.codec; Ok(()) }
+    fn configure(&mut self, info: &StreamInfo) -> Result<()> {
+        self.codec = info.codec;
+        self.audio_channels = info.audio_channels;
+        Ok(())
+    }
     fn audio_lost(&mut self) { self.audio(&[]); }
     fn video(&mut self, f: VideoFrame) {
         if self.decoder.is_none() {
@@ -63,7 +68,7 @@ impl MediaSink for Sink {
         if crate::audio::DISABLED.load(Ordering::Relaxed) { return; }
         if self.audio.is_none() && !self.audio_tried {
             self.audio_tried = true;
-            self.audio = AudioOut::new().map_err(|e| tracing::warn!("audio disabled: {e:#}")).ok();
+            self.audio = AudioOut::new(usize::from(self.audio_channels)).map_err(|e| tracing::warn!("audio disabled: {e:#}")).ok();
         }
         let failed = if let Some(a) = self.audio.as_mut() {
             a.push(packet);
@@ -103,7 +108,7 @@ fn prepare(client: &Arc<Client>, codec: streetlight_client_core::Codec, mailbox:
         let p = present.clone();
         glib::idle_add_full(glib::Priority::HIGH, move || { (p.get_ref())(); glib::ControlFlow::Break });
     });
-    (Sink { decoder: None, codec, mailbox, wake, audio: None, audio_tried: false, client: Arc::downgrade(client) }, owner)
+    (Sink { decoder: None, codec, mailbox, wake, audio: None, audio_tried: false, audio_channels: 2, client: Arc::downgrade(client) }, owner)
 }
 
 fn finish(client: Arc<Client>, info: StreamInfo, present: Present) -> Session {

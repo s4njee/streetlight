@@ -3,7 +3,7 @@ import AVFoundation
 /// Counts both pending decode work and scheduled output. An old playback
 /// callback must not be allowed to release a slot in the next audio generation.
 struct ViewerAudioBudget {
-    static let limit = 10 // 5 ms stereo packets, about 50 ms total
+    static let limit = 10 // 5 ms packets, about 50 ms total
     private(set) var epoch: UInt64 = 0
     private(set) var inFlight = 0
 
@@ -41,6 +41,8 @@ final class ViewerAudio: @unchecked Sendable {
     private let session = AVAudioSession.sharedInstance()
     private var observers: [NSObjectProtocol] = []
     private var offered = false
+    /// The stream's channels: 2, 6 or 8
+    private var channels = 2
     private var allowed = true
     private var alive = true
     private var mode = Mode.muted
@@ -49,7 +51,7 @@ final class ViewerAudio: @unchecked Sendable {
     private var lastSound: TimeInterval?
 
     // Only the audio queue touches the graph and session activation state.
-    private var graph: StereoGraph?
+    private var graph: SpeakerGraph?
     private var sessionActive = false
 
     init() {
@@ -92,7 +94,10 @@ final class ViewerAudio: @unchecked Sendable {
     }
 
     func configure(channels: Int, sampleRate: Int) {
-        lock.withLock { offered = channels == 2 && sampleRate == 48_000 }
+        lock.withLock {
+            offered = SpeakerLayout.layout(channels) != nil && sampleRate == 48_000
+            if offered { self.channels = channels }
+        }
     }
 
     func setGrant(_ granted: Bool) {
@@ -207,10 +212,11 @@ final class ViewerAudio: @unchecked Sendable {
         guard lock.withLock({ alive && budget.epoch == token && mode == .starting }) else { return }
         shutDown(deactivate: false)
         do {
-            guard let graph = StereoGraph() else { throw CoreError("Stereo Opus is unavailable.") }
+            guard let graph = SpeakerGraph(channels: lock.withLock({ channels })) else { throw CoreError("Opus is unavailable.") }
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
             sessionActive = true
+            graph.routeSpeakers(session)
             try graph.engine.start()
             guard lock.withLock({ alive && budget.epoch == token && mode == .starting }) else {
                 graph.engine.stop()
@@ -234,7 +240,7 @@ final class ViewerAudio: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         var audible = false
         if let channels = samples.floatChannelData {
-            for channel in 0..<2 {
+            for channel in 0..<graph.channels {
                 for sample in 0..<Int(samples.frameLength) where abs(channels[channel][sample]) >= 0.001 {
                     audible = true
                     break
@@ -257,42 +263,28 @@ final class ViewerAudio: @unchecked Sendable {
     private func release(_ token: UInt64) { lock.withLock { budget.release(token) } }
 }
 
-private final class StereoGraph {
+/// The host's sound in the stream's layout, decoded by the core (GAME-9).
+private final class SpeakerGraph {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
-    private let pcm, opus: AVAudioFormat
-    private let converter: AVAudioConverter
+    private let decoder: SpeakerLayout.Decoder
 
-    init?() {
-        var desc = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatOpus,
-            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 240, mBytesPerFrame: 0,
-            mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
-        guard let pcm = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
-              let opus = AVAudioFormat(streamDescription: &desc),
-              let converter = AVAudioConverter(from: opus, to: pcm) else { return nil }
-        self.pcm = pcm
-        self.opus = opus
-        self.converter = converter
+    init?(channels: Int) {
+        guard let decoder = SpeakerLayout.Decoder(channels: channels) else { return nil }
+        self.decoder = decoder
         engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: pcm)
+        engine.connect(node, to: engine.mainMixerNode, format: decoder.format)
     }
 
-    func decode(_ bytes: Data) -> AVAudioPCMBuffer? {
-        guard let output = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: 960) else { return nil }
-        let input = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: bytes.count)
-        bytes.withUnsafeBytes { input.data.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }
-        input.byteLength = UInt32(bytes.count)
-        input.packetCount = 1
-        input.packetDescriptions?.pointee = AudioStreamPacketDescription(mStartOffset: 0,
-            mVariableFramesInPacket: 240, mDataByteSize: UInt32(bytes.count))
-        var fed = false
-        var error: NSError?
-        converter.convert(to: output, error: &error) { _, status in
-            status.pointee = fed ? .noDataNow : .haveData
-            if fed { return nil }
-            fed = true
-            return input
+    /// Once the session is active: every speaker the route has, up to the stream's.
+    func routeSpeakers(_ session: AVAudioSession) {
+        if decoder.channels > 2 {
+            try? session.setPreferredOutputNumberOfChannels(min(decoder.channels, session.maximumOutputNumberOfChannels))
         }
-        return error == nil && output.frameLength > 0 ? output : nil
+        SpeakerLayout.connectOutput(of: engine)
     }
+
+    var channels: Int { decoder.channels }
+
+    func decode(_ bytes: Data) -> AVAudioPCMBuffer? { decoder.decode(bytes) }
 }

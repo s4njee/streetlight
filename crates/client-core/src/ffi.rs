@@ -714,6 +714,44 @@ pub unsafe extern "C" fn sl_pointer_image(c: *const Client, shape_id: u32, width
     bitmap.rgba.len()
 }
 
+/// A decoder for the host's sound in the stream's layout (`audio_channels` in its info).
+pub struct SlAudioDecoder(crate::audio::OpusDecoder);
+
+/// The channels to ask a host for (`audio_channels` in the caps) for an output with `speakers`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sl_audio_channels_for_speakers(speakers: u32) -> u8 {
+    crate::audio::layout_for_speakers(speakers).channels()
+}
+
+/// A decoder for 2, 6 or 8 channels; null for any other count. Free it with
+/// `sl_audio_decoder_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sl_audio_decoder_new(channels: u8) -> *mut SlAudioDecoder {
+    crate::audio::OpusDecoder::new(channels).map_or(std::ptr::null_mut(), |d| Box::into_raw(Box::new(SlAudioDecoder(d))))
+}
+
+/// Decodes one packet from the stream's audio callback into `pcm`, interleaved 48 kHz floats in
+/// WAVE speaker order (FL FR FC LFE RL RR SL SR), and returns the frames written, or -1. A
+/// `len` of 0 conceals a lost packet. `capacity` counts floats: 5760 * channels always fits.
+///
+/// # Safety
+/// `d` must come from `sl_audio_decoder_new` and not be freed; `packet` readable for `len` bytes
+/// (or null with `len` 0), and `pcm` writable for `capacity` floats; one call at a time per decoder.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_audio_decode(d: *mut SlAudioDecoder, packet: *const u8, len: usize, pcm: *mut f32, capacity: usize) -> i32 {
+    if d.is_null() || pcm.is_null() || (packet.is_null() && len > 0) { return -1; }
+    let packet = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(packet, len) } };
+    let pcm = unsafe { std::slice::from_raw_parts_mut(pcm, capacity) };
+    unsafe { &mut *d }.0.decode(packet, pcm).map_or(-1, |frames| frames as i32)
+}
+
+/// # Safety
+/// `d` must come from `sl_audio_decoder_new`, or be null; not used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_audio_decoder_free(d: *mut SlAudioDecoder) {
+    if !d.is_null() { drop(unsafe { Box::from_raw(d) }); }
+}
+
 /// `SLRumble` in StreetlightCore.h.
 #[repr(C)]
 #[derive(Clone, Copy)]

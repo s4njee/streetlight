@@ -10,6 +10,7 @@ mod input_worker;
 mod file_exchange;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios"))]
 pub use file_exchange::WAITING_FOR_HOST as FILE_WAITING_FOR_HOST;
+pub mod audio;
 pub mod latency;
 pub mod discovery;
 pub mod ffi;

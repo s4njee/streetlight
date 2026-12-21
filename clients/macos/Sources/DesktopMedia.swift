@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import QuartzCore
+import StreetlightCore
 
 final class DesktopMedia: @unchecked Sendable {
     let layer = AVSampleBufferDisplayLayer()
@@ -28,11 +29,12 @@ final class DesktopMedia: @unchecked Sendable {
     func configure(_ info: StreamInfo) -> Bool {
         guard (1...8192).contains(info.width), (1...8192).contains(info.height), info.fps > 0 else { return false }
         codec = info.codec
-        if info.audio_channels == 2 && info.audio_sample_rate == 48_000 {
-            player = DesktopAudio(muted: muteOnStart)
+        if SpeakerLayout.layout(info.audio_channels) != nil && info.audio_sample_rate == 48_000 {
+            player = DesktopAudio(channels: info.audio_channels, muted: muteOnStart)
             if player == nil { audioWarning = "Mac audio output is unavailable." }
         } else {
-            audioWarning = "The host did not provide stereo audio."
+            audioWarning = info.audio_channels == 0 ? "The host did not provide audio."
+                : "The host's \(info.audio_channels)-channel audio can't play on this Mac."
         }
         return true
     }
@@ -134,30 +136,24 @@ final class DesktopMedia: @unchecked Sendable {
     }
 }
 
+/// The host's sound, decoded by the core and played in the stream's layout; macOS mixes it to
+/// the Mac's speakers.
 private final class DesktopAudio: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
-    private let pcm: AVAudioFormat
-    private let opus: AVAudioFormat
-    private let converter: AVAudioConverter
+    private let decoder: SpeakerLayout.Decoder
     private let queue = DispatchQueue(label: "dev.streetlight.audio")
     private let lock = NSLock()
     private var processed = 0
     // Include both decode jobs and submitted playback buffers in the limit (≈50 ms).
     private var inFlight = 0
 
-    init?(muted: Bool) {
-        var asbd = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatOpus,
-            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 240, mBytesPerFrame: 0,
-            mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
-        guard let pcm = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
-              let opus = AVAudioFormat(streamDescription: &asbd),
-              let converter = AVAudioConverter(from: opus, to: pcm) else { return nil }
-        self.pcm = pcm
-        self.opus = opus
-        self.converter = converter
+    init?(channels: Int, muted: Bool) {
+        guard let decoder = SpeakerLayout.Decoder(channels: channels) else { return nil }
+        self.decoder = decoder
         engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: pcm)
+        engine.connect(node, to: engine.mainMixerNode, format: decoder.format)
+        SpeakerLayout.connectOutput(of: engine)
         node.volume = muted ? 0 : 1
         do { try engine.start() } catch { return nil }
         node.play()
@@ -183,22 +179,7 @@ private final class DesktopAudio: @unchecked Sendable {
     private func releaseSlot() { lock.withLock { inFlight -= 1 } }
 
     private func decode(_ bytes: Data) {
-        let input = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: bytes.count)
-        bytes.withUnsafeBytes { input.data.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }
-        input.byteLength = UInt32(bytes.count)
-        input.packetCount = 1
-        input.packetDescriptions?.pointee = AudioStreamPacketDescription(mStartOffset: 0,
-            mVariableFramesInPacket: 240, mDataByteSize: UInt32(bytes.count))
-        guard let out = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: 960) else { releaseSlot(); return }
-        var fed = false
-        var err: NSError?
-        converter.convert(to: out, error: &err) { _, status in
-            status.pointee = fed ? .noDataNow : .haveData
-            if fed { return nil }
-            fed = true
-            return input
-        }
-        guard err == nil, out.frameLength > 0 else { releaseSlot(); return }
+        guard let out = decoder.decode(bytes) else { releaseSlot(); return }
         lock.withLock { processed += 1 }
         node.scheduleBuffer(out, completionCallbackType: .dataPlayedBack) { [weak self] _ in self?.releaseSlot() }
     }

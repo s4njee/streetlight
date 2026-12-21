@@ -1036,6 +1036,6 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         localVideo.map { it.codec.wire }.distinct().forEach { codecs.put(it) }
         return JSONObject().put("codecs", codecs).put("hdr", false)
             .put("max_width", mode.width).put("max_height", mode.height).put("max_fps", mode.fps)
-            .put("cursor_metadata", false).put("audio_channels", 2)
+            .put("cursor_metadata", false).put("audio_channels", AudioPlayback.channelsToAsk(getApplication<Application>()))
     }
 }

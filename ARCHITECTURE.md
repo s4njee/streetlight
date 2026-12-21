@@ -258,6 +258,16 @@ relative motion, which a game's locked pointer takes; when the pointer reappears
 pointer at all, so for its games the host sends one where the viewer last put the mouse, hidden 3 s after the mouse
 rests or as soon as relative motion takes it somewhere only the game knows.
 
+**Surround sound.** A viewer asks for as many channels as its speakers have: stereo, 5.1 or 7.1. The host captures
+PipeWire's default sink in that layout and sends it as multistream Opus, and every viewer decodes it with client-core's
+`audio::OpusDecoder`. Most PCs have a stereo sink, though, and games open as many channels as the default sink has. So
+when the viewer has more, the host loads PipeWire's loopback module into its own audio thread: a 5.1 or 7.1 sink that
+becomes the default for the stream, and that plays into the PC's own sink, downmixed, so the PC keeps its sound. The
+host puts the PC's default back when the stream ends; if the host dies, the sink goes with its process and WirePlumber
+falls back to the PC's own. `surround_sink: false` in `settings.json` turns this off. The stream's channels are in WAVE
+order; the Linux viewer reorders them for ALSA, which cpal plays through, and the others hand them to their platform
+with a matching channel layout.
+
 **What we give up.** The host needs write access to `/dev/uinput`, which can type anything into the session, and to
 `/dev/uhid` for DualSenses. Other controllers look like an Xbox 360 pad. Only keys are sent and not text, so an emoji
 from a phone keyboard has no key to press.

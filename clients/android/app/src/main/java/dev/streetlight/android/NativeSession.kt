@@ -204,7 +204,8 @@ internal class NativeSession {
 
     /** Single-consumer PCM buffer, valid until the next read. */
     internal inner class PcmReader(private val token: Long) {
-        private val buffer = ByteBuffer.allocateDirect(2048).order(ByteOrder.LITTLE_ENDIAN)
+        // 5 ms of 7.1 at 16 bits, and the header
+        private val buffer = ByteBuffer.allocateDirect(4096).order(ByteOrder.LITTLE_ENDIAN)
 
         fun read(): Pcm? {
             if (!isCurrent(token)) return null

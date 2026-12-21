@@ -11,6 +11,8 @@ use streetlight_proto::audio::{Layout, Speaker};
 
 #[path = "audio/layout.rs"]
 mod layout;
+#[path = "audio/surround.rs"]
+mod surround;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -33,7 +35,7 @@ enum Output {
 impl AudioCapture {
     /// Captures the default sink's monitor as 5 ms Opus packets.
     pub fn start(sink: impl FnMut(Vec<u8>, u64) + Send + 'static) -> Result<Self> {
-        Self::start_with(Output::Opus(Box::new(sink)), Layout::Stereo)
+        Self::start_with(Output::Opus(Box::new(sink)), Layout::Stereo, false)
     }
 
     /// Captures the default sink's monitor as interleaved stereo 48 kHz `f32` PCM, in chunks of at
@@ -43,18 +45,29 @@ impl AudioCapture {
     }
 
     pub fn start_pcm_layout(layout: Layout, sink: impl FnMut(&[f32], u64) + Send + 'static) -> Result<Self> {
-        Self::start_with(Output::Pcm(Box::new(sink)), layout)
+        Self::start_with(Output::Pcm(Box::new(sink)), layout, false)
+    }
+
+    /// Like [`Self::start_pcm_layout`], but when the PC's sink has fewer channels than `layout`
+    /// and `virtual_sink` allows, games play into a temporary sink in `layout` instead (GAME-9).
+    pub fn start_pcm_surround(layout: Layout, virtual_sink: bool, sink: impl FnMut(&[f32], u64) + Send + 'static) -> Result<Self> {
+        Self::start_with(Output::Pcm(Box::new(sink)), layout, virtual_sink)
     }
 
     pub fn default_channels() -> u8 {
         layout::default_sink().map_or(2, |sink| sink.layout.channels())
     }
 
-    fn start_with(output: Output, layout: Layout) -> Result<Self> {
+    /// The most channels a stream can have: 7.1 when a temporary sink can make up for the PC's.
+    pub fn capacity(virtual_sink: bool) -> u8 {
+        if virtual_sink { Layout::Surround71.channels() } else { Self::default_channels() }
+    }
+
+    fn start_with(output: Output, layout: Layout, virtual_sink: bool) -> Result<Self> {
         let (stop_tx, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread = thread::Builder::new().name("audio".into()).spawn(move || {
-            if let Err(e) = run(stop_rx, output, layout, &ready_tx) {
+            if let Err(e) = run(stop_rx, output, layout, virtual_sink, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
@@ -81,24 +94,33 @@ struct Ud {
     out: Vec<u8>,
 }
 
-fn run(stop: pw::channel::Receiver<()>, output: Output, layout: Layout, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+fn run(stop: pw::channel::Receiver<()>, output: Output, layout: Layout, virtual_sink: bool, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     let channels = usize::from(layout.channels());
-    let side_surround = layout == Layout::Surround51 && layout::default_sink().is_some_and(|sink| sink.side_surround);
+    let pc_sink = layout::default_sink_named();
+    let pc_channels = pc_sink.as_ref().and_then(|(_, sink)| *sink).map_or(2, |sink| sink.layout.channels());
+    let surround_for = pc_sink.as_ref().filter(|_| virtual_sink && layout.channels() > pc_channels).map(|(name, _)| name.clone());
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
-    let stream = pw::stream::StreamRc::new(
-        core,
-        "streetlight-audio",
-        pw::properties::properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Game",
-            *pw::keys::STREAM_CAPTURE_SINK => "true",
-            *pw::keys::NODE_LATENCY => "240/48000",
-        },
-    )?;
+    let surround = surround_for.and_then(|pc| {
+        surround::VirtualSink::start(&mainloop, &context, &core, layout, &pc)
+            .inspect_err(|e| tracing::warn!("no surround sink, capturing the PC's own: {e:#}"))
+            .ok()
+    });
+    let side_surround = surround.is_none() && layout == Layout::Surround51
+        && pc_sink.as_ref().and_then(|(_, sink)| *sink).is_some_and(|sink| sink.side_surround);
+    let mut props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Game",
+        *pw::keys::STREAM_CAPTURE_SINK => "true",
+        *pw::keys::NODE_LATENCY => "240/48000",
+    };
+    if surround.is_some() {
+        props.insert(*pw::keys::TARGET_OBJECT, surround::NODE);
+    }
+    let stream = pw::stream::StreamRc::new(core.clone(), "streetlight-audio", props)?;
     let ml = mainloop.clone();
     let _s = stop.attach(mainloop.loop_(), move |_| ml.quit());
 
@@ -183,5 +205,8 @@ fn run(stop: pw::channel::Receiver<()>, output: Output, layout: Layout, ready: &
     )?;
     let _ = ready.send(Ok(()));
     mainloop.run();
+    // Give the PC its default back while the loop is still here to say so.
+    let _ = stream.disconnect();
+    drop(surround);
     Ok(())
 }

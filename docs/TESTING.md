@@ -630,6 +630,32 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Surround sound (GAME-9, 2026-12-21)
+
+```bash
+cargo test -p streetlight-client-core --lib audio                     # each speaker out where it went in
+cargo test -p streetlight-host --lib surround                         # the sink's speakers, the default given back
+cargo test -p streetlight-client --bin streetlight-client audio       # Linux: ALSA's order, the default sink's speakers
+cargo test -p streetlight-client-android-jni audio                    # Android: the stream's layout, that stream only
+scripts/surround-sink.sh                                              # sealed PipeWire and WirePlumber
+clients/macos/build.sh --checks                                       # on the Mac
+```
+
+`scripts/surround-sink.sh` runs its own PipeWire and WirePlumber in a user and mount namespace, with an empty
+`/dev/snd`, WirePlumber's hardware monitors off, its state in memory and no D-Bus, so the sound card and this PC's sound
+were not touched. A stereo null sink stands in for the PC's HDMI output.
+
+| Check | Result |
+|---|---|
+| Stereo, 5.1 and 7.1 decoded by client-core: a tone on each speaker comes out on that speaker only; a lost packet is 5 ms | Pass |
+| 7.1 with nothing chosen in the PC's sound settings: the host's sink becomes the default; a game's tone on SR reaches only SR of the stream (0.5, the rest 0.0); the PC's stereo sink still plays it (0.354); afterwards the PC's sink is the default again, nothing is left chosen and the sink is gone | Pass |
+| 5.1 with the PC's sink chosen in its sound settings: the same, on RR, and the choice given back | Pass |
+| A stereo stream: no sink made, the default unchanged | Pass |
+| cpal's channels through PipeWire's ALSA plugin, on a 7.1 sink: FL FR RL RR FC LFE SL SR, the order the Linux viewer writes | Pass |
+| Mac: what to ask for, WAVE 5.1 and 7.1 layouts, one buffer per speaker, the core's decoder (`--checks`); iPad: builds, with a test for the same | Pass |
+| Android: the bridge decodes 7.1 for the stream that agreed to it and stereo for the next; app, test APK and lint build | Pass |
+| Real 5.1 or 7.1 speakers on any viewer | Not run: none here |
+
 ## Controllers on the Mac and Android viewers (GAME-5, 2026-12-21)
 
 No real controller was attached to the Mac or to an Android device, so these are the checks that run without one.

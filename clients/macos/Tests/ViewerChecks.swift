@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import GameController
+import StreetlightCore
 import SwiftUI
 
 @main
@@ -554,11 +555,37 @@ struct ViewerChecks {
             "a dropped viewer resumes only its own kept game, with time left")
         focusAndMenus()
         pointerChecks()
+        speakerChecks()
         print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
     }
 
     /// The host's pointer drawn on the Mac, and the Mac's pointer taken while a game hides the
     /// host's (GAME-7). A stand-in lock: the checks never take the real pointer.
+    /// Stereo, 5.1 and 7.1 from the host (GAME-9): what to ask for, the layouts the Mac plays
+    /// them in, and the core's decoder.
+    private static func speakerChecks() {
+        precondition([1, 2, 6, 7, 8, 12].map { sl_audio_channels_for_speakers($0) } == [2, 2, 6, 6, 8, 8])
+        precondition([2, 6, 8].allSatisfy { SpeakerLayout.layout($0)?.channelCount == AVAudioChannelCount($0) })
+        precondition(SpeakerLayout.layout(6)?.layoutTag == kAudioChannelLayoutTag_WAVE_5_1_A)
+        precondition(SpeakerLayout.layout(8)?.layoutTag == kAudioChannelLayoutTag_WAVE_7_1)
+        precondition(SpeakerLayout.layout(4) == nil && sl_audio_decoder_new(4) == nil)
+        let interleaved: [Float] = (0..<12).map(Float.init)  // 2 frames of 6 channels
+        let planes = (0..<6).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: 2) }
+        planes.withUnsafeBufferPointer { pointers in
+            interleaved.withUnsafeBufferPointer { SpeakerLayout.deinterleave($0, frames: 2, channels: 6, into: pointers.baseAddress!) }
+        }
+        precondition(planes[2][0] == 2 && planes[2][1] == 8 && planes[5][1] == 11, "one buffer per speaker")
+        planes.forEach { $0.deallocate() }
+        for channels in [2, 6, 8] {
+            let decoder = sl_audio_decoder_new(UInt8(channels))!
+            var pcm = [Float](repeating: 1, count: 5760 * channels)
+            let frames = pcm.withUnsafeMutableBufferPointer { sl_audio_decode(decoder, nil, 0, $0.baseAddress, $0.count) }
+            precondition(frames == 240 && pcm[..<(240 * channels)].allSatisfy { abs($0) < 0.01 }, "a lost packet: 5 ms of quiet")
+            sl_audio_decoder_free(decoder)
+        }
+        print("Speaker checks passed: stereo, 5.1 and 7.1 asked for, laid out and decoded.")
+    }
+
     private static func pointerChecks() {
         let picture = CGRect(x: 0, y: 59.375, width: 500, height: 281.25)
         let source = CGSize(width: 1920, height: 1080)

@@ -294,7 +294,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         let codecs = ViewerCodec.canDecodeHEVC ? #""H264","Hevc""# : #""H264""#
         let mode: ViewerPictureMode = ViewerPictureMode.canTryHighMotion ? .highMotion : .standard
         let caps = """
-        {"codecs":[\(codecs)],"hdr":false,"max_width":\(mode.width),"max_height":\(mode.height),"max_fps":\(mode.fps),"cursor_metadata":false,"audio_channels":2}
+        {"codecs":[\(codecs)],"hdr":false,"max_width":\(mode.width),"max_height":\(mode.height),"max_fps":\(mode.fps),"cursor_metadata":false,"audio_channels":\(SpeakerLayout.channelsToAsk())}
         """
         let directory = try ViewerIdentity.directory().path
         var welcome: UnsafeMutablePointer<CChar>?

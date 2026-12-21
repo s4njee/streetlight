@@ -41,7 +41,7 @@ pub fn hostname() -> String {
 }
 
 pub fn caps() -> ClientCaps {
-    ClientCaps { codecs: if drm::has_request_decoder() { vec![Codec::Hevc] } else { decode::supported_codecs() }, hdr: decode::supports_hdr(), max_width: 7680, max_height: 4320, max_fps: 240, cursor_metadata: std::env::var("SL_CLIENT_CURSOR").map(|v|v=="1").unwrap_or_else(|_|!drm::has_request_decoder()), audio_channels: 2 }
+    ClientCaps { codecs: if drm::has_request_decoder() { vec![Codec::Hevc] } else { decode::supported_codecs() }, hdr: decode::supports_hdr(), max_width: 7680, max_height: 4320, max_fps: 240, cursor_metadata: std::env::var("SL_CLIENT_CURSOR").map(|v|v=="1").unwrap_or_else(|_|!drm::has_request_decoder()), audio_channels: audio::speakers() }
 }
 
 pub static INPUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

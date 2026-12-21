@@ -20,6 +20,8 @@ internal data class VideoSpec(
     val audio: Boolean, val control: Boolean,
     val clipboardRead: Boolean = false, val clipboardWrite: Boolean = false,
     val chat: Boolean = false,
+    /** The host's sound: 2, 6 (5.1) or 8 (7.1) channels */
+    val audioChannels: Int = 2,
 ) {
     init {
         require(generation > 0 && width in 16..3840 && height in 16..2160 && fps in 1..60) { "Unsupported stream format" }
@@ -27,12 +29,13 @@ internal data class VideoSpec(
 
     constructor(info: JSONObject) : this(info.getLong("generation"), info.getInt("width"),
         info.getInt("height"), info.getInt("fps"), VideoCodec.fromWire(info.getString("codec")),
-        info.optInt("audio_channels") == 2 && info.optInt("audio_sample_rate") == 48_000 &&
+        info.optInt("audio_channels") in AudioPlayback.LAYOUTS && info.optInt("audio_sample_rate") == 48_000 &&
             info.optJSONObject("permissions")?.optBoolean("audio") != false,
         info.optJSONObject("permissions")?.optBoolean("control") == true,
         info.optJSONObject("permissions")?.optBoolean("clipboard_read") == true,
         info.optJSONObject("permissions")?.optBoolean("clipboard_write") == true,
-        info.optJSONObject("permissions")?.optBoolean("chat") == true) {
+        info.optJSONObject("permissions")?.optBoolean("chat") == true,
+        info.optInt("audio_channels", 2)) {
         require(info.optString("color") in setOf("Sdr709", "Sdr601Full")) { "The host returned an unsupported color format." }
     }
 

@@ -39,7 +39,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Virtual monitors matching the viewer's layout | Yes | Yes (from xv) | None |
 | H.264 4:4:4 for sharp text | Yes | Offered when the encoder has it (from xv) | None |
 | HDR10 | Yes | Guarded; capture blocked | None verified |
-| 5.1 and 7.1 audio | Yes | Yes (from xv) | Stereo only |
+| 5.1 and 7.1 audio | Yes | Yes (from xv) | All viewers, from a KDE host (GAME-9) |
 
 "From xv": `streetlight-host` has offered these since NOW-2 moved it onto the shared service with xv's KDE
 code. This repository's tests don't exercise them yet.
@@ -159,8 +159,12 @@ and Android viewers draw no pointer of their own yet, so they can't tell a game 
 variable refresh on viewers that support it.
 *Done when:* frame-time jitter is measured in both modes.
 
-**GAME-9 · Surround sound (M).** Capture and protocol support 5.1 and 7.1. Connect them in
-the KDE session and add multichannel output to the viewers.
+**GAME-9 · Surround sound (M). Built 2026-12-21; tested on a sealed PipeWire.** Capture and protocol
+already carried 5.1 and 7.1. Each viewer now asks for what its speakers have and plays it. When the
+PC's own sink has fewer channels, the KDE host makes a temporary surround sink the default for the
+stream, played back into the PC's sink downmixed (`surround_sink` in `settings.json`). *Left:* real
+5.1 or 7.1 speakers on each viewer, and a game started during a stream (one already running keeps
+the channels it opened with).
 
 **GAME-10 · Microphone to the host (M).** Voice chat in games and calls. Needs a virtual
 microphone on the host, a separate permission and a visible indicator.

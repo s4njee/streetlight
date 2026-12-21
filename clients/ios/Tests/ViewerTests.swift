@@ -1,3 +1,4 @@
+import AVFoundation
 import GameController
 import XCTest
 import SwiftUI
@@ -65,6 +66,17 @@ final class ViewerAddressTests: XCTestCase {
         motors.play(.init(id: 0, low: 40_000, high: 1_000, durationMs: 1000))
         motors.play(.init(id: 0, low: 0, high: 0, durationMs: 0))
         motors.stop()
+    }
+
+    func testSurroundLayoutsDecodeIntoOneBufferPerSpeaker() {
+        XCTAssertNil(SpeakerLayout.layout(4))
+        XCTAssertNil(SpeakerLayout.Decoder(channels: 4))
+        for channels in [2, 6, 8] {
+            let decoder = try! XCTUnwrap(SpeakerLayout.Decoder(channels: channels))
+            XCTAssertEqual(decoder.format.channelCount, AVAudioChannelCount(channels))
+            let concealed = try! XCTUnwrap(decoder.decode(Data()))
+            XCTAssertEqual(concealed.frameLength, 240)
+        }
     }
 
     func testAudioBudgetLimitsQueuedAndScheduledWorkAcrossEpochs() {

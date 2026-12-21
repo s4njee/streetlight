@@ -35,6 +35,11 @@ fn position_layout(positions: &str) -> Option<SinkLayout> {
 }
 
 pub(super) fn default_sink() -> Option<SinkLayout> {
+    default_sink_named().and_then(|(_, sink)| sink)
+}
+
+/// The default sink's node name, and its layout when it has one Streetlight knows.
+pub(super) fn default_sink_named() -> Option<(String, Option<SinkLayout>)> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None).ok()?;
     let context = pw::context::ContextRc::new(&main_loop, None).ok()?;
@@ -132,9 +137,11 @@ pub(super) fn default_sink() -> Option<SinkLayout> {
 
     let nodes = nodes.borrow();
     let default = default.borrow();
-    match default.as_deref() {
-        Some(name) => nodes.get(name).copied().flatten(),
-        None if nodes.len() == 1 => nodes.values().next().copied().flatten(),
-        _ => None,
-    }
+    let name = match default.as_deref() {
+        Some(name) => name.to_owned(),
+        None if nodes.len() == 1 => nodes.keys().next()?.clone(),
+        _ => return None,
+    };
+    let sink = nodes.get(&name).copied().flatten();
+    Some((name, sink))
 }

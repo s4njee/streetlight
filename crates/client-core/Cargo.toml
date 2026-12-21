@@ -18,6 +18,7 @@ tokio.workspace = true
 quinn.workspace = true
 socket2 = "0.6"
 mdns-sd = "0.21"
+opus = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios"))'.dependencies]
 streetlight-file-io.workspace = true
@@ -26,5 +27,4 @@ streetlight-file-io.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-opus = "0.4"
 tempfile = "3"

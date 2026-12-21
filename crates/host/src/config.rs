@@ -32,6 +32,9 @@ pub struct Settings {
     /// Imported games (`steam:<id>`) left out of the app list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_apps: Vec<String>,
+    /// For a viewer with 5.1 or 7.1 speakers when the PC's sink has fewer: a temporary sink with
+    /// the viewer's channels becomes the PC's default while it streams (GAME-9).
+    pub surround_sink: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ impl Default for Settings {
             ],
             game_keepalive_secs: 300,
             hidden_apps: Vec::new(),
+            surround_sink: true,
         }
     }
 }

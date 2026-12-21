@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.SystemClock
 import java.util.concurrent.Executors
@@ -48,7 +49,7 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
         audible.set(true)
         worker.execute {
             try {
-                play(session.pcmReader(spec.generation), live, audible, report)
+                play(session.pcmReader(spec.generation), spec.audioChannels, live, audible, report)
             } catch (failure: Exception) {
                 if (live.get()) issue(failure.message ?: "Audio output unavailable.")
             }
@@ -67,13 +68,14 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
         worker.shutdown()
     }
 
-    private fun track(): AudioTrack {
-        val pcm = AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+    private fun track(channels: Int): AudioTrack {
+        val mask = mask(channels)
+        val pcm = AudioFormat.Builder().setSampleRate(RATE).setChannelMask(mask)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
-        val minimum = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-        require(minimum > 0) { "48 kHz stereo playback is unavailable." }
+        val minimum = AudioTrack.getMinBufferSize(RATE, mask, AudioFormat.ENCODING_PCM_16BIT)
+        require(minimum > 0) { "48 kHz $channels-channel playback is unavailable." }
         return AudioTrack.Builder().setAudioAttributes(attributes).setAudioFormat(pcm)
-            .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum * 2, RATE * 4 / 10))
+            .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum * 2, RATE * 2 * channels / 10))
             .build().also {
                 if (it.state != AudioTrack.STATE_INITIALIZED) {
                     it.release()
@@ -83,9 +85,10 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
             }
     }
 
-    private fun play(reader: NativeSession.PcmReader, live: AtomicBoolean, audible: AtomicBoolean,
+    private fun play(reader: NativeSession.PcmReader, channels: Int, live: AtomicBoolean, audible: AtomicBoolean,
                      report: (AudioMetrics) -> Unit) {
-        var output = track()
+        val frameBytes = 2 * channels
+        var output = track(channels)
         var pending: NativeSession.Pcm? = null
         var played = 0L
         var primed = 0
@@ -120,7 +123,7 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
                 val bytes = packet.bytes
                 val count = output.write(bytes, bytes.remaining(), AudioTrack.WRITE_NON_BLOCKING)
                 if (count == AudioTrack.ERROR_DEAD_OBJECT && now >= rebuildAfter) {
-                    val replacement = track()
+                    val replacement = track(channels)
                     underruns += output.underrunCount
                     output.release()
                     output = replacement
@@ -130,10 +133,10 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
                     continue
                 }
                 check(count >= 0) { "Android audio output failed ($count)." }
-                played += count / 4
+                played += count / frameBytes
                 if (output.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     primed += count
-                    if (primed >= RATE * 4 * 25 / 1000 || count == 0 && primed > 0) output.play()
+                    if (primed >= RATE * frameBytes * 25 / 1000 || count == 0 && primed > 0) output.play()
                 }
                 pending = if (bytes.hasRemaining()) packet else null
                 if (pending == null) {
@@ -147,5 +150,34 @@ internal class AudioPlayback(context: Context) : AutoCloseable {
         }
     }
 
-    private companion object { const val RATE = 48_000 }
+    companion object {
+        private const val RATE = 48_000
+        /** The channel counts a host can send: stereo, 5.1 and 7.1 */
+        val LAYOUTS = setOf(2, 6, 8)
+
+        /** AudioTrack's masks, whose order is the stream's (FL FR FC LFE BL BR SL SR). */
+        private fun mask(channels: Int) = when (channels) {
+            6 -> AudioFormat.CHANNEL_OUT_5POINT1
+            8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+            else -> AudioFormat.CHANNEL_OUT_STEREO
+        }
+
+        /** The channels to ask a host for (GAME-9): what media plays on now, as with HDMI to a receiver. */
+        fun channelsToAsk(context: Context): Int {
+            val manager = context.getSystemService(AudioManager::class.java) ?: return 2
+            if (Build.VERSION.SDK_INT < 33) return 2
+            val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+            val speakers = runCatching { manager.getAudioDevicesForAttributes(media) }.getOrDefault(emptyList())
+                .maxOfOrNull { device: AudioDeviceInfo -> device.channelCounts.maxOrNull() ?: 2 } ?: 2
+            val layout = layoutFor(speakers)
+            return if (AudioTrack.getMinBufferSize(RATE, mask(layout), AudioFormat.ENCODING_PCM_16BIT) > 0) layout else 2
+        }
+
+        /** The most channels of stereo, 5.1 and 7.1 that `speakers` can play. */
+        fun layoutFor(speakers: Int) = when {
+            speakers >= 8 -> 8
+            speakers >= 6 -> 6
+            else -> 2
+        }
+    }
 }

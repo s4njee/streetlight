@@ -94,7 +94,8 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
 
     static func connect(_ address: String, codecs: [Codec] = [.h264, .hevc], expected: String? = nil) throws -> (CorePeer, HostWelcome) {
         let caps: [String: Any] = ["codecs": codecs.map(\.rawValue), "hdr": false, "max_width": 3840,
-                                  "max_height": 2160, "max_fps": 60, "audio_channels": 2, "cursor_metadata": true]
+                                  "max_height": 2160, "max_fps": 60, "audio_channels": SpeakerLayout.channelsToAsk(),
+                                  "cursor_metadata": true]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: caps), as: UTF8.self)
         let name = Host.current().localizedName ?? "Streetlight for Mac"
         var welcome: UnsafeMutablePointer<CChar>?, err: UnsafeMutablePointer<CChar>?
