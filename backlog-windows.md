@@ -300,6 +300,9 @@ Acceptance:
   time on the Windows GPU.
 - If KWin can't create the mode, the host falls back to the nearest supported rate
   and reports it in `StreamStart`. The client shows the actual rate.
+- *Host side done by GAME-3 (2026-12-20):* KWin virtual monitors get a custom mode at the
+  asked rate (gamescope already ran at `-r`). `StreamStart` carries the rate the capture really
+  gives. 1440p at 120, 144 and 165 measured; 4K120 encode time and the Windows client are left.
 
 **WIN-504: As a player, I feel rumble.**
 Acceptance:

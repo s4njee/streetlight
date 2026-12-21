@@ -86,6 +86,9 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn quit_app(&self, _id: &str) -> bool { false }
     /// The size a kept game was started at, so resuming it asks for the same picture.
     fn resume_size(&self, _id: &str) -> Option<(u32, u32)> { None }
+    /// The most frames a second this stream's capture delivers, once it has started, if known.
+    /// A stream asked for more runs at this and tells the viewer so.
+    fn capture_fps(&self, _epoch: u64) -> Option<u32> { None }
     /// A JPEG or PNG for an entry from `app_details`, read from files on this computer.
     fn app_artwork(&self, _app: &AppDetails) -> Option<Vec<u8>> { None }
     /// Limits of an app's independent capture surface, when the backend provides one.
@@ -1072,7 +1075,19 @@ impl State {
             self.stop_locked(Some(owner), SessionEnd::Shutdown);
             bail!("sharing is stopped");
         }
-        self.session.lock().unwrap().as_mut().unwrap().ready = true;
+        // Report the rate the picture really comes at, when the capture can't give the one asked for.
+        let asked = fps;
+        let fps = self.platform.capture_fps(epoch).filter(|&actual| actual > 0 && actual < asked).unwrap_or(asked);
+        if fps != asked {
+            tracing::warn!(asked, fps, "the capture gives fewer frames a second than asked for");
+            self.fps.store(fps, Ordering::Release);
+        }
+        {
+            let mut session = self.session.lock().unwrap();
+            let session = session.as_mut().unwrap();
+            if let Some(video) = session.video.as_mut() { video.format.fps = fps; }
+            session.ready = true;
+        }
         self.platform.session_ready(epoch, peer);
         self.pairing.notify();
         Ok((StreamInfo { codec, color: req.color, width, height, fps, media_port: self.media.port,

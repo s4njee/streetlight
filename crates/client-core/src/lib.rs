@@ -145,7 +145,12 @@ pub struct Stats {
     pub max_recovery_ms: f32,
     pub packets: u64,
     pub bad_packets: u64,
+    /// Frames received per second, repeats of an unchanged picture included.
     pub fps: f32,
+    /// New pictures per second: frames the host captured, without the repeats it sends to keep
+    /// the stream alive. What the viewer actually sees move; at most `fps`. Hosts that don't
+    /// mark their frames count every frame as new.
+    pub capture_fps: f32,
     pub mbps: f32,
     /// Host capture → client frame-complete, using the clock offset from pings.
     pub network_latency_ms: f32,
@@ -1376,6 +1381,7 @@ impl MediaReceiver {
                 let mut awaiting_key = true;
                 let mut last_idr_req = Instant::now() - Duration::from_secs(10);
                 let (mut win_frames, mut win_bytes, mut win_start) = (0u32, 0u64, Instant::now());
+                let mut win_captures = 0u32;
                 let mut lat_avg = 0f32;
                 let mut keyframe_recoveries = 0u64;
                 while !stop2.load(Ordering::Relaxed) {
@@ -1456,6 +1462,7 @@ impl MediaReceiver {
                                 last_frame = frame_number;
                                 awaiting_key = false;
                                 win_frames += 1;
+                                if origin != FrameOrigin::Refresh { win_captures += 1; }
                                 delivered += 1;
                                 let received_us = now_us();
                                 let clock = shared.clock.lock().unwrap().report(received_us);
@@ -1530,9 +1537,11 @@ impl MediaReceiver {
                         s.packets = vs.packets + audio.stats.packets;
                         s.bad_packets = vs.bad_packets + audio.stats.bad_packets;
                         s.fps = win_frames as f32 / secs;
+                        s.capture_fps = win_captures as f32 / secs;
                         s.mbps = win_bytes as f32 * 8.0 / secs / 1e6;
                         s.network_latency_ms = lat_avg;
                         (win_frames, win_bytes, win_start) = (0, 0, Instant::now());
+                        win_captures = 0;
                     }
                 }
             })?;

@@ -31,7 +31,8 @@ pub enum Event<'a> {
     /// Buffer is going away; drop any cached import keyed by it.
     BufferRemoved(usize),
     /// Negotiated format changed (size etc.); drop all cached imports.
-    FormatChanged { width: u32, height: u32, drm_format: u32, modifier: u64, hdr: bool },
+    /// `max_fps` is the most frames a second the source says it sends, 0 if it doesn't say.
+    FormatChanged { width: u32, height: u32, drm_format: u32, modifier: u64, hdr: bool, max_fps: f32 },
 }
 
 pub enum Control {
@@ -255,7 +256,9 @@ where
                 info.max_framerate().num,
                 info.max_framerate().denom
             );
+            let rate = info.max_framerate();
             (ud.on_event)(Event::FormatChanged {
+                max_fps: if rate.denom == 0 { 0.0 } else { rate.num as f32 / rate.denom as f32 },
                 width: ud.desc.width,
                 height: ud.desc.height,
                 drm_format: drm,

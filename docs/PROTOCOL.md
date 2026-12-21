@@ -29,7 +29,8 @@ why they look like this.
 3. The viewer sends `Hello` with what it can decode.
 4. It sends `Start` with the display size, codec, bitrate, error correction, pacing and app.
 5. The host creates the virtual monitor, or selects an existing one, and answers with the codec, size, frame rate,
-   media port, a key and a token.
+   media port, a key and a token. The frame rate is the one the capture really gives: lower than asked when the
+   monitor or game can't go faster.
 6. The viewer sends a UDP [probe](#probes) every 500 ms. The host sends video and audio to the address the last
    valid one came from.
 7. The viewer sends feedback and asks for keyframes over QUIC. Input has a QUIC stream of its own.

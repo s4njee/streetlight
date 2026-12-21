@@ -608,3 +608,42 @@ installed host. Nothing appeared on the desktop, and no real game was started.
   They compile but didn't run, because the MacBook's simulator support still needs updating.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
+
+## High refresh rates (GAME-3, 2026-12-20)
+
+`scripts/high-refresh.sh` streams `vkcube` at 1440p to the command-line viewer, in a headless
+gamescope and on a KWin virtual monitor, from a scratch host in private namespaces. Nothing showed
+on the desktop. The PC was busy throughout: other encodes kept the load average at 45–65 on
+32 threads.
+
+- **Before:** a KWin monitor gave 60 fps when 120 was asked for, and the viewer was told 120.
+  KWin makes new monitors 60 Hz, and the capture's rate is fixed when it opens. gamescope already
+  ran at the asked rate.
+- **After, 15 s at each rate**, both paths, all with 0 frames lost and the viewer told the rate:
+
+  | Rate | gamescope | KWin monitor |
+  |---|---|---|
+  | 120 | 119.7–120.1 fps | 119.8–119.9 fps |
+  | 144 | 143.7–144.1 fps | 143.8 fps |
+  | 165 | 164.8 fps (147 in one run, while the CPU was busiest) | 164.8 fps |
+  | 240 (once) | 215 fps | 236 fps |
+
+  Decoding took 2.0–2.7 ms a frame on the viewer's GPU.
+- **30 minutes at 1440p120 on a KWin monitor:**
+  - 119.7 fps on average, and every five minutes averaged 119.5–119.8
+  - 0 frames lost
+  - 1,767 of 1,795 seconds at 118 fps or more
+  - the longest gap was 141 ms, in four short dips; the worst 10 s averaged 112.8, so the script's
+    97% bar failed
+- **30 minutes at 1440p120 in gamescope:** 120 fps for five minutes, then 113–116, 115.4 on
+  average, with 0 frames lost. A 10-minute rerun logged the host's encode time per frame. It stayed
+  at 4.0 ms (p50) and about 7 ms (p99) while the rate fell to 114. So the frames never reached the
+  host: vkcube in gamescope rendered fewer under the load. To rerun on a quiet PC:
+  `SOAK=1800 APP=gs scripts/high-refresh.sh`.
+- **A refused rate:** a service test checks that a capture slower than asked lowers the rate the
+  viewer is told, and the live quality limit with it.
+- **KWin's saved settings:** KWin keeps one saved entry for all virtual monitors, custom modes
+  included. A mode left in it gave every later new monitor its size, so a 1280×720 stream failed.
+  The host removes its mode when the stream ends. The script kills a host mid-stream, and the next
+  stream removes the leftover and gets its own size. Afterwards KWin's saved settings for virtual
+  monitors hold no custom modes.

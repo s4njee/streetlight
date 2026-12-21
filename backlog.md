@@ -120,8 +120,14 @@ goes back into it, but only if it is still kept. App lists and the host page sho
 in gamescope. Not covered: KWin apps, which still follow `stop_on_disconnect`.
 *Done when:* a dropped viewer returns to the same game, including in gamescope.
 
-**GAME-3 · Verified 120, 144 and 165 Hz (M).** The host accepts up to 240 fps, but high
+**GAME-3 · Verified 120, 144 and 165 Hz (M). Built 2026-12-20.** The host accepts up to 240 fps, but high
 refresh has never been measured. Same as WIN-503.
+*Built:* KWin made every new monitor 60 Hz, so a 120 fps desktop stream ran at 60. Now it gets a
+custom mode at the asked rate, removed when the stream ends. The viewer is told the rate the
+capture really gives. At 1440p, 120, 144 and 165 fps hold through KWin and gamescope.
+30 minutes at 1440p120 on a KWin monitor averaged 119.7 fps with 0 frames lost. *Left:* the same
+30 minutes in gamescope on a quiet PC. With the PC's CPU busy (load average about 50), vkcube in
+gamescope fell to about 114 fps after five minutes, while the host's encode time stayed flat.
 *Done when:* 1440p120 runs for 30 minutes with the actual rate reported to the viewer.
 
 **GAME-4 · Better controllers (L).** Everything appears as an Xbox 360 pad today. Add a

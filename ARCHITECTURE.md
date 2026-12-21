@@ -94,6 +94,10 @@ tidy up after all three:
 - **Windows.** KWin opens windows on the active screen, which is usually the PC's own. While a stream runs an app,
   a small KWin script sends new windows to the stream. It moves a game back at most twice. Without that limit, one
   game rebuilt its graphics buffers until the PC ran out of memory.
+- **Refresh rate.** KWin makes every new output 60 Hz, and the capture's rate is fixed when it opens. For a faster
+  stream the host adds a custom mode at the asked rate first. KWin saves custom modes in one entry that all its
+  virtual outputs share, so a mode left behind would give the next output its size. The host removes its mode when
+  the stream ends, and clears any leftover (after a crash) from each new output.
 - **Pointer.** KWin spreads an absolute pointer over *all* monitors together. The host converts each touch from
   the viewer's screen to that larger area, and checks the layout every second in case it moved.
 

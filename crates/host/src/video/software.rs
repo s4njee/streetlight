@@ -38,6 +38,8 @@ pub(super) fn start(
     let cursor = Arc::new(Mutex::new(Default::default()));
     let cursor_update = cursor.clone();
     let alive = Arc::new(AtomicBool::new(true));
+    let rate = Arc::new(AtomicU32::new(0));
+    let source_rate = rate.clone();
     let running = alive.clone();
     let (stop_tx, stop_rx) = pw::channel::channel();
     let abort = stop_tx.clone();
@@ -91,7 +93,8 @@ pub(super) fn start(
                             }
                             (now, FrameOrigin::Refresh)
                         }
-                        pwcap::Event::FormatChanged { width, height, .. } => {
+                        pwcap::Event::FormatChanged { width, height, max_fps, .. } => {
+                            source_rate.store((max_fps * 1000.0).round() as u32, Ordering::Relaxed);
                             source_size = (width, height);
                             has_image = false;
                             idr.store(true, Ordering::Relaxed);
@@ -148,6 +151,7 @@ pub(super) fn start(
         bitrate,
         cursor,
         alive,
+        source_rate: rate,
         stop: Some(stop_tx),
         thread: Some(thread),
         _screencast: Some(screencast),

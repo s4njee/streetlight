@@ -33,6 +33,8 @@ struct Fake {
     displays: Mutex<Option<DisplayList>>,
     cursor: AtomicBool,
     touch: AtomicBool,
+    /// What the capture really delivers, 0 when the platform doesn't know.
+    capture_rate: std::sync::atomic::AtomicU32,
 }
 
 impl DesktopPlatform for Fake {
@@ -79,6 +81,9 @@ impl DesktopPlatform for Fake {
     fn quit_app(&self, id: &str) -> bool {
         let mut kept = self.kept.lock().unwrap();
         kept.as_deref() == Some(id) && kept.take().is_some()
+    }
+    fn capture_fps(&self, _epoch: u64) -> Option<u32> {
+        Some(self.capture_rate.load(Ordering::Relaxed)).filter(|&fps| fps > 0)
     }
     fn resume_size(&self, id: &str) -> Option<(u32, u32)> {
         (self.kept.lock().unwrap().as_deref() == Some(id)).then_some((800, 448))
@@ -566,6 +571,28 @@ fn rumble_reaches_the_viewer_once_and_needs_the_controller_grant() {
         assert!(client.take_gamepad_rumble().is_empty(), "a command is handed out once");
         client.stop();
     }
+}
+
+/// A capture that can't give the rate asked for says so: the viewer is told the real one, and
+/// live quality changes stay within it. A faster capture changes nothing.
+#[test]
+fn the_viewer_is_told_the_rate_the_capture_really_gives() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let ask = |fps| {
+        let client = connect(service.port(), viewer.path());
+        let mut request = small_request();
+        request.display.fps = fps;
+        (client.start(request, Count(Default::default())).unwrap().fps, client)
+    };
+    assert_eq!(ask(50).0, 50, "an unknown capture rate leaves the asked one");
+    fake.capture_rate.store(24, Ordering::Relaxed);
+    let (fps, _streaming) = ask(50);
+    assert_eq!(fps, 24);
+    assert_eq!(service.status().format.map(|f| f.fps), Some(24));
+    let epoch = fake.started.lock().unwrap().last().unwrap().0;
+    assert_eq!(service.video_controls(epoch).unwrap().fps, 24);
+    assert_eq!(ask(20).0, 20, "a capture faster than asked changes nothing");
 }
 
 /// A service on loopback with one paired device that may view, control and hear.

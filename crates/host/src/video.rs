@@ -43,6 +43,8 @@ pub struct VideoPipeline {
     pub bitrate: Arc<AtomicU32>,
     pub cursor: Arc<Mutex<streetlight_proto::cursor::Snapshot>>,
     pub alive: Arc<AtomicBool>,
+    /// The most frames a second the capture source sends, in millihertz; 0 until known.
+    pub source_rate: Arc<AtomicU32>,
     stop: Option<pw::channel::Sender<pwcap::Control>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
     _screencast: Option<virtual_output::ScreencastHandle>,
@@ -123,6 +125,8 @@ impl VideoPipeline {
         let cursor = Arc::new(Mutex::new(streetlight_proto::cursor::Snapshot::default()));
         let cursor_update = cursor.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let rate = Arc::new(AtomicU32::new(0));
+        let source_rate = rate.clone();
         let format_abort=stop_tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
@@ -165,7 +169,8 @@ impl VideoPipeline {
                 pwcap::Event::Cursor(update) => {
                     if !synthetic_cursor {update_cursor(&mut cursor_update.lock().unwrap(),update,cursor_size);}
                 }
-                pwcap::Event::FormatChanged { width, height, hdr, drm_format, .. } => {
+                pwcap::Event::FormatChanged { width, height, hdr, drm_format, max_fps, .. } => {
+                    source_rate.store((max_fps * 1000.0).round() as u32, Ordering::Relaxed);
                     let ten_bit_rgb = matches!(drm_format, va::drm_fourcc::XRGB2101010 | va::drm_fourcc::XBGR2101010);
                     if cfg.encoder.ten_bit && !(ten_bit_rgb && hdr == hdr_capture) {
                         let expected = if hdr_capture { "10-bit BT.2020/PQ" } else { "10-bit SDR RGB" };
@@ -292,11 +297,17 @@ impl VideoPipeline {
         let ready=ready_rx.recv_timeout(std::time::Duration::from_secs(5))
             .context(startup_error).and_then(|r|r);
         if let Err(e)=ready {let _=stop_tx.send(pwcap::Control::Stop);let _=thread.join();return Err(e);}
-        Ok(Self { force_idr, desired_bitrate, fps_limit, bitrate, cursor, alive, stop: Some(stop_tx), thread: Some(thread), _screencast: screencast })
+        Ok(Self { force_idr, desired_bitrate, fps_limit, bitrate, cursor, alive, source_rate: rate, stop: Some(stop_tx), thread: Some(thread), _screencast: screencast })
     }
 
     pub fn set_bitrate(&self, kbps: u32) { self.desired_bitrate.store(kbps, Ordering::Relaxed); }
     pub fn set_fps_limit(&self, fps: u32) { self.fps_limit.store(fps.max(1), Ordering::Relaxed); }
+
+    /// The most frames a second the capture source sends, rounded, if it said.
+    pub fn source_fps(&self) -> Option<u32> {
+        let millihertz = self.source_rate.load(Ordering::Relaxed);
+        (millihertz > 0).then(|| (millihertz + 500) / 1000)
+    }
 
     pub fn request_idr(&self) {
         self.force_idr.store(true, Ordering::Relaxed);

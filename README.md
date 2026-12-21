@@ -95,6 +95,8 @@ numbers.
 | Pi 5, 1080p60, from capture to screen | 23.4 ms (p95) |
 | Pi 5, 4K60 at 80 Mbit/s for 30 minutes | 107,610 frames, **0 lost**, 9.4% of one CPU core |
 | Samsung tablet, 1080p60 HEVC for 30 minutes | 107,536 frames shown, 59.7 fps, 0 decoder errors (test pattern) |
+| 1440p at 120 fps on a new monitor for 30 minutes | 119.7 fps on average, **0 lost**, with the PC busy (test cube) |
+| 1440p at 120, 144 and 165 fps, new monitor or gamescope | every rate held, 0 lost (test cube) |
 | iPad Air (M2), 2732×2048 at 60 fps over Wi-Fi | 16,543 frames, 0 lost, 0 decoder errors (in a media app built on `client-core`) |
 
 **What is not good enough yet.** 4K decoding on the Pi takes 10.5–11 ms (p95), and the target is 8 ms. From capture to
@@ -210,6 +212,10 @@ Picture on the PC first, because a window that is already open stays where it is
 A game can also run inside [gamescope](docs/GAMESCOPE.md), away from the PC's monitors. Steam itself must not be
 running on the PC for this yet. [docs/APPS.md](docs/APPS.md) has the settings.
 
+Streams run at up to 240 fps. A new monitor or a game in gamescope runs at the rate the viewer asks for, and a
+monitor that is already there runs at its own. When the host can't reach the asked rate, it tells the viewer the
+rate it really gets.
+
 A game in gamescope keeps running for five minutes after its stream stops. A viewer that loses its connection goes
 back into it when it reconnects, and the app list offers **Resume** and **Quit** for it.
 
@@ -286,6 +292,7 @@ scripts/viewer-panel.sh                                 # the Linux viewer's cli
 scripts/viewer-apps.sh                                  # the Linux viewer's app list, pictures and hiding
 scripts/game-resume.sh                                  # games kept after their stream, resumed and quit
 scripts/viewer-games.sh                                 # the Linux viewer back in its game after a dropout
+scripts/high-refresh.sh                                 # 1440p at 120, 144 and 165 fps; SOAK=1800 for 30 minutes
 ```
 
 > [!CAUTION]

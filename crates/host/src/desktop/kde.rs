@@ -89,7 +89,7 @@ struct Session {
     app: Option<RunningApp>,
     _placement: Option<Placement>,
     _curtain: Option<Arc<Mutex<Curtain>>>,
-    _virtual_outputs: Vec<ScreencastHandle>,
+    _virtual_outputs: VirtualMonitors,
     game: Option<Arc<Mutex<Game>>>,
     /// The game's app id and size, when this stream is a game. Cleared when a viewer quits it,
     /// so the stop that follows doesn't keep it.
@@ -524,10 +524,10 @@ impl Kde {
                         scale_120: 120,
                     }],
                 };
-                let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode), true)?;
+                let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode), true, 60)?;
                 (outputs, curtain)
             } else {
-                (Vec::new(), None)
+                (VirtualMonitors::default(), None)
             };
             (
                 Source::Node { id: node },
@@ -541,7 +541,7 @@ impl Kde {
                 curtain,
             )
         } else if let Some(layout) = &format.layout {
-            virtual_capture(epoch, layout, format.curtain, self.can_arrange)
+            virtual_capture(epoch, layout, format.curtain, self.can_arrange, format.fps)
                 .context("could not create the KDE virtual display capture")?
         } else if let Some(window) = &self.window {
             let current =
@@ -550,13 +550,13 @@ impl Kde {
                 Source::Window { uuid: current.uuid },
                 OutputTarget::default(),
                 current.size,
-                Vec::new(),
+                VirtualMonitors::default(),
                 None,
             )
         } else {
             let (source, target, size, list) = mirror(epoch, format, &self.output)?;
             watched = list;
-            (source, target, size, Vec::new(), None)
+            (source, target, size, VirtualMonitors::default(), None)
         };
         let cfg = VideoConfig {
             source,
@@ -913,11 +913,12 @@ fn virtual_capture(
     requested: &DisplayLayout,
     mode: Option<CurtainMode>,
     can_arrange: bool,
+    fps: u32,
 ) -> Result<(
     Source,
     OutputTarget,
     (u32, u32),
-    Vec<ScreencastHandle>,
+    VirtualMonitors,
     Option<Curtain>,
 )> {
     let bounds = requested
@@ -967,6 +968,27 @@ fn virtual_capture(
         arrange.arg(format!("output.{id}.position.{left},{top}"));
         expected.push((id, left, top, rect));
     }
+    // KWin makes new monitors 60 Hz, and the capture's rate is settled when it opens: give
+    // each one a mode at the asked rate first. If KWin refuses, the stream runs at 60 and says so.
+    let mut refresh = RefreshModes::default();
+    if can_arrange {
+        for ((id, ..), monitor) in expected.iter().zip(&requested.monitors) {
+            let (w, h) = (monitor.pixel_width, monitor.pixel_height);
+            let left = custom_modes(id);
+            if left > 0 {
+                tracing::info!(id, left, "removing custom modes an earlier stream left on KWin's virtual monitors");
+                reset_modes(id, w, h, left);
+            }
+            if fps > 60 {
+                refresh.0.push((id.clone(), w, h));
+                let added = kscreen_doctor(&[format!("output.{id}.addCustomMode.{w}.{h}.{}.reduced", fps * 1000)])
+                    .and_then(|()| kscreen_doctor(&[format!("output.{id}.mode.{w}x{h}@{fps}")]));
+                if let Err(error) = added {
+                    tracing::warn!(fps, "KWin did not give the new monitor this refresh rate: {error:#}");
+                }
+            }
+        }
+    }
     let curtain = if let Some(mode) = mode {
         let keep = expected.iter().map(|(id, ..)| id.clone()).collect();
         Some(Curtain::begin(mode, keep, &mut arrange)?)
@@ -997,10 +1019,13 @@ fn virtual_capture(
             {
                 break;
             }
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "KWin did not apply the requested virtual monitor sizes, scales, and positions"
-            );
+            if Instant::now() >= deadline {
+                let seen: Vec<_> = actual.displays.iter().filter(|d| expected.iter().any(|(id, ..)| d.id == *id))
+                    .map(|d| format!("{} at {},{} {}x{} ({}x{} pixels)", d.id, d.x, d.y, d.width, d.height, d.pixel_width, d.pixel_height))
+                    .collect();
+                tracing::warn!(?seen, "KWin's new monitors");
+                anyhow::bail!("KWin did not apply the requested virtual monitor sizes, scales, and positions");
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -1047,7 +1072,88 @@ fn virtual_capture(
         generation: epoch,
         ..Default::default()
     };
-    Ok((source, target, capture_size, outputs, curtain))
+    Ok((source, target, capture_size, VirtualMonitors { _refresh: refresh, _outputs: outputs }, curtain))
+}
+
+/// The virtual monitors a stream made. The custom modes go first, while the monitors still exist.
+#[derive(Default)]
+struct VirtualMonitors {
+    _refresh: RefreshModes,
+    _outputs: Vec<ScreencastHandle>,
+}
+
+/// Custom modes this stream added, removed when it ends. KWin keeps one saved entry for all its
+/// virtual monitors, custom modes included, and a mode left in it gives the next one its size.
+#[derive(Default)]
+struct RefreshModes(Vec<(String, u32, u32)>);
+
+impl Drop for RefreshModes {
+    fn drop(&mut self) {
+        for (id, w, h) in &self.0 {
+            reset_modes(id, *w, *h, custom_modes(id).max(1));
+        }
+    }
+}
+
+fn kscreen_doctor(args: &[String]) -> Result<()> {
+    curtain::command(std::process::Command::new("kscreen-doctor").args(args)).map(drop)
+}
+
+/// Back to the monitor's own 60 Hz mode, then remove `count` custom modes.
+fn reset_modes(id: &str, w: u32, h: u32, count: usize) {
+    if let Err(error) = kscreen_doctor(&[format!("output.{id}.mode.{w}x{h}@60")]) {
+        tracing::warn!(id, "could not put a virtual monitor back to 60 Hz: {error:#}");
+    }
+    for _ in 0..count {
+        // Each removal renumbers the rest, so always the first.
+        if let Err(error) = kscreen_doctor(&[format!("output.{id}.removeCustomMode.0")]) {
+            tracing::warn!(id, "could not remove a custom mode: {error:#}");
+            break;
+        }
+    }
+}
+
+/// How many custom modes KWin has on an output, from `kscreen-doctor -o`.
+fn custom_modes(id: &str) -> usize {
+    let Ok(out) = std::process::Command::new("kscreen-doctor").arg("-o").output() else { return 0 };
+    count_custom_modes(&String::from_utf8_lossy(&out.stdout), id)
+}
+
+fn count_custom_modes(listing: &str, id: &str) -> usize {
+    let mut output = false;
+    let mut listed = false;
+    let mut count = 0;
+    for line in listing.lines() {
+        let line = strip_ansi(line);
+        let text = line.trim();
+        if text.starts_with("Output:") {
+            output = text.split_whitespace().nth(2) == Some(id);
+            listed = false;
+        } else if output && text.starts_with("Custom modes:") {
+            listed = true;
+        } else if output && listed {
+            match text.split_once(':') {
+                Some((index, _)) if index.parse::<u32>().is_ok() => count += 1,
+                _ => listed = false,
+            }
+        }
+    }
+    count
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() { break; }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl DesktopPlatform for Kde {
@@ -1277,6 +1383,11 @@ impl DesktopPlatform for Kde {
         true
     }
 
+    fn capture_fps(&self, epoch: u64) -> Option<u32> {
+        let session = self.session.lock().unwrap();
+        session.as_ref().filter(|s| s.epoch == epoch)?.video.source_fps()
+    }
+
     fn resume_size(&self, id: &str) -> Option<(u32, u32)> {
         let parked = self.parked.lock().unwrap();
         parked.as_ref().filter(|p| p.id == id).map(|p| p.size)
@@ -1327,6 +1438,16 @@ impl Drop for Kde {
 mod tests {
     use super::*;
     use streetlight_proto::control::MouseButton;
+
+    #[test]
+    fn counts_one_monitors_custom_modes() {
+        let listing = "Output: 1 Virtual-streetlight-a-0 f5e3\n\tenabled\n\tModes:  1:2560x1440@60.00*!  2:2560x1440@119.88 \n\
+            \tCustom modes:\n\t\t0: 2560x1440@119.88\n\t\t1: 2560x1440@143.91\n\tGeometry: 5632,0 2560x1440\n\
+            Output: 2 \u{1b}[01;32mVirtual-streetlight-b-0\u{1b}[0m f5e4\n\tCustom modes: None\n\tGeometry: 0,0 1280x720\n";
+        assert_eq!(count_custom_modes(listing, "Virtual-streetlight-a-0"), 2);
+        assert_eq!(count_custom_modes(listing, "Virtual-streetlight-b-0"), 0);
+        assert_eq!(count_custom_modes(listing, "DP-3"), 0);
+    }
 
     /// Two 1000×1000 screens with a gap between them: x 0..1000 and 2000..3000.
     fn all_displays() -> OutputTarget {
