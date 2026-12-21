@@ -78,6 +78,7 @@ struct ViewerWindow: View {
     @State private var editing: HostEntry?
     @State private var sessionPanel = false
     @State private var launcher = false
+    @State private var viewersPanel = false
     @Environment(\.openWindow) private var openWindow
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -173,6 +174,17 @@ struct ViewerWindow: View {
                 Button { sessionPanel.toggle() } label: { Label("Clipboard, files and chat", systemImage: "text.bubble").labelStyle(.iconOnly) }
                     .buttonStyle(ChromeButton()).help("Clipboard, files and chat")
                     .popover(isPresented: $sessionPanel, arrowEdge: .bottom) { ViewerSessionPanel(model: model) }
+                if let room = model.room {
+                    Button { viewersPanel.toggle() } label: {
+                        Label("Viewers", systemImage: room.viewers.count > 1 ? "person.2.fill" : "person.2").labelStyle(.iconOnly)
+                    }
+                        .buttonStyle(ChromeButton(prominent: !room.asking.isEmpty)).help("Who else watches, and who has control")
+                        .popover(isPresented: $viewersPanel, arrowEdge: .bottom) {
+                            ViewersList(room: room, message: model.roomMessage, answer: { model.answer($0, allow: $1) },
+                                        give: { model.giveControl($0) }, askControl: { model.askControl() })
+                                .padding(16).frame(minWidth: 320)
+                        }
+                }
                 Button { model.refreshPicture() } label: { Label("Refresh picture", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
                     .buttonStyle(ChromeButton()).help("Request a fresh video keyframe")
                 Button { model.end() } label: { Label("Disconnect", systemImage: "xmark") }.buttonStyle(ChromeButton())
@@ -263,6 +275,17 @@ struct ViewerWindow: View {
                          onSize: { model.viewResized(width: $0, height: $1) },
                          onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil) { model.focused = $0 }
                 .background(Color.black)
+                .overlay(alignment: .top) {
+                    // Someone asks the viewer in control: answer here without opening the list.
+                    if let room = model.room, room.inControl, !room.asking.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(room.asking) { ask in ViewerAskRow(ask: ask) { model.answer($0, allow: $1) } }
+                        }
+                        .padding(12).frame(maxWidth: 460)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.top, 12)
+                    }
+                }
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -271,6 +294,8 @@ struct ViewerWindow: View {
                     case .connecting: pending("Connecting", "Opening an encrypted connection to \(model.address).")
                     case .reconnecting: pending("Reconnecting", "Trying the saved host again in \(model.backoffSeconds) seconds. Cancel to return to the connection picker.")
                     case .starting: pending("Starting desktop", "Negotiating video and audio with \(model.hostName ?? "the host").")
+                    case .busy: busy
+                    case .asking: pending("Asking to watch", "Waiting for the viewer in control of \(model.hostName ?? "the host") to answer. They have a minute.")
                     case .idle, .viewing: connection
                     }
                 }
@@ -338,6 +363,19 @@ struct ViewerWindow: View {
                 .padding(14).background(Chrome.elevated, in: RoundedRectangle(cornerRadius: 8))
             Label("Waiting for approval on the host", systemImage: "clock")
                 .font(.system(size: 12)).foregroundStyle(Chrome.muted)
+        }
+    }
+
+    /// Another viewer has the host (DESK-6).
+    private var busy: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Someone is using \(model.hostName ?? "this computer")").font(.system(size: 25, weight: .semibold))
+            Text("Another viewer has this desktop now. You can ask them to let you watch: they're asked on their screen, and can later hand you control.")
+                .font(.system(size: 13)).foregroundStyle(Chrome.muted)
+            HStack {
+                Button("Ask to watch") { model.askToWatch() }.buttonStyle(ChromeButton(prominent: true))
+                Button("Disconnect") { model.end() }.buttonStyle(ChromeButton())
+            }
         }
     }
 

@@ -88,6 +88,7 @@ Streetlight does it the other way round:
 | Clipboard with formatted text and pictures, chat | ✅ | ✅ | ✅ | ✅ |
 | Files each way, dropped on the stream, resumed after a dropout¶ | ✅ | ✅ | ✅ | ✅ |
 | Sharp text (H.264 4:4:4), from a KDE host‖ | ✅ | ✅ | ✅ | ✅ |
+| Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
@@ -98,7 +99,10 @@ Setup, the iPad its route's, as with HDMI, and Android 13 or newer where media p
 is tested live; the Mac, iPad and Android viewers are built and not yet tried with a host.<br>
 ‖ Full colour detail, so coloured text stays crisp. The host encodes it on its CPU, so a stream gets up to 1440p at
 60 Hz or 4K at 30. Each viewer offers it only where it decodes it: Linux in software (not the Pi), Apple devices that
-decode a test picture of it, and Android phones whose hardware lists the profile. Only the Linux viewer is tested live.
+decode a test picture of it, and Android phones whose hardware lists the profile. Only the Linux viewer is tested live.<br>
+†† Up to three more viewers watch the desktop that one viewer controls. The viewer in control lets each in, and
+agrees when one asks for control or gives it away. When it leaves, the stream goes on for the others. The browser
+viewer does this too. Only the Linux viewer is tested live.
 
 A Windows viewer is [planned](backlog-windows.md).
 

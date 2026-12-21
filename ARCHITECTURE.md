@@ -104,6 +104,28 @@ tidy up after all three:
 **What we give up.** The protocol is private to KDE and can change without notice. The full host therefore needs
 Plasma 6 on Wayland.
 
+## More than one viewer
+
+One viewer has the desktop, and up to three others can watch it. Nobody watches unannounced: a viewer that finds the
+desktop busy asks, and the viewer in control allows or refuses within a minute. A watcher can ask for control in the
+same way, and the viewer in control can give it away. When it leaves, the stream goes on: the first watcher whose
+device may control gets it.
+
+The host encodes once. Each viewer gets the same packets, sealed under a key of its own, so one viewer can't read
+another's stream or send a probe for it. A new watcher gets a fresh keyframe. A handoff moves the input, clipboard and
+files to the new viewer in control and leaves the video as it is, so nobody's picture stops. Chat is shared.
+
+| | Viewer in control | Watcher |
+|---|---|---|
+| Picture, pointer, a fresh keyframe | Yes | Yes |
+| Sound, chat | If its device may | If its device may |
+| Keyboard, mouse, touch and controllers | Yes | No |
+| Clipboard and files | If its device may | No |
+| Picture size, bitrate | Sets them | Follows them |
+
+When the viewer in control resizes its monitor, the stream starts again under new keys. Each watcher follows without
+asking, and one that can't decode the new size is let go.
+
 ## Encoding
 
 ### Why HEVC
@@ -374,7 +396,8 @@ address changes, so nobody else may be able to send a valid probe:
 ### Permissions
 
 Each paired device has its own rights for viewing, control, audio, clipboard, chat and files. The host checks them
-when a feature is used and not only at the start. Only the connection that owns the stream can send input.
+when a feature is used and not only at the start. Only the viewer in control can send input; a watcher gets only
+what its own device may have.
 
 On the KDE host, a device that you approve and remember can **view, listen and control** at once, and use controllers
 and start apps. Clipboard, chat and files stay off until you allow them. A device that you approve for one connection only can view.

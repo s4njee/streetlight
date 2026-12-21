@@ -5,7 +5,8 @@ import VideoToolbox
 
 @MainActor
 final class ViewerModel: ObservableObject {
-    enum Phase: Equatable { case idle, connecting, reconnecting, pairing, starting, viewing }
+    /// `busy`: another viewer has the host, and this Mac may ask to watch; `asking`: it asked (DESK-6)
+    enum Phase: Equatable { case idle, connecting, reconnecting, pairing, starting, busy, asking, viewing }
     enum VirtualResolution: String, CaseIterable, Identifiable {
         /// The stream view's own size, followed as the window changes (DESK-2)
         case window = "Fit this window"
@@ -56,6 +57,9 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var runningApp: String?
     @Published private(set) var clipboardBusy = false
     @Published private(set) var clipboardMessage: String?
+    /// Who else is in the stream, and who asks (DESK-6)
+    @Published private(set) var room: ViewerRoom?
+    @Published private(set) var roomMessage: String?
 
     let input = RemoteInput()
     /// Files to and from the host, kept through a reconnect (DESK-4)
@@ -349,25 +353,87 @@ final class ViewerModel: ObservableObject {
                 guard let self, self.generation == id else { return }
                 switch result {
                 case let .success((info, list, chosen)):
-                    self.info = info
                     self.displayList = list
                     self.target = chosen
                     self.runningApp = request.app
                     if let app = request.app, let game = self.hostGame, game.id != app {
                         self.hostGame = nil // Starting another game quit the kept one.
                     }
-                    self.access = peer.access
-                    self.epoch = peer.sessionEpoch
-                    self.retry = nil
-                    self.input.peer = peer
-                    self.files.streamStarted(peer, epoch: self.epoch, host: self.currentFingerprint ?? "",
-                                             send: self.canSendFiles, receive: self.canReceiveFiles)
-                    self.phase = .viewing
-                    media.setMuted(self.muted)
+                    self.began(peer, info: info, media: media)
+                    // Others can ask this Mac to watch only while it follows the room.
+                    if self.capabilities?.multiViewer == true {
+                        self.roomAction { try $0.followViewers() }
+                    }
+                case let .failure(error):
+                    // Another viewer has the desktop: this Mac can ask it to let it watch.
+                    if error.localizedDescription.contains("host busy"), self.capabilities?.multiViewer == true,
+                       request.app == nil, previous == nil {
+                        self.media = nil
+                        self.phase = .busy
+                    } else { self.end(error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private func began(_ peer: CorePeer, info: StreamInfo, media: DesktopMedia) {
+        self.info = info
+        access = peer.access
+        epoch = peer.sessionEpoch
+        retry = nil
+        input.peer = peer
+        files.streamStarted(peer, epoch: epoch, host: currentFingerprint ?? "", send: canSendFiles, receive: canReceiveFiles)
+        phase = .viewing
+        media.setMuted(muted)
+    }
+
+    /// Asks the viewer in control to let this Mac watch (DESK-6).
+    func askToWatch() {
+        guard phase == .busy, let peer, let wanted = desktopRequest(capabilities) else { return }
+        let id = generation
+        phase = .asking
+        let media = DesktopMedia(muted: muted) { [weak peer] in peer?.refreshPicture() }
+        self.media = media
+        // The host takes only its network settings: the picture is the stream's.
+        let request = wanted.0
+        let fullChroma = canSharp && capabilities?.fullChroma == true
+        work.async { [weak self] in
+            let result = Result { try peer.watch(request, fullChroma: fullChroma, media: media) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                switch result {
+                case let .success(info): self.began(peer, info: info, media: media)
                 case let .failure(error): self.end(error.localizedDescription)
                 }
             }
         }
+    }
+
+    func answer(_ ask: ViewerRoom.Ask, allow: Bool) { roomAction { try $0.answer(ask.id, allow: allow) } }
+    func giveControl(_ viewer: ViewerRoom.Viewer) { roomAction { try $0.giveControl(to: viewer.id) } }
+    func askControl() { roomAction { try $0.askControl() } }
+
+    private func roomAction(_ act: @escaping (CorePeer) throws -> ViewerRoom) {
+        guard let peer else { return }
+        let id = generation
+        exchanges.async { [weak self] in
+            let result = Result { try act(peer) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                switch result {
+                case let .success(room): self.noteRoom(room)
+                case let .failure(error): self.roomMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func noteRoom(_ now: ViewerRoom) {
+        if !now.newAsks(since: room).isEmpty { NSApp.requestUserAttention(.informationalRequest) }
+        // Control went to another viewer: this Mac's keyboard and mouse stop.
+        if room?.inControl == true && !now.inControl { control = false }
+        room = now
+        roomMessage = nil
     }
 
     func selectDisplay(_ selection: RemoteDisplayTarget) {
@@ -435,6 +501,17 @@ final class ViewerModel: ObservableObject {
         if let now = peer.access, now != access {
             access = now
             files.accessChanged(send: canSendFiles, receive: canReceiveFiles)
+        }
+        guard capabilities?.multiViewer == true else { return }
+        if let now = peer.viewers, now != room { noteRoom(now) }
+        // The stream this Mac watches went on at another size, under new keys.
+        let now = peer.sessionEpoch
+        if room?.inControl == false, now != 0, now != epoch, let info {
+            epoch = now
+            let (width, height) = peer.streamSize
+            self.info = StreamInfo(width: width, height: height, fps: info.fps, codec: info.codec, audio_channels: info.audio_channels,
+                                   audio_sample_rate: info.audio_sample_rate, cursor_metadata: info.cursor_metadata)
+            files.streamRestarted(epoch: now)
         }
     }
 
@@ -582,6 +659,8 @@ final class ViewerModel: ObservableObject {
         epoch = 0
         clipboardBusy = false
         clipboardMessage = nil
+        room = nil
+        roomMessage = nil
         media = nil
         pin = nil
         phase = .idle

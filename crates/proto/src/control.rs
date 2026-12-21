@@ -40,6 +40,13 @@ pub const PAD_DUALSENSE: u16 = 22;
 /// The host gives a stream's own monitor a new size when the viewer's window or screen changes,
 /// windows and all: `ClientMsg::ResizeDisplay`, answered with `HostMsg::StreamStarted`.
 pub const RESIZE_DISPLAY: u16 = 23;
+/// More than one viewer (DESK-6): a viewer that finds the host busy may ask to watch
+/// (`ClientMsg::Watch`); the viewer in control allows it, and control moves when that viewer
+/// agrees. A viewer gets `HostMsg::Viewers` and pushed `HostMsg::StreamStarted` only after it
+/// sends `ClientMsg::FollowViewers` or `ClientMsg::Watch`, as older viewers can't read them.
+pub const MULTI_VIEWER: u16 = 24;
+/// The most viewers watching one stream besides the one in control.
+pub const MAX_WATCHERS: usize = 3;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
 // by an unknown action), preserving the existing untagged clipboard wire.
 pub const CHAT_TAG: &[u8] = b"\x00\x7fSL\x01";
@@ -241,6 +248,20 @@ pub enum ClientMsg {
     QuitApp(String),
     /// A new size for stream `epoch`'s own monitor, in pixels at its scale. Needs `RESIZE_DISPLAY`.
     ResizeDisplay { epoch: u64, width: u32, height: u32 },
+    /// `MULTI_VIEWER`: send this viewer `HostMsg::Viewers` as the room changes. Answered with one.
+    FollowViewers,
+    /// `MULTI_VIEWER`: watch the stream another viewer controls, once that viewer allows it.
+    /// The request gives this viewer's network settings; `full_chroma` says it decodes H.264
+    /// 4:4:4. Answered with `HostMsg::StreamStarted` for this viewer, or an error.
+    Watch { request: StreamRequest, full_chroma: bool },
+    /// `MULTI_VIEWER`: ask the viewer in control for control. Answered with `HostMsg::Viewers`.
+    AskControl,
+    /// `MULTI_VIEWER`, from the viewer in control: allow or refuse an ask. Answered with
+    /// `HostMsg::Viewers`.
+    AnswerViewer { id: u64, allow: bool },
+    /// `MULTI_VIEWER`, from the viewer in control: give control to a watcher. Answered with
+    /// `HostMsg::Viewers`.
+    GiveControl { id: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +287,47 @@ pub enum HostMsg {
     InputOnlyStarted { epoch: u64 },
     AppArtwork(AppArtwork),
     AppSession(Option<AppSession>),
+    /// `MULTI_VIEWER`: who is in the stream, and who asks.
+    Viewers(ViewerRoom),
+}
+
+/// One viewer of a stream (DESK-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomViewer {
+    /// Stable while it stays connected; what `AnswerViewer` and `GiveControl` name
+    pub id: u64,
+    pub name: String,
+    pub control: bool,
+    /// This is the viewer the message went to
+    pub you: bool,
+}
+
+/// A viewer asking the one in control to watch, or for control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerAsk {
+    pub id: u64,
+    pub name: String,
+    /// It asks for control; otherwise to watch
+    pub control: bool,
+}
+
+/// The viewers of the stream, as one of them sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerRoom {
+    /// The viewer in control first, then watchers in the order they came; empty when there's no
+    /// stream
+    pub viewers: Vec<RoomViewer>,
+    /// Only for the viewer in control
+    pub asking: Vec<ViewerAsk>,
+    /// This viewer has asked for control and waits for an answer
+    pub waiting: bool,
+}
+
+impl ViewerRoom {
+    /// The viewer in control, if any.
+    pub fn controller(&self) -> Option<&RoomViewer> { self.viewers.iter().find(|v| v.control) }
+    /// Whether the viewer this went to is in control.
+    pub fn in_control(&self) -> bool { self.viewers.iter().any(|v| v.you && v.control) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,6 +883,27 @@ mod desktop_tests {
         assert_eq!(encode(&ClientMsg::Ping { client_us: 0 })[4], 8);
         assert_eq!(encode(&HostMsg::SessionAccess(Permissions::legacy()))[4], 10);
         assert_eq!(encode(&ClientMsg::ListDisplays)[4], 9);
+    }
+
+    /// DESK-6's messages come after every older one, and a room round-trips.
+    #[test]
+    fn viewer_room_messages_come_last_and_round_trip() {
+        assert_eq!(encode(&ClientMsg::ResizeDisplay { epoch: 1, width: 64, height: 64 })[4], 23);
+        assert_eq!(encode(&ClientMsg::FollowViewers)[4], 24);
+        assert_eq!(encode(&ClientMsg::GiveControl { id: 2 })[4], 28);
+        assert_eq!(encode(&HostMsg::AppSession(None))[4], 18);
+        let room = ViewerRoom {
+            viewers: vec![RoomViewer { id: 1, name: "Desk".into(), control: true, you: false },
+                RoomViewer { id: 4, name: "iPad".into(), control: false, you: true }],
+            asking: vec![ViewerAsk { id: 7, name: "Phone".into(), control: false }],
+            waiting: true,
+        };
+        let encoded = encode(&HostMsg::Viewers(room.clone()));
+        assert_eq!(encoded[4], 19);
+        let Ok(HostMsg::Viewers(back)) = decode::<HostMsg>(&encoded[4..]) else { panic!("not a room") };
+        assert_eq!(back, room);
+        assert_eq!(back.controller().map(|v| v.id), Some(1));
+        assert!(!back.in_control());
     }
 
     #[test]

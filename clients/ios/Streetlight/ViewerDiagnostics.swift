@@ -63,6 +63,8 @@ struct ViewerDiagnostics: Encodable, Identifiable {
         case .connecting: state = "connecting"
         case .pairing: state = "waiting for host approval"
         case .starting: state = "starting video"
+        case .busy: state = "another viewer has the desktop"
+        case .asking: state = "asking to watch"
         case .viewing: state = "view only"
         case .reconnecting: state = "reconnecting"
         }

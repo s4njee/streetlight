@@ -38,6 +38,13 @@ internal object RustBindings {
     external fun refresh(handle: Long, generation: Long): Boolean
     external fun stop(handle: Long, generation: Long)
     external fun resize(handle: Long, generation: Long, width: Int, height: Int): String
+    // More than one viewer (DESK-6)
+    external fun watch(handle: Long, request: String, fullChroma: Boolean): String
+    external fun viewers(handle: Long, generation: Long): String
+    external fun followViewers(handle: Long): String
+    external fun askControl(handle: Long): String
+    external fun answerViewer(handle: Long, id: Long, allow: Boolean): String
+    external fun giveControl(handle: Long, id: Long): String
     external fun close(handle: Long)
     external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
     external fun padFeedback(handle: Long, generation: Long): String
@@ -82,6 +89,29 @@ internal class NativeSession {
      */
     suspend fun resize(thisGeneration: Long, width: Int, height: Int): JSONObject =
         operation { JSONObject(RustBindings.resize(it, thisGeneration, width, height)) }
+
+    /**
+     * Asks the viewer in control to let this device watch, and waits for its answer (up to a
+     * minute). The host takes only [request]'s network settings: the picture is the stream's.
+     */
+    suspend fun watch(request: JSONObject, fullChroma: Boolean): JSONObject = operation { currentHandle ->
+        val info = JSONObject(RustBindings.watch(currentHandle, request.toString(), fullChroma))
+        synchronized(stateLock) {
+            check(handle.get() == currentHandle) { "Session closed" }
+            generation.set(info.getLong("generation"))
+        }
+        info
+    }
+
+    /** The room as the host last said, with the stream's size and this device's permissions now */
+    suspend fun viewers(thisGeneration: Long): JSONObject =
+        operation(cancelSessionOnCancellation = false) { JSONObject(RustBindings.viewers(it, thisGeneration)) }
+    /** Others can ask this device to watch only while it follows the room. */
+    suspend fun followViewers(): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.followViewers(it)) }
+    suspend fun askControl(): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.askControl(it)) }
+    suspend fun answerViewer(id: Long, allow: Boolean): ViewerRoom =
+        operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.answerViewer(it, id, allow)) }
+    suspend fun giveControl(id: Long): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.giveControl(it, id)) }
 
     suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
     suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }

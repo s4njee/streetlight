@@ -32,6 +32,8 @@ struct ViewerCapabilities: Decodable {
     /// H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5)
     var fullChroma: Bool { extensions.contains(8) }
     var fileExchange: Bool { extensions.contains(4) }
+    /// More than one viewer: others can ask to watch, and control moves between them (DESK-6).
+    var multiViewer: Bool { extensions.contains(24) }
 
     init(extensions: [UInt16], keyboard_mouse: Bool? = nil, touch: Bool? = nil, gamepad: Bool? = nil,
          codecs: [String]? = nil) {
@@ -232,9 +234,29 @@ protocol ViewerPeer: AnyObject, Sendable {
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
     func copyClipboard(epoch: UInt64) throws -> ClipContent?
     func sendClipboard(_ content: ClipContent, epoch: UInt64) throws
+    // More than one viewer (DESK-6)
+    /// Asks the viewer in control to let this device watch, and waits for its answer.
+    func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat
+    /// Others can ask this device to watch only while it follows the room.
+    func followViewers() throws -> ViewerRoom
+    var viewers: ViewerRoom? { get }
+    func askControl() throws -> ViewerRoom
+    func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom
+    func giveControl(to id: UInt64) throws -> ViewerRoom
+    /// The watched stream's epoch and size now: it can go on under new keys without a call.
+    func followStream() -> (epoch: UInt64, width: Int, height: Int)?
 }
 
 extension ViewerPeer {
+    func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat {
+        throw CoreError("This viewer cannot watch another's stream.")
+    }
+    func followViewers() throws -> ViewerRoom { throw CoreError("This viewer cannot see other viewers.") }
+    var viewers: ViewerRoom? { nil }
+    func askControl() throws -> ViewerRoom { throw CoreError("This viewer cannot ask for control.") }
+    func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { throw CoreError("This viewer cannot answer.") }
+    func giveControl(to id: UInt64) throws -> ViewerRoom { throw CoreError("This viewer cannot give control.") }
+    func followStream() -> (epoch: UInt64, width: Int, height: Int)? { nil }
     func copyClipboard(epoch: UInt64) throws -> ClipContent? {
         throw CoreError("This viewer cannot copy pictures or formatted text.")
     }
@@ -432,6 +454,44 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         let format = try decodeViewer(ViewerFormat.self, json)
         media?.installEpoch(sl_session_epoch(handle))
         return format
+    }
+
+    func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat {
+        precondition(self.media == nil)
+        var error: UnsafeMutablePointer<CChar>?
+        let mode = media.pictureMode
+        self.media = media
+        // The host takes only the network settings: the picture is the stream's.
+        let request = """
+        {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":false},
+        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":null}
+        """
+        let ctx = Unmanaged.passUnretained(media).toOpaque()
+        guard let json = CoreClient.take(sl_watch(handle, request, fullChroma, viewerConfigure, viewerVideo, viewerAudio, ctx, &error)) else {
+            throw CoreError(CoreClient.take(error) ?? "The viewer in control didn't let this device watch.")
+        }
+        let format = try decodeViewer(ViewerFormat.self, json)
+        media.installEpoch(sl_session_epoch(handle))
+        return format
+    }
+
+    private func room(_ call: (UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<CChar>?) throws -> ViewerRoom {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = CoreClient.take(call(&error)) else { throw CoreError(CoreClient.take(error) ?? "The desktop didn't answer.") }
+        return try decodeViewer(ViewerRoom.self, json)
+    }
+    func followViewers() throws -> ViewerRoom { try room { sl_follow_viewers(handle, $0) } }
+    var viewers: ViewerRoom? { CoreClient.take(sl_viewers_json(handle)).flatMap { try? decodeViewer(ViewerRoom.self, $0) } }
+    func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
+    func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
+    func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
+    func followStream() -> (epoch: UInt64, width: Int, height: Int)? {
+        guard let media else { return nil }
+        var width: UInt32 = 0, height: UInt32 = 0
+        sl_stream_size(handle, &width, &height)
+        let epoch = sl_session_epoch(handle)
+        media.installEpoch(epoch)
+        return (epoch, Int(width), Int(height))
     }
 
     private func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality, app: String?,

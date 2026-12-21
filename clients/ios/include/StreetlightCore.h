@@ -48,6 +48,21 @@ void sl_set_bitrate(const SLClient *c, uint32_t kbps);
 // size, and the stream's epoch changes. Returns StreamInfo JSON, the old size if refused.
 bool sl_supports_resize_display(const SLClient *c);
 char *sl_resize_display(const SLClient *c, uint32_t width, uint32_t height, char **err);
+/* More than one viewer (DESK-6). A room is JSON: {"viewers": [{"id", "name", "control", "you"}],
+ * "asking": [{"id", "name", "control"}], "waiting"}; asks are shown only to the viewer in control.
+ * The viewer in control must call sl_follow_viewers for others to ask it. sl_watch asks the viewer
+ * in control to let this one watch and blocks until it answers (up to a minute); when the watched
+ * stream goes on under new keys, configure runs again on a worker thread and sl_session_epoch and
+ * sl_stream_size change. */
+bool sl_supports_viewers(const SLClient *c);
+char *sl_follow_viewers(const SLClient *c, char **err);
+char *sl_viewers_json(const SLClient *c);
+char *sl_watch(const SLClient *c, const char *request_json, bool full_chroma, sl_configure_cb configure,
+               sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
+char *sl_ask_control(const SLClient *c, char **err);
+char *sl_answer_viewer(const SLClient *c, uint64_t id, bool allow, char **err);
+char *sl_give_control(const SLClient *c, uint64_t id, char **err);
+void sl_stream_size(const SLClient *c, uint32_t *width, uint32_t *height);
 void sl_request_idr(const SLClient *c);
 void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us);
 char *sl_stats_json(const SLClient *c);

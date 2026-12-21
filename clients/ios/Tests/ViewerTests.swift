@@ -305,7 +305,36 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     var chatRequests: [ViewerChatAction] { lock.withLock { chatActions } }
     var capturedInput: [ViewerInputEvent] { lock.withLock { input } }
     var pauseCount: Int { lock.withLock { disarms } }
+    // More than one viewer (DESK-6)
+    private var busyHost = false
+    private var currentRoom: ViewerRoom?
+    private var roomCalls: [String] = []
+    func setBusy(_ busy: Bool) { lock.withLock { busyHost = busy } }
+    func setRoom(_ room: ViewerRoom) { lock.withLock { currentRoom = room } }
+    var roomRequests: [String] { lock.withLock { roomCalls } }
+    private func roomCall(_ call: String) throws -> ViewerRoom {
+        try lock.withLock {
+            roomCalls.append(call)
+            guard let currentRoom else { throw CoreError("No room") }
+            return currentRoom
+        }
+    }
+    func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat {
+        lock.withLock { roomCalls.append("watch") }
+        let format = ViewerFormat(width: 1280, height: 720, fps: 30, codec: media.codec.rawValue,
+                                  color: "Sdr709", audio_channels: 0, audio_sample_rate: 48_000)
+        guard media.configure(format) else { throw CoreError("Unsupported test stream format") }
+        media.installEpoch(9)
+        return format
+    }
+    func followViewers() throws -> ViewerRoom { try roomCall("follow") }
+    var viewers: ViewerRoom? { lock.withLock { currentRoom } }
+    func askControl() throws -> ViewerRoom { try roomCall("ask") }
+    func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try roomCall("answer \(id) \(allow)") }
+    func giveControl(to id: UInt64) throws -> ViewerRoom { try roomCall("give \(id)") }
+
     func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat {
+        if lock.withLock({ busyHost }) { throw CoreError("host busy") }
         let invalid = lock.withLock {
             requests.append(target)
             requestedCodecs.append(media.codec)
@@ -699,6 +728,53 @@ final class ViewerSessionTests: XCTestCase {
             }
             model.disconnect()
         }
+    }
+
+    private static func room(_ json: String) -> ViewerRoom {
+        try! JSONDecoder().decode(ViewerRoom.self, from: Data(json.utf8))
+    }
+
+    /// DESK-6: another viewer has the desktop, so this one asks to watch, sees the room, and asks
+    /// for control; a viewer in control follows the room and answers an ask.
+    func testABusyDesktopIsWatchedAndControlIsAskedFor() async {
+        let peer = FakePeer(paused: false)
+        peer.setBusy(true)
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                         capabilities: .init(extensions: [24], codecs: ["H264"])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        model.setForeground(true)
+        model.connect(address: "desktop.local")
+        let busy = await until { model.phase == .busy }
+        XCTAssertTrue(busy)
+        XCTAssertNil(model.media)
+        peer.setRoom(Self.room(#"{"viewers":[{"id":1,"name":"Desk","control":true,"you":false},{"id":2,"name":"iPad","control":false,"you":true}],"asking":[],"waiting":false}"#))
+        model.askToWatch()
+        let watching = await until { model.phase == .viewing && model.room != nil }
+        XCTAssertTrue(watching)
+        XCTAssertEqual(model.format?.width, 1280)
+        XCTAssertEqual(model.room?.inControl, false)
+        model.askControl()
+        let asked = await until { peer.roomRequests.contains("ask") }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(peer.roomRequests.first, "watch")
+        model.disconnect()
+
+        let controller = FakePeer(paused: false)
+        controller.setRoom(Self.room(#"{"viewers":[{"id":1,"name":"iPad","control":true,"you":true}],"asking":[{"id":5,"name":"Phone","control":false}],"waiting":false}"#))
+        let owner = ViewerModel(backend: .init(connect: { _, _, _ in
+            (controller, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                               capabilities: .init(extensions: [24], codecs: ["H264"])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        owner.setForeground(true)
+        owner.connect(address: "desktop.local")
+        let following = await until { owner.room?.asking.count == 1 }
+        XCTAssertTrue(following)
+        XCTAssertEqual(controller.roomRequests.first, "follow")
+        owner.answer(owner.room!.asking[0], allow: false)
+        let answered = await until { controller.roomRequests.contains("answer 5 false") }
+        XCTAssertTrue(answered)
+        owner.disconnect()
     }
 
     /// A Sharp text stream that shows no picture falls back to H.264 once, on the same peer.

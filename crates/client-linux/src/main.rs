@@ -40,6 +40,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn hostname() -> String {
+    if let Ok(name) = std::env::var("SL_CLIENT_NAME") { return name; }
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "linux-client".into())
 }
 
@@ -69,6 +70,12 @@ struct Args {
     no_input: bool,
     /// For checks: asks the host for each size at its second of the stream
     resize: Vec<((u32, u32), u64)>,
+    /// Ask the viewer in control to let this one watch (DESK-6)
+    watch: bool,
+    /// For unattended checks: let every viewer who asks watch, or take control
+    allow_asks: bool,
+    /// For checks: ask for control at this second of the stream
+    ask_control_at: Option<u64>,
     overrides: settings::Overrides,
 }
 
@@ -120,8 +127,11 @@ fn parse() -> Args {
             "--selftest" => a.selftest = true,
             "--clicks" => a.clicks = true,
             "--no-input" => a.no_input = true,
+            "--watch" => a.watch = true,
+            "--allow-asks" => a.allow_asks = true,
+            "--ask-control-at" => a.ask_control_at = it.next().and_then(|s| s.parse().ok()),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -204,9 +214,16 @@ fn dump(args: Args) -> Result<()> {
     let req = settings::Settings::load().request(args.app, &args.overrides, None);
     let decoder = None;
     let sink = DumpSink { file: args.dump.as_ref().map(std::fs::File::create).transpose()?, decoder, decode_enabled: args.decode_only, client: Arc::downgrade(&client) };
-    let target = display_target(&client, &req, args.display)?;
-    let info = client.start_display(req, target, sink)?;
+    let info = if args.watch {
+        println!("asking the viewer in control to let this one watch");
+        client.watch(req, decode::supports_full_chroma(), sink)?
+    } else {
+        let target = display_target(&client, &req, args.display)?;
+        client.start_display(req, target, sink)?
+    };
     println!("stream: {}x{}@{} {:?} {:?}", info.width, info.height, info.fps, info.codec, info.color);
+    if args.allow_asks && !args.watch { client.follow_viewers()?; }
+    let mut room = None;
     // Without a window there's no keyboard or mouse, but controllers still go to the host.
     let pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { session::spawn_gamepads(Arc::downgrade(&client), pads.clone()); }
@@ -215,6 +232,24 @@ fn dump(args: Args) -> Result<()> {
         if args.report_json { println!("{}", serde_json::to_string(&client.stats())?); }
         else { print_stats(&client); }
         if args.latency && second.is_multiple_of(5) { println!("LATENCY {}", serde_json::to_string(&client.latency_report())?); }
+        // Who is in the stream, as it changes (DESK-6)
+        if let Some(now) = client.viewers().filter(|now| room.as_ref() != Some(now)) {
+            let names: Vec<String> = now.viewers.iter().map(|v| format!("{}{}{}", v.name, if v.control { " (control)" } else { "" }, if v.you { " (you)" } else { "" })).collect();
+            println!("viewers: {}", names.join(", "));
+            if args.allow_asks && now.in_control() {
+                for ask in &now.asking {
+                    println!("allowing {} to {}", ask.name, if ask.control { "take control" } else { "watch" });
+                    if let Err(e) = client.answer_viewer(ask.id, true) { println!("answer failed: {e:#}"); }
+                }
+            }
+            room = Some(now);
+        }
+        if args.ask_control_at == Some(second) {
+            match client.ask_control() {
+                Ok(_) => println!("asked for control"),
+                Err(e) => println!("ask failed: {e:#}"),
+            }
+        }
         for &((w, h), _) in args.resize.iter().filter(|&&(_, at)| at == second) {
             match client.resize_display(w, h) {
                 Ok(info) => println!("resized: {}x{}@{}", info.width, info.height, info.fps),

@@ -662,6 +662,14 @@ impl StreamView {
         if !allowed { self.pointer_lock.borrow_mut().take(); }
     }
 
+    /// A watched stream went on at another size (DESK-6).
+    pub fn set_stream_size(&self, size: (u32, u32)) {
+        if size.0 > 0 && size != self.stream_size.get() {
+            self.stream_size.set(size);
+            self.asked_size.set(size);
+        }
+    }
+
     pub fn set_input_enabled(&self, on: bool) {
         if !on { self.release_all_keys(); }
         self.input_enabled.set(on);

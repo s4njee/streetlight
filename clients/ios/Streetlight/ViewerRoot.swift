@@ -24,6 +24,7 @@ struct ViewerRoot: View {
     @State private var clipboard = false
     @State private var chat = false
     @State private var files = false
+    @State private var viewers = false
     @State private var launcher = false
     @State private var fullscreen = false
     @State private var details = false
@@ -76,7 +77,7 @@ struct ViewerRoot: View {
             model.reload()
         }
         .onChange(of: model.phase) { _, phase in
-            if phase != .viewing { fullscreen = false; clipboard = false; chat = false; files = false; zoom = ViewerZoomRequest(mode: .fit) }
+            if phase != .viewing { fullscreen = false; clipboard = false; chat = false; files = false; viewers = false; zoom = ViewerZoomRequest(mode: .fit) }
             if phase == .hosts { details = false }
             updateBrowser()
         }
@@ -100,6 +101,18 @@ struct ViewerRoot: View {
         .sheet(isPresented: $clipboard, onDismiss: { model.closeClipboard() }) { clipboardSheet }
         .sheet(isPresented: $chat) { ViewerChatSheet(model: model, dismiss: { chat = false }) }
         .sheet(isPresented: $files) { ViewerFilesSheet(model: model, files: model.files, dismiss: { files = false }) }
+        .sheet(isPresented: $viewers) {
+            NavigationStack {
+                ScrollView {
+                    if let room = model.room {
+                        ViewersList(room: room, message: model.roomMessage, answer: { model.answer($0, allow: $1) },
+                                    give: { model.giveControl($0) }, askControl: { model.askControl() })
+                            .padding(20)
+                    }
+                }
+                .toolbar { Button("Done") { viewers = false } }
+            }
+        }
     }
 
     private var directory: some View {
@@ -289,6 +302,17 @@ struct ViewerRoot: View {
                             // A file or folder dropped here from another app goes to the desktop (DESK-4).
                             .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
+                    if model.phase == .viewing, let room = model.room, room.inControl, !room.asking.isEmpty {
+                        // Someone asks the viewer in control: answer here without opening the list.
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(room.asking) { ask in ViewerAskRow(ask: ask) { model.answer($0, allow: $1) } }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: 460)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .padding(.top, 12)
+                    }
                     if model.phase != .viewing {
                         stage
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -341,6 +365,15 @@ struct ViewerRoot: View {
                     .accessibilityIdentifier("audioToggle")
                 }
                 auxiliaryActions
+                if model.room != nil {
+                    Button("Viewers", systemImage: (model.room?.viewers.count ?? 0) > 1 ? "person.2.fill" : "person.2") {
+                        model.pauseControl()
+                        viewers = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+                    .accessibilityIdentifier("viewers")
+                }
                 Button("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right") {
                     model.pauseControl()
                     fullscreen = true
@@ -473,6 +506,17 @@ struct ViewerRoot: View {
                     ProgressView("Waiting for desktop approval").font(.footnote)
                 } else if model.phase == .reconnecting {
                     ProgressView("Reconnecting to the verified desktop")
+                } else if model.phase == .busy {
+                    // Another viewer has the desktop (DESK-6).
+                    Image(systemName: "person.2").font(.largeTitle).foregroundStyle(Palette.amber)
+                    Text("Someone is using this desktop").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Text("You can ask them to let you watch: they're asked on their screen, and can later hand you control.")
+                        .foregroundStyle(Palette.muted)
+                    Button("Ask to watch") { model.askToWatch() }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("askToWatch")
+                } else if model.phase == .asking {
+                    ProgressView("Waiting for the viewer in control to answer")
                 } else {
                     ProgressView(model.phase == .connecting ? "Connecting to desktop" : "Starting video")
                 }

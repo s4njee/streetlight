@@ -26,7 +26,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 4;
+const ABI_VERSION: jint = 5;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -112,6 +112,33 @@ impl Session {
     }
 
     fn start(&self, request: StreamRequest, target: Option<DisplayTarget>) -> Result<Value> {
+        self.begin(|client, sink| client.start_display(request, target, sink))
+    }
+
+    /// Asks the viewer in control to let this one watch (DESK-6); blocks until it answers.
+    fn watch(&self, request: StreamRequest, full_chroma: bool) -> Result<Value> {
+        self.begin(|client, sink| client.watch(request, full_chroma, sink))
+    }
+
+    /// The room, and the stream's size now: a watched stream can go on at another size, under a
+    /// new epoch, without a call.
+    fn viewers(&self, generation: i64) -> Result<Value> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed, "session closed");
+        let client = state.peer.clone().context("not connected")?;
+        if state.running && state.generation == generation && client.session_epoch() != 0 {
+            state.session_epoch = client.session_epoch();
+        }
+        let (width, height) = client.stream_size();
+        Ok(json!({ "room": client.viewers(), "width": width, "height": height, "permissions": client.permissions() }))
+    }
+
+    fn room(&self, act: impl FnOnce(&Client) -> Result<streetlight_client_core::ViewerRoom>) -> Result<Value> {
+        let client = self.peer()?;
+        Ok(serde_json::to_value(act(&client)?)?)
+    }
+
+    fn begin(&self, run: impl FnOnce(&Client, AndroidSink) -> Result<StreamInfo>) -> Result<Value> {
         let _op = self.operations.lock().unwrap();
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let client = {
@@ -132,7 +159,7 @@ impl Session {
             keyframes: client.keyframe_requester(),
             generation,
         };
-        let result = client.start_display(request, target, sink);
+        let result = run(&client, sink);
         let mut state = self.state.lock().unwrap();
         ensure!(
             !state.closed && state.generation == generation,
@@ -514,6 +541,50 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_resize(
         let size = |n: jint| u32::try_from(n).context("invalid size");
         output(env, lookup(handle)?.resize(generation, size(width)?, size(height)?)?)
     })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_watch(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    request: JString,
+    full_chroma: jboolean,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let request = serde_json::from_str(&string(env, &request)?).context("invalid stream request")?;
+        output(env, lookup(handle)?.watch(request, full_chroma != 0)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_viewers(env: JNIEnv, _: JObject, handle: jlong, generation: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.viewers(generation)?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_followViewers(env: JNIEnv, _: JObject, handle: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(Client::follow_viewers)?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_askControl(env: JNIEnv, _: JObject, handle: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(Client::ask_control)?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_answerViewer(
+    env: JNIEnv, _: JObject, handle: jlong, id: jlong, allow: jboolean,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let value = lookup(handle)?.room(|client| client.answer_viewer(id as u64, allow != 0))?;
+        output(env, value)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_giveControl(env: JNIEnv, _: JObject, handle: jlong, id: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(|client| client.give_control(id as u64))?; output(env, value) })
 }
 
 #[unsafe(no_mangle)]

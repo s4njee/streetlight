@@ -110,7 +110,8 @@ private const val FILE_TRANSFER = 4
 private const val FULL_CHROMA = 8
 
 internal class ViewerModel(app: Application) : AndroidViewModel(app) {
-    enum class Phase { Idle, Connecting, Pairing, Starting, ChooseDisplay, Viewing, Reconnecting, Stopping }
+    /** [Busy]: another viewer has the desktop, and this device may ask to watch; [Asking]: it asked (DESK-6) */
+    enum class Phase { Idle, Connecting, Pairing, Starting, ChooseDisplay, Busy, Asking, Viewing, Reconnecting, Stopping }
 
     enum class Quality(val label: String, val kbps: Int) {
         Economy("Economy", 2_500), Balanced("Balanced", 5_000), Sharp("Sharp", 8_000),
@@ -209,6 +210,13 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var hostGame by mutableStateOf<HostGame?>(null)
         private set
     private var appSessions = false
+    /** Others can watch the desktop, and control moves between viewers (DESK-6). */
+    private var multiViewer = false
+    /** Who else is in the stream, and who asks */
+    var room by mutableStateOf<ViewerRoom?>(null)
+        private set
+    var roomMessage by mutableStateOf<String?>(null)
+        private set
     /** The host can give the desktop a monitor of its own that turns with this screen (DESK-2). */
     private var resizableMonitor = false
     val canChooseOwnMonitor get() = resizableMonitor
@@ -378,6 +386,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             extensions.optInt(it) == ChatUpdate.CAPABILITY
         }
         filesSupported = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FILE_TRANSFER }
+        multiViewer = capabilities.hasExtension(ViewerRoom.CAPABILITY)
         val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
         // Sharp text needs the host's 4:4:4 encoder, and H.264 to fall back to.
         val fullChroma = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FULL_CHROMA }
@@ -469,6 +478,11 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 throw cancel
             } catch (failure: Exception) {
                 val message = failure.message.orEmpty()
+                if (message.contains("host busy") && multiViewer && app == null) {
+                    // Another viewer has the desktop: this device can ask it to let it watch.
+                    phase = Phase.Busy
+                    return
+                }
                 // Avoid retrying approval, permission, connection, or capture errors as codec failures.
                 if (index == plans.lastIndex || listOf("no shared codec", "encoder", "unsupported video format")
                         .none { message.contains(it, ignoreCase = true) }) throw failure
@@ -507,9 +521,110 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             updateSound()
             watch(peer)
             loadApps(peer)
+            // Others can ask this device to watch only while it follows the room.
+            if (multiViewer) roomAction(peer) { it.followViewers() }
             return
         }
         throw lastFailure ?: IllegalStateException("No supported video settings for this computer.")
+    }
+
+    /** Asks the viewer in control to let this device watch (DESK-6). */
+    fun askToWatch() {
+        val peer = session ?: return
+        if (phase != Phase.Busy) return
+        val plan = VideoProfile.candidates(sharedVideo, videoMode, preferred).firstOrNull() ?: return
+        phase = Phase.Asking
+        requestedAt = SystemClock.elapsedRealtime()
+        work = viewModelScope.launch {
+            try {
+                val result = peer.watch(plan.request(quality.kbps), fullChroma = localVideo.any { it.codec == VideoCodec.SHARP })
+                if (session !== peer) return@launch
+                val info = VideoSpec(result)
+                activeVideo = localVideo.firstOrNull { it.codec == info.codec && it.mode == videoMode } ?: plan
+                recoveryVideo = emptyList()
+                videoNotice = null
+                hadPicture = false
+                liveDelivery = null
+                stream = info
+                clipboardStatus = null
+                viewportSpec = info
+                files.streamStarted(peer, info.generation, hostFingerprint.orEmpty(),
+                    send = filesSupported && info.fileReceive, receive = filesSupported && info.fileSend)
+                surfaceMissingSince = SystemClock.elapsedRealtime()
+                selectedDisplay = null
+                runningApp = null
+                directTouch = false
+                error = null
+                metrics = VideoMetrics()
+                phase = Phase.Viewing
+                updateSound()
+                watch(peer)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) finish(reason(failure), graceful = false)
+            }
+        }
+    }
+
+    fun answerViewer(ask: ViewerRoom.Ask, allow: Boolean) { session?.let { peer -> roomAction(peer) { it.answerViewer(ask.id, allow) } } }
+    fun giveControl(viewer: ViewerRoom.Viewer) { session?.let { peer -> roomAction(peer) { it.giveControl(viewer.id) } } }
+    fun askControl() { session?.let { peer -> roomAction(peer) { it.askControl() } } }
+
+    private fun roomAction(peer: NativeSession, act: suspend (NativeSession) -> ViewerRoom) {
+        viewModelScope.launch {
+            try {
+                val now = act(peer)
+                if (session === peer) noteRoom(now)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) roomMessage = failure.message
+            }
+        }
+    }
+
+    private fun noteRoom(now: ViewerRoom) {
+        // Control went to another viewer: this device's input stops.
+        if (room?.inControl == true && !now.inControl) pauseControl()
+        room = now
+        roomMessage = null
+    }
+
+    /**
+     * The room, and the stream this device watches: control and permissions move with a handoff,
+     * and the stream can go on at another size under new keys.
+     */
+    private suspend fun followRoom(peer: NativeSession) {
+        val old = stream ?: return
+        val now = peer.viewers(old.generation)
+        if (session !== peer || stream !== old) return
+        val seen = ViewerRoom.parse(now.optJSONObject("room") ?: return)
+        if (seen != room) noteRoom(seen)
+        val permissions = now.optJSONObject("permissions")
+        val width = now.optInt("width")
+        val height = now.optInt("height")
+        val next = old.copy(
+            width = if (width > 0 && !seen.inControl) width else old.width,
+            height = if (height > 0 && !seen.inControl) height else old.height,
+            control = permissions?.optBoolean("control") ?: old.control,
+            clipboardRead = permissions?.optBoolean("clipboard_read") ?: old.clipboardRead,
+            clipboardWrite = permissions?.optBoolean("clipboard_write") ?: old.clipboardWrite,
+            chat = permissions?.optBoolean("chat") ?: old.chat,
+            fileReceive = permissions?.optBoolean("file_receive") ?: old.fileReceive,
+            fileSend = permissions?.optBoolean("file_send") ?: old.fileSend,
+        )
+        if (next == old) return
+        if (!next.control) pauseControl()
+        stream = next
+        if (next.width != old.width || next.height != old.height) {
+            // A fresh decoder at the new size, from the next keyframe
+            playback.detach()
+            attachedGeneration = 0
+            viewportSpec = next
+            attachIfReady()
+            try { peer.refresh(next.generation) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) {}
+        }
     }
 
     fun chooseVideoMode(mode: VideoMode) {
@@ -711,6 +826,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                     if (session !== peer) break
                     if (phase == Phase.Viewing) {
                         liveDelivery = stats.optJSONObject("stats")?.let(DeliveryStats::parse)
+                        if (multiViewer && stats.isNull("stop_reason")) followRoom(peer)
                     }
                     if (!stats.isNull("stop_reason")) {
                         if (session === peer) {
@@ -938,6 +1054,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         muted = true
         val oldStream = stream
         stream = null
+        room = null
+        roomMessage = null
         surface = null
         viewportSpec = null
         liveDelivery = null

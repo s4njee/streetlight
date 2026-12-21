@@ -48,7 +48,7 @@ code. This repository's tests don't exercise them yet.
 
 1. **Fix and connect what exists:** NOW-1 to NOW-6.
 2. **Make it good for games:** GAME-1 to GAME-5.
-3. **Make it a daily remote desktop:** DESK-1 to DESK-5.
+3. **Make it a daily remote desktop:** DESK-1 to DESK-6.
 4. **Make it installable by someone else:** SHIP-1 to SHIP-4.
 5. **Reach more places:** the Windows viewer, NVIDIA and Intel hosts, then access from outside the LAN.
 
@@ -226,8 +226,16 @@ host's encoder costs about 12 ms of CPU per 1080p frame, so a stream gets at mos
 Android are built but not tried with a host; frame rates on an idle machine; shrinking a window
 doesn't raise a capped frame rate again until the next stream.
 
-**DESK-6 · More than one viewer (L).** The host refuses a second viewer. Allow one person in
-control and others watching, with handoff. Same as DT-801.
+**DESK-6 · More than one viewer (L). Done 2026-12-21.** A viewer that finds a KDE host busy asks
+to watch, and the viewer in control allows or refuses; up to three watch at once. A watcher asks
+for control and the viewer in control agrees, or gives it away. When it leaves, the stream goes
+on with the first watcher whose device may control. The host encodes once and seals each
+viewer's packets under its own key; a resize carries the watchers along. Every viewer, and the
+browser's, does it (JNI ABI 5). `scripts/multi-viewer.sh` checks two Linux viewers live. *Left:* the Mac,
+iPad and Android are built but not tried with a host; the bitrate follows only the viewer in
+control's network, and the host sends to each viewer in turn; a monitor kept after a dropout
+(DESK-1) stays keyed to the first viewer; chat shows every viewer as "Viewer"; the old
+controller's controllers stay plugged in after a handoff.
 
 **DESK-7 · Multiple monitors in separate windows (L).** Virtual monitors that match the
 viewer's own arrangement. The layout message exists; KDE needs several streams at once.

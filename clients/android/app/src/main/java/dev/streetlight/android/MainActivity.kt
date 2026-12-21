@@ -271,6 +271,17 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                             }
                             TextButton(onClick = model::refreshDisplayChoices) { Text("Refresh displays") }
                         }
+                        ViewerModel.Phase.Busy -> {
+                            Text("Someone is using ${model.hostName ?: "this computer"}", style = MaterialTheme.typography.headlineSmall)
+                            Text("Another viewer has this desktop now. You can ask them to let you watch: they're asked on " +
+                                "their screen, and can later hand you control.", color = Muted)
+                            Button(onClick = model::askToWatch) { Text("Ask to watch") }
+                        }
+                        ViewerModel.Phase.Asking -> {
+                            Text("Asking to watch", style = MaterialTheme.typography.headlineSmall)
+                            Text("Waiting for the viewer in control of ${model.hostName ?: "the host"} to answer. They have a minute.",
+                                color = Muted)
+                        }
                         ViewerModel.Phase.Connecting, ViewerModel.Phase.Starting, ViewerModel.Phase.Reconnecting,
                         ViewerModel.Phase.Stopping, ViewerModel.Phase.Viewing -> {
                             Text(when (phase) {
@@ -427,6 +438,37 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     }
 }
 
+/** Who is in the stream, and what this device can do there (DESK-6) */
+@Composable private fun ViewersDialog(model: ViewerModel, room: ViewerRoom, close: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("Viewers") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            room.asking.forEach { ask ->
+                Text(if (ask.control) "${ask.name} asks for control" else "${ask.name} asks to watch")
+                Row {
+                    TextButton(onClick = { model.answerViewer(ask, true) }) { Text("Allow") }
+                    TextButton(onClick = { model.answerViewer(ask, false) }) { Text("Refuse") }
+                }
+            }
+            room.viewers.forEach { viewer ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(viewer.name + if (viewer.you) " (you)" else "")
+                        Text(if (viewer.control) "in control" else "watching", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (room.inControl && !viewer.control) TextButton(onClick = { model.giveControl(viewer) }) { Text("Give control") }
+                }
+            }
+            if (!room.inControl) {
+                if (room.waiting) Text("You asked for control: waiting for an answer.", color = Muted)
+                else Button(onClick = model::askControl) { Text("Ask for control") }
+            } else if (room.viewers.size < 2) {
+                Text("Nobody else is watching. Others who ask show up here.", color = Muted)
+            }
+            model.roomMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Done") } })
+}
+
 @Composable private fun SessionStrip(model: ViewerModel, viewport: RemoteViewport?, report: () -> Unit,
                                      fullscreen: Boolean, toggleFullscreen: () -> Unit) {
     val info = model.stream
@@ -436,7 +478,17 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     var options by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     var launcher by remember { mutableStateOf(false) }
+    var viewers by remember { mutableStateOf(false) }
     if (launcher) AppLauncher(model) { launcher = false }
+    val room = model.room
+    if (viewers && room != null) ViewersDialog(model, room) { viewers = false }
+    // Someone asks the viewer in control: answer without opening the list.
+    val ask = room?.takeIf { it.inControl }?.asking?.firstOrNull()
+    if (ask != null && !viewers) AlertDialog(onDismissRequest = {},
+        title = { Text(if (ask.control) "${ask.name} asks for control" else "${ask.name} asks to watch") },
+        text = { Text(if (ask.control) "They'd use the keyboard and mouse, and you'd watch." else "They'd see this desktop, and hear it if allowed.") },
+        confirmButton = { TextButton(onClick = { model.answerViewer(ask, true) }) { Text("Allow") } },
+        dismissButton = { TextButton(onClick = { model.answerViewer(ask, false) }) { Text("Refuse") } })
     HorizontalDivider(color = Rule)
     Surface(color = Chrome) {
         Column {
@@ -453,6 +505,11 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             }
             if (model.apps.isNotEmpty()) {
                 TextButton(onClick = { model.pauseControl(); launcher = true }) { Text("Apps") }
+            }
+            if (room != null) {
+                TextButton(onClick = { model.pauseControl(); viewers = true }) {
+                    Text(if (room.viewers.size > 1) "Viewers · ${room.viewers.size}" else "Viewers")
+                }
             }
             Box {
                 TextButton(onClick = { model.pauseControl(); options = true }) { Text("Picture") }

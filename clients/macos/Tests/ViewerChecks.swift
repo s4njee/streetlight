@@ -529,6 +529,7 @@ struct ViewerChecks {
         }
         precondition(DesktopKeys.evdev[0] == 30 && DesktopKeys.evdev[123] == 105 && DesktopKeys.evdev[62] == 97)
         sharpTextChecks()
+        roomChecks()
         var wheel = DesktopScroll()
         precondition(wheel.add(x: -1, y: 1, precise: false) == (-120, 120))
         precondition(wheel.add(x: 0, y: 0.075, precise: true) == (0, 0))
@@ -660,6 +661,16 @@ struct ViewerChecks {
         precondition(FileJobFailure.describe("") == "The transfer did not complete.")
         precondition(FileJobFailure.describe("desktop session changed") == "desktop session changed", "unknown text as it is")
         print("File checks passed: the host's offer for the panel, and failures in words.")
+    }
+
+    /// DESK-6: a room as the host sends it, and the asks the viewer in control hasn't seen.
+    private static func roomChecks() {
+        let json = #"{"viewers":[{"id":1,"name":"Desk","control":true,"you":true},{"id":4,"name":"iPad","control":false,"you":false}],"asking":[{"id":7,"name":"Phone","control":false}],"waiting":false}"#
+        guard let room = try? JSONDecoder().decode(ViewerRoom.self, from: Data(json.utf8)) else { preconditionFailure("room") }
+        precondition(room.inControl && room.controller?.name == "Desk" && room.viewers.count == 2)
+        precondition(room.newAsks(since: nil).map(\.id) == [7] && room.newAsks(since: room).isEmpty)
+        precondition(DesktopCapabilities(codecs: [], mirror: false, virtual_display: false, keyboard_mouse: false, audio: false, extensions: [24]).multiViewer)
+        print("Viewer checks passed: the room decodes, and asks show once.")
     }
 
     private static func resizeChecks() {

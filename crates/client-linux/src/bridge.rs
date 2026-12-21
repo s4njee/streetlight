@@ -29,6 +29,11 @@ struct Ui {
     starting: bool,
     start_generation: u64,
     connect_generation: u64,
+    /// The stream was started without input
+    view_only: bool,
+    /// The room as the page last heard it, and the asks it was shown (DESK-6)
+    room: Option<core::ViewerRoom>,
+    control: bool,
 }
 
 thread_local! {
@@ -89,7 +94,8 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
         true
     });
     view.root.add_controller(drop);
-    UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0 }));
+    UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0,
+        view_only: false, room: None, control: false }));
 
     window.connect_close_request(|_| {
         end_stream(None);
@@ -108,8 +114,39 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
         if let Some(r) = reason {
             end_stream(Some(r));
         }
+        follow_room();
         glib::ControlFlow::Continue
     });
+}
+
+/// Tells the page who is in the stream as that changes, opens the panel when someone asks the
+/// viewer in control, and lets this viewer type only while it has control (DESK-6).
+fn follow_room() {
+    let changed = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let u = u.as_mut()?;
+        u.session.as_ref()?;
+        let client = u.client.clone()?;
+        u.view.set_stream_size(client.stream_size());
+        let control = client.permissions().is_some_and(|p| p.control);
+        if control != u.control {
+            u.control = control;
+            u.view.set_input_enabled(control && !u.view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        let room = client.viewers()?;
+        if u.room.as_ref() == Some(&room) { return None; }
+        let seen = u.room.as_ref().map(|old| old.asking.iter().map(|a| a.id).collect::<Vec<_>>()).unwrap_or_default();
+        let asked = room.in_control() && room.asking.iter().any(|a| !seen.contains(&a.id));
+        u.room = Some(room.clone());
+        Some((room, asked, client))
+    });
+    let Some((room, asked, client)) = changed else { return };
+    if asked && !UI.with(|u| u.borrow().as_ref().is_some_and(|u| u.webview.is_visible())) { open_panel(); }
+    event("viewers", room_json(&room, &client));
+}
+
+fn room_json(room: &core::ViewerRoom, client: &Client) -> Value {
+    json!({ "room": room, "permissions": client.permissions() })
 }
 
 /// Release transport runtimes before Rust destroys the main thread's Tokio TLS.
@@ -183,6 +220,8 @@ fn panel_features(client: &Client) -> Value {
         "files_send": client.supports_file_transfer() && p.is_some_and(|p| p.file_receive),
         "files_receive": client.supports_file_transfer() && p.is_some_and(|p| p.file_send),
         "file": crate::files::status(),
+        // Who else watches, and who asks (DESK-6)
+        "viewers": client.viewers().map(|room| room_json(&room, client)),
     })
 }
 
@@ -317,8 +356,23 @@ fn handle(msg: Value) {
                     Err(e) => return resolve(id, Err(format!("bad display target: {e}"))),
                 }
             };
-            start_stream(id, args["app"].as_str().map(String::from), target, args["view_only"].as_bool().unwrap_or(false));
+            start_stream(id, args["app"].as_str().map(String::from), target, args["view_only"].as_bool().unwrap_or(false), false);
         },
+        // Ask the viewer in control to let this one watch (DESK-6).
+        "watch" => start_stream(id, None, None, true, true),
+        "askControl" | "answerViewer" | "giveControl" => {
+            let Some(client) = client() else { return resolve(id, Err("not connected".into())) };
+            let viewer = args["id"].as_u64().unwrap_or(0);
+            let allow = args["allow"].as_bool().unwrap_or(false);
+            background(id, move || {
+                let room = match cmd.as_str() {
+                    "askControl" => client.ask_control(),
+                    "answerViewer" => client.answer_viewer(viewer, allow),
+                    _ => client.give_control(viewer),
+                };
+                room.map(|room| room_json(&room, &client)).map_err(err)
+            });
+        }
         "stop" => {
             end_stream(None);
             resolve(id, Ok(Value::Null));
@@ -423,7 +477,7 @@ fn handle(msg: Value) {
     }
 }
 
-fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_core::DisplayTarget>, view_only: bool) {
+fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_core::DisplayTarget>, view_only: bool, watch: bool) {
     let state = UI.with(|u| {
         let mut u = u.borrow_mut();
         let u = u.as_mut().unwrap();
@@ -437,14 +491,14 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
     let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() };
     let app = if target.is_some() { None } else { app };
     let settings = Settings::load();
-    view.set_follow_size(app.is_none() && settings.follows_window(&overrides));
+    view.set_follow_size(!watch && app.is_none() && settings.follows_window(&overrides));
     let req = client.compatible_request(settings.request(app, &overrides, crate::native_mode(&window)), &crate::caps());
     client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
     let (v, mb) = (view.clone(), mailbox.clone());
     let expected = client.clone();
     let relative = !matches!(target, Some(core::DisplayTarget::All));
-    session::start_async(client, req, target, mailbox, move || v.present(&mb), move |result| {
+    let done = move |result: anyhow::Result<Session>| {
         let current = UI.with(|u| {
             let mut u = u.borrow_mut();
             let Some(u) = u.as_mut() else { return false };
@@ -457,7 +511,8 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
                 let color = UI.with(|u| u.borrow().as_ref().unwrap().view.set_stream_color(sess.info.color));
                 if let Err(e) = color { drop(sess); return resolve(id, Err(format!("{e:#}"))); }
                 let resumer = expected.clone();
-                let permitted = !view_only && expected.permissions().is_none_or(|p| p.control);
+                let control = expected.permissions().is_none_or(|p| p.control);
+                let permitted = !view_only && control;
                 let info = json!({ "width": sess.info.width, "height": sess.info.height, "fps": sess.info.fps, "codec": format!("{:?}", sess.info.codec),
                     "permissions": expected.permissions(), "view_only": !permitted });
                 UI.with(|u| {
@@ -468,7 +523,13 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
                     u.view.attach(Some(expected), (sess.info.width, sess.info.height));
                     u.webview.set_visible(false);
                     u.session = Some(sess);
+                    (u.view_only, u.room, u.control) = (view_only && !watch, None, control);
                 });
+                // Others can ask this viewer to watch only while it follows the room.
+                if resumer.supports_viewers() && !watch {
+                    let follower = resumer.clone();
+                    std::thread::spawn(move || { let _ = follower.follow_viewers(); });
+                }
                 // A transfer the last stream's dropout paused goes on (DESK-4).
                 let epoch = resumer.session_epoch();
                 crate::files::resume(resumer, epoch);
@@ -476,7 +537,9 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
             }
             Err(e) => resolve(id, Err(format!("{e:#}"))),
         }
-    });
+    };
+    if watch { session::watch_async(client, req, mailbox, move || v.present(&mb), done); }
+    else { session::start_async(client, req, target, mailbox, move || v.present(&mb), done); }
 }
 
 fn end_stream(reason: Option<String>) {

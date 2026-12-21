@@ -422,6 +422,8 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
         "status": {
             "streaming": format.is_some(),
             "client": s.client,
+            // Viewers watching the stream the client controls (DESK-6)
+            "watchers": s.watchers,
             "client_fingerprint": s.client_fingerprint,
             "permissions": s.access,
             "chat_room": s.chat_room,

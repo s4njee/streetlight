@@ -142,6 +142,22 @@ pub fn start_async(client: Arc<Client>, req: StreamRequest, target: Option<stree
     });
 }
 
+/// Asks the viewer in control to let this one watch (DESK-6). Blocks a worker until it answers;
+/// the answer comes back on the main thread as for `start_async`.
+#[cfg(feature = "webview")]
+pub fn watch_async(client: Arc<Client>, req: StreamRequest, mailbox: Arc<FrameMailbox>, present: impl Fn() + 'static,
+    done: impl FnOnce(Result<Session>) + 'static) {
+    let (sink, owner) = prepare(&client, req.codec, mailbox, present);
+    let done = glib::thread_guard::ThreadGuard::new(done);
+    thread::spawn(move || {
+        let result = client.watch(req, crate::decode::supports_full_chroma(), sink);
+        glib::idle_add_once(move || {
+            let result = result.map(|info| finish(client, info, owner));
+            done.into_inner()(result);
+        });
+    });
+}
+
 /// Who reads a controller. Each keeps its number for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PadOwner {

@@ -17,6 +17,8 @@ struct DesktopCapabilities: Decodable {
     var richClipboard: Bool { extensions.contains(9) }
     /// H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5)
     var fullChroma: Bool { extensions.contains(8) }
+    /// More than one viewer: others can ask to watch, and control moves between them (DESK-6).
+    var multiViewer: Bool { extensions.contains(24) }
     var sessionChat: Bool { extensions.contains(3) }
     var fileTransfer: Bool { extensions.contains(4) }
     var appSessions: Bool { extensions.contains(21) }
@@ -226,6 +228,37 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
             throw ViewerError(Self.take(err) ?? "The host could not resize its monitor.")
         }
         return try Self.decode(StreamInfo.self, info)
+    }
+
+    /// Asks the viewer in control to let this Mac watch, and waits for its answer (up to a
+    /// minute). When the stream goes on under new keys, `configure` runs again on a worker thread.
+    func watch(_ request: StreamRequest, fullChroma: Bool, media: DesktopMedia) throws -> StreamInfo {
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        var err: UnsafeMutablePointer<CChar>?
+        let opaque = Unmanaged.passUnretained(media).toOpaque()
+        guard let info = Self.take(sl_watch(handle, json, fullChroma, configureMedia, receiveVideo, receiveAudio, opaque, &err)) else {
+            throw ViewerError(Self.take(err) ?? "The viewer in control didn't let this Mac watch.")
+        }
+        return try Self.decode(StreamInfo.self, info)
+    }
+
+    private func room(_ call: (UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<CChar>?) throws -> ViewerRoom {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let json = Self.take(call(&err)) else { throw ViewerError(Self.take(err) ?? "The host didn't answer.") }
+        return try Self.decode(ViewerRoom.self, json)
+    }
+    /// Others can ask this Mac to watch only while it follows the room.
+    func followViewers() throws -> ViewerRoom { try room { sl_follow_viewers(handle, $0) } }
+    func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
+    func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
+    func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
+    /// The room as the host last said
+    var viewers: ViewerRoom? { Self.take(sl_viewers_json(handle)).flatMap { try? Self.decode(ViewerRoom.self, $0) } }
+    /// The size of the stream being received, which changes when a watched stream goes on at another
+    var streamSize: (Int, Int) {
+        var width: UInt32 = 0, height: UInt32 = 0
+        sl_stream_size(handle, &width, &height)
+        return (Int(width), Int(height))
     }
 
     func close() { sl_cancel(handle) }

@@ -15,6 +15,7 @@ use streetlight_proto::pair::{self, PairSide};
 use streetlight_proto::transfer;
 use streetlight_proto::video_caps::{VideoProfile, common_sdr};
 use streetlight_proto::control::VIDEO_CAPABILITIES;
+use streetlight_proto::control::{MULTI_VIEWER, ViewerRoom};
 use tokio::sync::{Semaphore, oneshot, watch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,7 +215,42 @@ pub trait Host: Send + Sync + Sized + 'static {
     }
     fn feedback(&self, owner: u64, feedback: Feedback);
     fn spawn_platform_tasks(self: Arc<Self>, connection: quinn::Connection, owner: u64);
+
+    /// DESK-6: send connection `owner` the room as it changes.
+    fn follow_viewers(&self, _owner: u64) {}
+    /// The room as connection `owner` sees it.
+    fn viewer_room(&self, _owner: u64) -> ViewerRoom { ViewerRoom::default() }
+    /// The stream connection `owner` views, under its own keys.
+    fn viewer_stream(&self, _owner: u64) -> Option<StreamInfo> { None }
+    /// Asks the viewer in control to let `ask.owner` watch. The answer comes on the receiver.
+    fn ask_to_watch(&self, _ask: WatchAsk) -> Result<oneshot::Receiver<WatchAnswer>> {
+        bail!("this host takes one viewer at a time")
+    }
+    /// Stops asking, unanswered.
+    fn withdraw(&self, _owner: u64) {}
+    /// A watcher asks the viewer in control for control.
+    fn ask_control(&self, _owner: u64) -> Result<()> { bail!("this host takes one viewer at a time") }
+    /// The viewer in control allows or refuses an ask.
+    fn answer_viewer(&self, _owner: u64, _asker: u64, _allow: bool) -> Result<()> { bail!("this host takes one viewer at a time") }
+    /// The viewer in control gives control to a watcher.
+    fn give_control(&self, _owner: u64, _to: u64) -> Result<()> { bail!("this host takes one viewer at a time") }
 }
+
+/// A viewer asking to watch the stream another controls (DESK-6).
+pub struct WatchAsk {
+    pub owner: u64,
+    pub client: String,
+    pub fingerprint: String,
+    pub peer: std::net::SocketAddr,
+    pub caps: ClientCaps,
+    pub full_chroma: bool,
+    pub request: StreamRequest,
+    /// What this connection may have, as for a stream of its own
+    pub access: Permissions,
+}
+
+/// The stream under the watcher's own keys and what it may do, or why not.
+pub type WatchAnswer = std::result::Result<(StreamInfo, Permissions), String>;
 
 pub fn bind(identity: &Identity, port: u16) -> Result<quinn::Endpoint> {
     let cfg = net::desktop_server_config(identity)?;
@@ -277,6 +313,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut wake_relay = false;
     let mut curtain = false;
     let mut input_only = false;
+    let mut multi_viewer = false;
     if desktop {
         let s = state.clone();
         let capabilities = tokio::task::spawn_blocking(move || s.capabilities()).await?;
@@ -294,6 +331,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         wake_relay = capabilities.extensions.contains(&streetlight_proto::control::WAKE_RELAY);
         curtain = capabilities.extensions.contains(&streetlight_proto::control::CURTAIN);
         input_only = capabilities.extensions.contains(&streetlight_proto::control::INPUT_ONLY);
+        multi_viewer = capabilities.extensions.contains(&MULTI_VIEWER);
         if capabilities.extensions.contains(&VIDEO_CAPABILITIES) {
             encoder_profiles = state.hardware_video_profiles();
         }
@@ -303,6 +341,21 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut tasks_started = false;
     let mut last_access = None;
     let mut decoder_profiles = Vec::new();
+    // Messages are read on their own task, so the loop can also tell a viewer that follows the
+    // room what changes in it (DESK-6).
+    let (inbox_tx, mut inbox) = tokio::sync::mpsc::channel::<Result<Option<ClientMsg>>>(8);
+    let _reader = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let msg = net::recv_msg::<ClientMsg>(&mut rx).await;
+            let more = matches!(msg, Ok(Some(_)));
+            if inbox_tx.send(msg).await.is_err() || !more { break; }
+        }
+    }));
+    let mut changes = state.pairing().subscribe();
+    let mut following = false;
+    let (mut sent_room, mut sent_stream): (Option<ViewerRoom>, Option<[u8; 16]>) = (None, None);
+    let offer = move |p: Permissions, guest: bool, guest_chat: bool| p.supported().with_clipboard(p, clipboard && !guest)
+        .with_chat(p, chat && (!guest || guest_chat)).with_files(p, files && !guest);
     loop {
         if paired && !tasks_started {
             tasks_started = true;
@@ -323,7 +376,35 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 }
             });
         }
-        let Some(msg) = net::recv_msg::<ClientMsg>(&mut rx).await? else { return Ok(()) };
+        let msg = tokio::select! {
+            msg = inbox.recv() => msg,
+            Ok(()) = changes.changed(), if following => {
+                // The stream under new keys, or its end; what this viewer may do; the room.
+                match (state.viewer_stream(id), sent_stream) {
+                    (Some(info), sent) if sent != Some(info.token) => {
+                        sent_stream = Some(info.token);
+                        net::send_msg(&mut tx, &HostMsg::StreamStarted(info)).await?;
+                    }
+                    (None, Some(_)) => {
+                        (sent_stream, last_access) = (None, None);
+                        net::send_msg(&mut tx, &HostMsg::StreamStopped { reason: "the stream ended".into() }).await?;
+                    }
+                    _ => {}
+                }
+                if let Some(granted) = state.active_access(id).map(|p| offer(p, guest, guest_chat))
+                    && last_access.is_some() && last_access != Some(granted) {
+                    last_access = Some(granted);
+                    net::send_msg(&mut tx, &HostMsg::SessionAccess(granted)).await?;
+                }
+                let room = state.viewer_room(id);
+                if sent_room.as_ref() != Some(&room) {
+                    sent_room = Some(room.clone());
+                    net::send_msg(&mut tx, &HostMsg::Viewers(room)).await?;
+                }
+                continue;
+            }
+        };
+        let Some(msg) = msg.transpose()?.flatten() else { return Ok(()) };
         if paired && !guest && !state.is_trusted(&fingerprint) {
             conn.close(0u32.into(), b"access revoked");
             return Ok(());
@@ -331,8 +412,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         let response = match msg {
             ClientMsg::Ping { client_us } => {
                 if desktop && last_access.is_some() && let Some(granted) = state.active_access(id) {
-                    let granted = granted.supported().with_clipboard(granted, clipboard && !guest)
-                        .with_chat(granted, chat && (!guest || guest_chat)).with_files(granted, files && !guest);
+                    let granted = offer(granted, guest, guest_chat);
                     if last_access != Some(granted) {
                         last_access = Some(granted);
                         net::send_msg(&mut tx, &HostMsg::SessionAccess(granted)).await?;
@@ -343,7 +423,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             ClientMsg::PairStart { .. } | ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::StartCurtain(..) | ClientMsg::StartInputOnly | ClientMsg::ListDisplays if !state.sharing_allowed() => HostMsg::Error("sharing is paused on the host".into()),
             ClientMsg::PairStart { client_name, spake } if !paired => {
                 let prompt = PairPrompt { owner: id, client_name, fingerprint: fingerprint.clone() };
-                if let Some(grant) = pair_client(&*state, &conn, &mut tx, &mut rx, prompt, &certificate, &spake).await? {
+                if let Some(grant) = pair_client(&*state, &conn, &mut tx, &mut inbox, prompt, &certificate, &spake).await? {
                     paired = true;
                     guest = !grant.remember;
                     guest_chat = chat && grant.guest_chat;
@@ -455,6 +535,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                             last_access = Some(granted);
                             net::send_msg(&mut tx, &HostMsg::SessionAccess(granted)).await?;
                         }
+                        sent_stream = Some(info.token);
                         HostMsg::StreamStarted(info)
                     }
                     Err(e) => { tracing::warn!("stream start: {e:#}"); HostMsg::Error(format!("{e:#}")) }
@@ -477,7 +558,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             ClientMsg::Stop => {
                 let s = state.clone();
                 tokio::task::spawn_blocking(move || s.stop(id)).await?;
-                last_access = None;
+                (last_access, sent_stream) = (None, None);
                 HostMsg::StreamStopped { reason: "client request".into() }
             }
             ClientMsg::RequestIdr => { state.request_idr(id); continue; }
@@ -493,14 +574,81 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             ClientMsg::ResizePlayVideo { epoch, width, height } => {
                 let (state, peer) = (state.clone(), conn.remote_address());
                 match tokio::task::spawn_blocking(move || state.resize_play_video(id, epoch, width, height, peer)).await? {
-                    Ok(info) => HostMsg::StreamStarted(info),
+                    Ok(info) => { sent_stream = Some(info.token); HostMsg::StreamStarted(info) }
                     Err(error) => HostMsg::Error(format!("{error:#}")),
                 }
             }
             ClientMsg::ResizeDisplay { epoch, width, height } => {
                 let (state, peer) = (state.clone(), conn.remote_address());
                 match tokio::task::spawn_blocking(move || state.resize_display(id, epoch, width, height, peer)).await? {
-                    Ok(info) => HostMsg::StreamStarted(info),
+                    Ok(info) => { sent_stream = Some(info.token); HostMsg::StreamStarted(info) }
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                }
+            }
+            ClientMsg::FollowViewers | ClientMsg::Watch { .. } | ClientMsg::AskControl | ClientMsg::AnswerViewer { .. }
+                | ClientMsg::GiveControl { .. } if !multi_viewer => HostMsg::Error("this host takes one viewer at a time".into()),
+            ClientMsg::FollowViewers => {
+                following = true;
+                state.follow_viewers(id);
+                let room = state.viewer_room(id);
+                sent_room = Some(room.clone());
+                HostMsg::Viewers(room)
+            }
+            ClientMsg::Watch { request, full_chroma } => {
+                following = true;
+                state.follow_viewers(id);
+                let access = if guest { Permissions { chat: guest_chat, ..Permissions::basic(true, false, false) } } else {
+                    state.device_permissions(&fingerprint).unwrap_or_default().supported()
+                };
+                let access = offer(access, guest, guest_chat);
+                if !access.view {
+                    net::send_msg(&mut tx, &HostMsg::Error("this device is not allowed to view the desktop".into())).await?;
+                    continue;
+                }
+                let ask = WatchAsk { owner: id, client: name.clone(), fingerprint: fingerprint.clone(), peer: conn.remote_address(),
+                    caps: caps.clone(), full_chroma: full_chroma && h264_444, request, access };
+                match state.ask_to_watch(ask) {
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                    Ok(mut answer) => {
+                        // The viewer in control has a minute to answer.
+                        let answered = tokio::select! {
+                            answered = tokio::time::timeout(Duration::from_secs(60), &mut answer) => answered,
+                            _ = conn.closed() => return Ok(()),
+                        };
+                        let answered = match answered {
+                            Ok(answered) => answered.unwrap_or_else(|_| Err("the stream ended".into())),
+                            Err(_) => {
+                                state.withdraw(id);
+                                answer.try_recv().unwrap_or_else(|_| Err("the viewer in control didn't answer".into()))
+                            }
+                        };
+                        match answered {
+                            Ok((info, granted)) => {
+                                let granted = offer(granted, guest, guest_chat);
+                                last_access = Some(granted);
+                                sent_stream = Some(info.token);
+                                net::send_msg(&mut tx, &HostMsg::SessionAccess(granted)).await?;
+                                HostMsg::StreamStarted(info)
+                            }
+                            Err(reason) => HostMsg::Error(reason),
+                        }
+                    }
+                }
+            }
+            ClientMsg::AskControl | ClientMsg::AnswerViewer { .. } | ClientMsg::GiveControl { .. } => {
+                let s = state.clone();
+                let done = tokio::task::spawn_blocking(move || match msg {
+                    ClientMsg::AskControl => s.ask_control(id),
+                    ClientMsg::AnswerViewer { id: asker, allow } => s.answer_viewer(id, asker, allow),
+                    ClientMsg::GiveControl { id: to } => s.give_control(id, to),
+                    _ => unreachable!(),
+                }).await?;
+                match done {
+                    Ok(()) => {
+                        let room = state.viewer_room(id);
+                        sent_room = Some(room.clone());
+                        HostMsg::Viewers(room)
+                    }
                     Err(error) => HostMsg::Error(format!("{error:#}")),
                 }
             }
@@ -510,6 +658,13 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     }
 }
 
+
+/// Ends a task when its owner goes.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { self.0.abort(); }
+}
 
 #[derive(Clone, Copy)]
 struct AuxAccess { clipboard: bool, chat: bool, guest_chat: bool, files: bool, rich_clipboard: bool }
@@ -629,7 +784,7 @@ async fn send_aux<T: Serialize>(tx: &mut quinn::SendStream, reply: &T) {
 }
 
 async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quinn::SendStream,
-    rx: &mut quinn::RecvStream, prompt: PairPrompt, certificate: &[u8], spake: &[u8]) -> Result<Option<PairGrant>> {
+    inbox: &mut tokio::sync::mpsc::Receiver<Result<Option<ClientMsg>>>, prompt: PairPrompt, certificate: &[u8], spake: &[u8]) -> Result<Option<PairGrant>> {
     let pairing = state.pairing();
     let channel = match pairing.reserve(prompt.clone(), conn.remote_address().ip().to_canonical(), Instant::now()) {
         Ok(channel) => channel,
@@ -653,7 +808,8 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
     };
     let (side, spake_b) = PairSide::host(&approval.pin);
     net::send_msg(tx, &HostMsg::PairSpake { spake: spake_b }).await?;
-    let Some(ClientMsg::PairConfirm { mac }) = tokio::time::timeout(Duration::from_secs(10), net::recv_msg(rx)).await.context("pair confirmation timed out")?? else { bail!("expected PairConfirm") };
+    let confirm = tokio::time::timeout(Duration::from_secs(10), inbox.recv()).await.context("pair confirmation timed out")?;
+    let Some(ClientMsg::PairConfirm { mac }) = confirm.transpose()?.flatten() else { bail!("expected PairConfirm") };
     let peer_fp = &pair::fingerprint(certificate);
     let host_fp = state.identity().fingerprint();
     let key = side.finish(spake).filter(|k| k.verify(pair::CLIENT_ID, peer_fp, &host_fp, &mac));

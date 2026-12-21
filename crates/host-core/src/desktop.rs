@@ -4,7 +4,7 @@
 //! adaptive bitrate and encrypted media. A platform captures, encodes and injects input through
 //! [`DesktopPlatform`]: Rust backends implement the trait directly, and native apps use the C ABI
 //! in `desktop_ffi.rs` (feature `desktop-ffi`), which wraps the same trait.
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf,
+use std::{collections::{BTreeMap, BTreeSet}, net::{IpAddr, SocketAddr}, path::PathBuf,
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +18,8 @@ use streetlight_proto::control::{
     ChatAuthor, ChatReply, ChatRequest, ClipboardAction, ClipboardReply, ClipboardRequest,
     RICH_CLIPBOARD, SESSION_CHAT, TEXT_CLIPBOARD,
 };
-use tokio::sync::watch;
+use streetlight_proto::control::{MAX_WATCHERS, MULTI_VIEWER, RoomViewer, ViewerAsk, ViewerRoom};
+use tokio::sync::{oneshot, watch};
 
 use crate::{adaptive::Controller, control::{self, Host, PairPrompt, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys}};
 use crate::chat::{ChatRoom, LocalRequest as LocalChat};
@@ -320,6 +321,8 @@ pub struct Status {
     pub sharing: bool,
     pub pending: Option<PairPrompt>,
     pub client: Option<String>,
+    /// Viewers watching the stream the viewer in control has (DESK-6)
+    pub watchers: Vec<String>,
     /// The streaming viewer's certificate fingerprint, as hex.
     pub client_fingerprint: Option<String>,
     pub format: Option<StreamFormat>,
@@ -337,7 +340,71 @@ pub struct Status {
     pub files_room: Option<String>,
 }
 
-struct Session { owner: u64, epoch: u64, ready: bool, scoped: bool, client: String, fingerprint: String, video: Option<VideoSession>, access: Permissions, chat: ChatRoom, files: Arc<SessionFiles> }
+struct Session {
+    owner: u64, epoch: u64, ready: bool, scoped: bool, client: String, fingerprint: String, video: Option<VideoSession>, access: Permissions, chat: ChatRoom, files: Arc<SessionFiles>,
+    /// What the viewer in control may have from this host, before this stream's grants: what it
+    /// gets back if it is ever a watcher, or in control again
+    offered: Permissions,
+    /// The viewer in control, as a watcher would need it (DESK-6); none for input only
+    seat: Option<Seat>,
+    /// Viewers watching, the longest first
+    watchers: Vec<Watcher>,
+    /// Viewers asking the one in control to watch, or for control
+    asks: Vec<Ask>,
+}
+
+/// What a viewer of a stream brings: where it is and what it can play (DESK-6).
+#[derive(Clone)]
+struct Seat { ip: IpAddr, caps: ClientCaps, full_chroma: bool, request: StreamRequest }
+
+impl Seat {
+    fn new(peer: SocketAddr, caps: &ClientCaps, full_chroma: bool, request: &StreamRequest) -> Self {
+        Self { ip: peer.ip(), caps: caps.clone(), full_chroma, request: request.clone() }
+    }
+}
+
+/// A viewer watching the stream another controls (DESK-6).
+struct Watcher {
+    owner: u64, client: String, fingerprint: String, keys: SessionKeys, offered: Permissions, seat: Seat, audio: bool,
+    /// Its input names the stream's epoch, as a watcher's always does; one that started the
+    /// stream without choosing a display may not
+    scoped: bool,
+}
+
+impl Watcher {
+    /// What it may do: watch, hear, and chat, as its device allows.
+    fn access(&self) -> Permissions {
+        Permissions { view: true, audio: self.audio, chat: self.offered.chat, ..Permissions::default() }
+    }
+}
+
+/// A viewer asking to watch, or a watcher asking for control.
+struct Ask { owner: u64, client: String, fingerprint: String, control: bool, offered: Permissions, seat: Option<Seat>, reply: Option<oneshot::Sender<control::WatchAnswer>> }
+
+/// Keys for one more viewer of a stream: its own key, in the stream's epoch, with its own network
+/// settings.
+fn watcher_keys(stream: &SessionKeys, request: &StreamRequest) -> SessionKeys {
+    let mut keys = SessionKeys::new(request);
+    keys.token[..8].copy_from_slice(&stream.token[..8]);
+    keys
+}
+
+/// Why a viewer can't play `format`, if it can't.
+fn unplayable(format: &StreamFormat, caps: &ClientCaps, full_chroma: bool) -> Option<String> {
+    let codec = match format.codec {
+        Codec::H264444 => full_chroma && caps.codecs.contains(&Codec::H264),
+        codec => caps.codecs.contains(&codec),
+    };
+    let (long, short) = (format.width.max(format.height), format.width.min(format.height));
+    if !codec { Some(format!("this viewer can't decode the stream's {:?}", format.codec)) }
+    else if format.color == ColorSpace::Hdr10 && !caps.hdr { Some("this viewer can't show the stream's HDR".into()) }
+    else if long > caps.max_width.max(caps.max_height) || short > caps.max_width.min(caps.max_height) {
+        Some(format!("this viewer can't show the stream's {}x{}", format.width, format.height))
+    }
+    else if format.fps > caps.max_fps { Some(format!("this viewer can't show the stream's {} frames a second", format.fps)) }
+    else if format.cursor_metadata && !caps.cursor_metadata { Some("this viewer can't draw the host's pointer".into()) }
+    else { None }
+}
 
 struct VideoSession {
     format: StreamFormat,
@@ -381,6 +448,8 @@ struct State {
     wake_sent: Mutex<BTreeMap<String, Instant>>,
     media: MediaServer,
     session: Mutex<Option<Session>>,
+    /// Connections that are sent the room as it changes (DESK-6)
+    followers: Mutex<BTreeSet<u64>>,
     /// A dropped viewer's file transfers, kept for its next stream (DESK-4).
     kept_files: Arc<Mutex<Option<KeptFiles>>>,
     lifecycle: Mutex<()>,
@@ -468,6 +537,13 @@ impl State {
             session.access.file_receive = session.files.allows(FileDirection::ToHost);
             session.access.file_send = session.files.allows(FileDirection::ToViewer);
         }
+        if let Some(watcher) = self.session.lock().unwrap().as_mut()
+            .and_then(|s| s.watchers.iter_mut().find(|w| w.fingerprint == fingerprint)) {
+            match auxiliary_only {
+                Some(policy) => watcher.offered.chat = watcher.offered.chat && policy.chat,
+                None => streaming = true,
+            }
+        }
         if auxiliary_only.is_none() && (streaming || permissions_changed) {
             self.pairing.disconnect_peer(fingerprint, if permissions.is_some() { b"access changed" } else { b"access revoked" });
         }
@@ -522,6 +598,7 @@ impl State {
     }
 
     fn stop_locked(&self, owner: Option<u64>, reason: SessionEnd) {
+        if let Some(owner) = owner && self.leave_room(owner, reason) { return; }
         let session = {
             let mut s = self.session.lock().unwrap();
             if !s.as_ref().is_some_and(|s| owner.is_none_or(|owner| s.owner == owner)) { return; }
@@ -532,6 +609,7 @@ impl State {
         };
         if let Some(s) = session {
             if reason == SessionEnd::Lost && s.files.busy() { self.keep_files(&s) } else { s.files.close() }
+            for ask in s.asks { if let Some(reply) = ask.reply { let _ = reply.send(Err("the stream ended".into())); } }
             if s.video.is_some() {
                 self.media.end();
                 self.audio.lock().unwrap().take();
@@ -613,6 +691,7 @@ impl Host for State {
         if virtual_display { extensions.push(MATCH_DISPLAY_LAYOUT); }
         if virtual_display && self.platform.resizes_displays() { extensions.push(streetlight_proto::control::RESIZE_DISPLAY); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
+        extensions.push(MULTI_VIEWER);
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
     }
@@ -735,7 +814,8 @@ impl Host for State {
     fn chat(&self, owner: u64, fingerprint: &str, guest_chat: bool, req: ChatRequest) -> ChatReply {
         if self.closed.load(Ordering::Acquire) { return ChatReply::Denied; }
         let mut running = self.session.lock().unwrap();
-        let Some(session) = running.as_mut().filter(|s| s.owner == owner && s.epoch == req.epoch && s.fingerprint == fingerprint)
+        let Some(session) = running.as_mut().filter(|s| s.epoch == req.epoch && (s.owner == owner && s.fingerprint == fingerprint
+            || s.watchers.iter().any(|w| w.owner == owner && w.fingerprint == fingerprint && w.offered.chat)))
             else { return ChatReply::Denied; };
         let trust = self.trust.lock().unwrap();
         if !guest_chat && !trust.iter().any(|p| p.fingerprint == fingerprint && p.permissions.view && p.permissions.chat) {
@@ -745,7 +825,9 @@ impl Host for State {
     }
 
     fn active_access(&self, owner: u64) -> Option<Permissions> {
-        self.session.lock().unwrap().as_ref().filter(|s| s.owner == owner).map(|s| s.access)
+        let session = self.session.lock().unwrap();
+        let s = session.as_ref()?;
+        if s.owner == owner { Some(s.access) } else { s.watchers.iter().find(|w| w.owner == owner).map(Watcher::access) }
     }
 
     fn transfer(&self, owner: u64, fingerprint: &str, request: transfer::Request) -> transfer::Reply {
@@ -801,10 +883,12 @@ impl Host for State {
         self.stop_locked(Some(owner), SessionEnd::Stopped);
     }
     fn disconnected(&self, owner: u64) {
+        self.followers.lock().unwrap().remove(&owner);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Disconnected);
     }
     fn lost(&self, owner: u64) {
+        self.followers.lock().unwrap().remove(&owner);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Lost);
     }
@@ -826,6 +910,7 @@ impl Host for State {
         *self.session.lock().unwrap() = Some(Session {
             owner, epoch, ready: false, scoped: true, client, fingerprint: fingerprint.into(), video: None,
             access, chat: ChatRoom::new(false), files: self.files_for(fingerprint, access),
+            offered: access, seat: None, watchers: Vec::new(), asks: Vec::new(),
         });
         if self.input_only_access(fingerprint).is_none() {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
@@ -837,7 +922,7 @@ impl Host for State {
         Ok((epoch, access))
     }
     fn request_idr(&self, id: u64) {
-        if self.session.lock().unwrap().as_ref().is_some_and(|s| s.owner == id && s.video.is_some()) {
+        if self.session.lock().unwrap().as_ref().is_some_and(|s| s.video.is_some() && (s.owner == id || s.watchers.iter().any(|w| w.owner == id))) {
             self.media.record_idr_request();
             self.force_idr.store(true, Ordering::Release);
         }
@@ -913,6 +998,122 @@ impl Host for State {
             self.bitrate.store(value, Ordering::Release);
         }
     }
+    fn follow_viewers(&self, owner: u64) { self.followers.lock().unwrap().insert(owner); }
+
+    fn viewer_room(&self, owner: u64) -> ViewerRoom {
+        self.session.lock().unwrap().as_ref().filter(|s| s.video.is_some()).map(|s| Self::room(s, owner)).unwrap_or_default()
+    }
+
+    fn viewer_stream(&self, owner: u64) -> Option<StreamInfo> {
+        let session = self.session.lock().unwrap();
+        let s = session.as_ref().filter(|s| s.ready)?;
+        let video = s.video.as_ref()?;
+        if s.owner == owner { return Some(self.info_for(&video.format, &video.keys, s.access.audio)); }
+        s.watchers.iter().find(|w| w.owner == owner).map(|w| self.info_for(&video.format, &w.keys, w.audio))
+    }
+
+    fn ask_to_watch(&self, ask: control::WatchAsk) -> Result<oneshot::Receiver<control::WatchAnswer>> {
+        ensure!(!self.closed.load(Ordering::Acquire), "sharing is stopped");
+        ensure!(!self.paused.load(Ordering::Acquire), "sharing is paused on the host");
+        let (reply, answer) = oneshot::channel();
+        let stale = {
+            let mut session = self.session.lock().unwrap();
+            let s = session.as_mut().filter(|s| s.ready && s.video.is_some()).context("there is no stream to watch")?;
+            ensure!(s.owner != ask.owner && !s.watchers.iter().any(|w| w.owner == ask.owner), "this viewer already views the stream");
+            ensure!(s.fingerprint != ask.fingerprint, "this device already has the stream");
+            ensure!(!s.asks.iter().any(|a| a.owner == ask.owner), "this viewer is already asking");
+            ensure!(self.followers.lock().unwrap().contains(&s.owner), "the viewer in control can't be asked: it needs a newer Streetlight");
+            let stale: Vec<u64> = s.watchers.iter().filter(|w| w.fingerprint == ask.fingerprint).map(|w| w.owner).collect();
+            let joining = s.watchers.len() - stale.len() + s.asks.iter().filter(|a| !a.control).count();
+            ensure!(joining < MAX_WATCHERS, "the stream has as many viewers as it can take");
+            if let Some(reason) = unplayable(&s.video.as_ref().unwrap().format, &ask.caps, ask.full_chroma) { bail!(reason); }
+            s.asks.push(Ask { owner: ask.owner, client: ask.client, fingerprint: ask.fingerprint, control: false, offered: ask.access,
+                seat: Some(Seat::new(ask.peer, &ask.caps, ask.full_chroma, &ask.request)), reply: Some(reply) });
+            stale
+        };
+        // The same device connecting again replaces its old connection.
+        for old in stale {
+            self.pairing.disconnect_id(old, b"the same viewer connected again");
+            self.stop_locked(Some(old), SessionEnd::Replaced);
+        }
+        self.pairing.notify();
+        Ok(answer)
+    }
+
+    fn withdraw(&self, owner: u64) {
+        let withdrew = self.session.lock().unwrap().as_mut().is_some_and(|s| {
+            let before = s.asks.len();
+            s.asks.retain(|a| a.owner != owner);
+            s.asks.len() != before
+        });
+        if withdrew { self.pairing.notify(); }
+    }
+
+    fn ask_control(&self, owner: u64) -> Result<()> {
+        {
+            let mut session = self.session.lock().unwrap();
+            let s = session.as_mut().context("there is no stream")?;
+            let watcher = s.watchers.iter().find(|w| w.owner == owner).context("only a viewer watching the stream can ask for control")?;
+            ensure!(!s.asks.iter().any(|a| a.owner == owner), "this viewer is already asking");
+            ensure!(self.followers.lock().unwrap().contains(&s.owner), "the viewer in control can't be asked: it needs a newer Streetlight");
+            let ask = Ask { owner, client: watcher.client.clone(), fingerprint: watcher.fingerprint.clone(), control: true,
+                offered: watcher.offered, seat: None, reply: None };
+            s.asks.push(ask);
+        }
+        self.pairing.notify();
+        Ok(())
+    }
+
+    fn answer_viewer(&self, owner: u64, asker: u64, allow: bool) -> Result<()> {
+        let _gate = self.lifecycle.lock().unwrap();
+        {
+            let mut session = self.session.lock().unwrap();
+            let s = session.as_mut().filter(|s| s.owner == owner).context("only the viewer in control can answer")?;
+            let index = s.asks.iter().position(|a| a.owner == asker).context("that viewer isn't asking")?;
+            let mut ask = s.asks.remove(index);
+            let reply = ask.reply.take();
+            if !allow {
+                if let Some(reply) = reply { let _ = reply.send(Err("the viewer in control said no".into())); }
+            } else if ask.control {
+                self.hand_off(s, asker)?;
+            } else if let Some(reply) = reply {
+                let seat = ask.seat.context("that viewer can't watch")?;
+                let video = s.video.as_ref().context("this stream has no video")?;
+                let keys = watcher_keys(&video.keys, &seat.request);
+                let audio = video.format.audio && ask.offered.audio && self.config.audio && seat.caps.audio_channels >= video.format.audio_channels;
+                let answer = match unplayable(&video.format, &seat.caps, seat.full_chroma) {
+                    Some(reason) => Err(reason),
+                    None if !self.media.watch(asker, keys.clone(), seat.ip, audio) => Err("the stream changed".into()),
+                    None => {
+                        let info = self.info_for(&video.format, &keys, audio);
+                        let watcher = Watcher { owner: asker, client: ask.client, fingerprint: ask.fingerprint, keys, offered: ask.offered, seat, audio, scoped: true };
+                        let access = watcher.access();
+                        s.watchers.push(watcher);
+                        self.force_idr.store(true, Ordering::Release);
+                        Ok((info, access))
+                    }
+                };
+                if reply.send(answer).is_err() {
+                    s.watchers.retain(|w| w.owner != asker);
+                    self.media.unwatch(asker);
+                }
+            }
+        }
+        self.pairing.notify();
+        Ok(())
+    }
+
+    fn give_control(&self, owner: u64, to: u64) -> Result<()> {
+        let _gate = self.lifecycle.lock().unwrap();
+        {
+            let mut session = self.session.lock().unwrap();
+            let s = session.as_mut().filter(|s| s.owner == owner).context("only the viewer in control can give control")?;
+            self.hand_off(s, to)?;
+        }
+        self.pairing.notify();
+        Ok(())
+    }
+
     fn spawn_platform_tasks(self: Arc<Self>, conn: quinn::Connection, owner: u64) {
         if self.platform.supports_cursor_metadata() {
             tokio::spawn(cursor_task(self.clone(), conn.clone(), owner));
@@ -938,7 +1139,7 @@ async fn cursor_task(state: Arc<State>, conn: quinn::Connection, owner: u64) {
         tokio::select! { _ = conn.closed() => return, _ = tick.tick() => {} }
         let current = {
             let session = state.session.lock().unwrap();
-            let epoch = session.as_ref().filter(|s| s.owner == owner && s.ready
+            let epoch = session.as_ref().filter(|s| (s.owner == owner || s.watchers.iter().any(|w| w.owner == owner)) && s.ready
                 && s.video.as_ref().is_some_and(|video| video.format.cursor_metadata)).map(|s| s.epoch);
             epoch.and_then(|epoch| state.cursor.lock().unwrap().clone().filter(|(e, _)| *e == epoch))
         };
@@ -974,21 +1175,33 @@ impl State {
         change: impl FnOnce(&VideoSession) -> Result<Option<StreamFormat>>,
         restart: impl FnOnce(u64, u64, &StreamFormat, &StreamFormat) -> Result<bool, String>,
     ) -> Result<StreamInfo> {
-        let (keys, previous, format) = {
+        let (keys, previous, format, audio, followers) = {
             let mut session = self.session.lock().unwrap();
             let active = session.as_mut().filter(|s| s.owner == owner && s.epoch == old_epoch && s.ready)
                 .context("desktop session changed")?;
             let video = active.video.as_ref().context("this stream has no video")?;
             let Some(format) = change(video)? else {
-                return Ok(self.stream_info(&video.format, &video.keys));
+                return Ok(self.info_for(&video.format, &video.keys, active.access.audio));
             };
             let previous = video.format.clone();
             let keys = video.keys.rekey();
+            // Watchers go on under new keys in the new epoch, those that can show the new format.
+            let followers: Vec<(u64, SessionKeys)> = active.watchers.iter()
+                .filter(|w| unplayable(&format, &w.seat.caps, w.seat.full_chroma).is_none())
+                .map(|w| (w.owner, watcher_keys(&keys, &w.seat.request))).collect();
             active.ready = false;
-            (keys, previous, format)
+            (keys, previous, format, active.access.audio, followers)
         };
         let epoch = u64::from_le_bytes(keys.token[..8].try_into().unwrap()).max(1);
-        self.media.begin(keys.clone(), peer.ip());
+        self.media.begin_for(owner, keys.clone(), peer.ip(), audio);
+        {
+            let session = self.session.lock().unwrap();
+            for watcher in session.as_ref().map(|s| &s.watchers[..]).unwrap_or_default() {
+                if let Some((_, keys)) = followers.iter().find(|(id, _)| *id == watcher.owner) {
+                    self.media.watch(watcher.owner, keys.clone(), watcher.seat.ip, watcher.audio);
+                }
+            }
+        }
         self.force_idr.store(true, Ordering::Release);
         self.epoch.store(epoch, Ordering::Release);
         if let Some(audio) = self.audio.lock().unwrap().as_mut() {
@@ -1001,6 +1214,12 @@ impl State {
             let active = session.as_mut().unwrap();
             active.epoch = epoch;
             active.scoped = true;
+            active.watchers.retain_mut(|watcher| {
+                let Some((_, keys)) = followers.iter().find(|(id, _)| *id == watcher.owner) else { return false };
+                watcher.keys = keys.clone();
+                true
+            });
+            let audio = active.access.audio;
             let video = active.video.as_mut().unwrap();
             video.keys = keys;
             match result {
@@ -1009,7 +1228,7 @@ impl State {
                         if native { video.native_size = (format.width, format.height); }
                         video.format = format;
                     }
-                    let info = self.stream_info(&video.format, &video.keys);
+                    let info = self.info_for(&video.format, &video.keys, audio);
                     active.ready = true;
                     Ok(info)
                 }
@@ -1156,7 +1375,7 @@ impl State {
         let keys = SessionKeys::new(&req);
         let (key, token) = (keys.key, keys.token);
         let epoch = u64::from_le_bytes(token[..8].try_into().unwrap()).max(1);
-        self.media.begin(keys.clone(), peer.ip());
+        self.media.begin_for(owner, keys.clone(), peer.ip(), true);
         *self.audio.lock().unwrap() = audio;
         self.bitrate.store(bitrate, Ordering::Release);
         self.fps.store(fps, Ordering::Release);
@@ -1173,9 +1392,10 @@ impl State {
             }
             None => self.platform.start(epoch, &format),
         };
-        let granted = Permissions::basic(true, access.control && self.control_enabled.load(Ordering::Acquire), audio_enabled)
-            .with_clipboard(access, self.platform.clipboard_available()).with_chat(access, true).with_files(access, self.config.files);
-        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted) });
+        let granted = self.grant(access, audio_enabled);
+        let seat = Seat::new(peer, caps, codec == Codec::H264444, &req);
+        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted),
+            offered: access, seat: Some(seat), watchers: Vec::new(), asks: Vec::new() });
         if let Err(reason) = started {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
             bail!("{reason}");
@@ -1205,6 +1425,89 @@ impl State {
         self.pairing.notify();
         Ok((StreamInfo { codec, color: req.color, width, height, fps, media_port: self.media.port,
             key, token, cursor_metadata, audio_channels, audio_sample_rate: 48_000 }, granted))
+    }
+
+    /// The stream as one viewer gets it: without sound when it may not hear it.
+    fn info_for(&self, format: &StreamFormat, keys: &SessionKeys, audio: bool) -> StreamInfo {
+        let mut info = self.stream_info(format, keys);
+        if !audio { info.audio_channels = 0; }
+        info
+    }
+
+    /// What a viewer in control may do, from what its device may.
+    fn grant(&self, offered: Permissions, audio: bool) -> Permissions {
+        Permissions::basic(true, offered.control && self.control_enabled.load(Ordering::Acquire), audio)
+            .with_clipboard(offered, self.platform.clipboard_available()).with_chat(offered, true).with_files(offered, self.config.files)
+    }
+
+    /// The room as connection `owner` sees it.
+    fn room(s: &Session, owner: u64) -> ViewerRoom {
+        let mut viewers = vec![RoomViewer { id: s.owner, name: s.client.clone(), control: true, you: s.owner == owner }];
+        viewers.extend(s.watchers.iter().map(|w| RoomViewer { id: w.owner, name: w.client.clone(), control: false, you: w.owner == owner }));
+        let asking = if s.owner == owner {
+            s.asks.iter().map(|a| ViewerAsk { id: a.owner, name: a.client.clone(), control: a.control }).collect()
+        } else { Vec::new() };
+        ViewerRoom { viewers, asking, waiting: s.asks.iter().any(|a| a.owner == owner && a.control) }
+    }
+
+    /// Gives control of `s` to watcher `to`; the viewer in control watches instead. The stream
+    /// and its epoch go on: each keeps its own keys. The clipboard and files are the controller's,
+    /// so the old one's file room closes.
+    fn hand_off(&self, s: &mut Session, to: u64) -> Result<()> {
+        let index = s.watchers.iter().position(|w| w.owner == to).context("that viewer isn't watching")?;
+        let seat = s.seat.clone().context("this stream can't be handed over")?;
+        let video = s.video.as_mut().context("this stream has no video")?;
+        let new = s.watchers.remove(index);
+        let old = Watcher {
+            owner: s.owner, client: std::mem::replace(&mut s.client, new.client),
+            fingerprint: std::mem::replace(&mut s.fingerprint, new.fingerprint),
+            keys: std::mem::replace(&mut video.keys, new.keys), offered: std::mem::replace(&mut s.offered, new.offered),
+            seat, audio: s.access.audio, scoped: std::mem::replace(&mut s.scoped, new.scoped),
+        };
+        s.owner = new.owner;
+        s.seat = Some(new.seat);
+        s.files.close();
+        s.access = self.grant(s.offered, new.audio);
+        s.access.chat = s.access.chat && s.chat.is_open();
+        s.files = Arc::new(SessionFiles::new(s.access));
+        s.asks.retain(|a| a.owner != new.owner);
+        s.watchers.push(old);
+        self.feedback.lock().unwrap().take();
+        tracing::info!(viewer = %s.client, "control handed over");
+        Ok(())
+    }
+
+    /// A viewer that isn't the only one leaves: a watcher or one asking goes, and the stream goes
+    /// on for the others; when the viewer in control leaves, the longest watcher with the right
+    /// to control gets it. False when the stream ends with it.
+    fn leave_room(&self, owner: u64, reason: SessionEnd) -> bool {
+        let mut session = self.session.lock().unwrap();
+        let Some(s) = session.as_mut() else { return false };
+        if s.owner != owner {
+            let before = (s.watchers.len(), s.asks.len());
+            s.asks.retain(|a| a.owner != owner);
+            s.watchers.retain(|w| w.owner != owner);
+            if (s.watchers.len(), s.asks.len()) != before {
+                self.media.unwatch(owner);
+                drop(session);
+                self.pairing.notify();
+            }
+            return true;
+        }
+        if reason == SessionEnd::Replaced || !s.ready || s.watchers.is_empty() || s.video.is_none() { return false; }
+        let control = self.control_enabled.load(Ordering::Acquire);
+        let index = s.watchers.iter().position(|w| control && self.device_permissions(&w.fingerprint).is_some_and(|p| p.control)).unwrap_or(0);
+        let to = s.watchers[index].owner;
+        if reason == SessionEnd::Lost && s.files.busy() {
+            self.keep_files(s);
+            s.files = Arc::new(SessionFiles::new(Permissions::default()));
+        }
+        if self.hand_off(s, to).is_err() { return false; }
+        s.watchers.retain(|w| w.owner != owner);
+        self.media.unwatch(owner);
+        drop(session);
+        self.pairing.notify();
+        true
     }
 
     fn stream_info(&self, format: &StreamFormat, keys: &SessionKeys) -> StreamInfo {
@@ -1322,7 +1625,7 @@ impl Service {
         let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
-            session: Mutex::new(None), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
+            session: Mutex::new(None), followers: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });
@@ -1381,6 +1684,7 @@ impl Service {
             sharing: !state.paused.load(Ordering::Acquire),
             pending: state.pairing.pending(),
             client: session.as_ref().map(|s| s.client.clone()),
+            watchers: session.as_ref().map(|s| s.watchers.iter().map(|w| w.client.clone()).collect()).unwrap_or_default(),
             client_fingerprint: session.as_ref().map(|s| s.fingerprint.clone()),
             format: session.as_ref().and_then(|s| s.video.as_ref()).map(|video| {
                 let mut format = video.format.clone();

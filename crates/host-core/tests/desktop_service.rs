@@ -1468,3 +1468,108 @@ fn a_transfer_goes_on_through_a_resize() {
     assert_eq!(std::fs::read(viewer.path().join("offered.bin")).unwrap(), payload);
     client.disconnect();
 }
+
+/// DESK-6: a second viewer asks to watch, the viewer in control allows it, both get the one
+/// stream under their own keys, a resize carries the watcher along, control moves when asked and
+/// given, and when the viewer in control leaves the stream goes on for the other.
+#[test]
+fn a_second_viewer_watches_asks_for_control_and_keeps_the_stream() {
+    let fake = Arc::new(Fake::default());
+    fake.resizes.store(true, Ordering::Relaxed);
+    let other = tempfile::tempdir().unwrap();
+    let second = streetlight_proto::pair::fingerprint_hex(
+        &streetlight_proto::net::Identity::load_or_create(other.path(), "client").unwrap().fingerprint());
+    let (service, _host, viewer, first) = paired(&fake, |config| {
+        std::fs::write(config.data_dir.join("clients.json"), serde_json::to_vec(&[device(&second, true)]).unwrap()).unwrap();
+    });
+    for entry in std::fs::read_dir(viewer.path()).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with("client.") {
+            std::fs::copy(entry.path(), other.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let virtual_request = StreamRequest { display: DisplayRequest { virtual_display: true, ..small_request().display }, ..small_request() };
+    let (a, b) = (connect(service.port(), viewer.path()), connect(service.port(), other.path()));
+    assert!(a.supports_viewers());
+    let (seen_a, seen_b) = (Sizes::default(), Sizes::default());
+    let info_a = a.start(virtual_request.clone(), seen_a.clone()).unwrap();
+    let epoch = fake.started.lock().unwrap().last().unwrap().0;
+
+    // Nobody can be let in while the viewer in control doesn't follow the room.
+    assert!(b.start(small_request(), Count(Default::default())).unwrap_err().to_string().contains("host busy"));
+    let room = b.follow_viewers().unwrap();
+    assert_eq!(room.viewers.len(), 1);
+    assert!(room.viewers[0].control && !room.viewers[0].you);
+    let refused = b.watch(small_request(), false, Count(Default::default())).unwrap_err();
+    assert!(format!("{refused:#}").contains("newer Streetlight"), "{refused:#}");
+    let room = a.follow_viewers().unwrap();
+    let id_a = room.viewers[0].id;
+    assert!(room.in_control());
+
+    let ask = |allow: bool| std::thread::scope(|scope| {
+        let watching = scope.spawn(|| b.watch(small_request(), false, seen_b.clone()));
+        wait("the ask", || a.viewers().is_some_and(|room| room.asking.len() == 1));
+        let asker = a.viewers().unwrap().asking[0].clone();
+        assert!(!asker.control);
+        a.answer_viewer(asker.id, allow).unwrap();
+        watching.join().unwrap()
+    });
+    assert!(format!("{:#}", ask(false).unwrap_err()).contains("said no"));
+    let info_b = ask(true).unwrap();
+    assert_eq!(info_b.token[..8], info_a.token[..8], "one stream, one epoch");
+    assert_ne!(info_b.key, info_a.key, "each viewer has its own key");
+    assert_eq!(b.permissions().map(|p| (p.view, p.control, p.clipboard_read)), Some((true, false, false)));
+    wait("the room with two", || a.viewers().is_some_and(|room| room.viewers.len() == 2));
+    let id_b = a.viewers().unwrap().viewers[1].id;
+    assert_eq!(service.status().watchers.len(), 1);
+
+    let frames = |epoch: u64, sinks: &[&Sizes]| {
+        let start: Vec<u64> = sinks.iter().map(|sink| sink.1.load(Ordering::Relaxed)).collect();
+        wait("frames for every viewer", || {
+            for i in 0..5 { service.video(epoch, format!("frame {i}").into_bytes(), i == 0, streetlight_proto::now_us() as u32); }
+            std::thread::sleep(Duration::from_millis(50));
+            sinks.iter().zip(&start).all(|(sink, start)| sink.1.load(Ordering::Relaxed) >= start + 5)
+        });
+    };
+    frames(epoch, &[&seen_a, &seen_b]);
+
+    // Only the viewer in control types.
+    let typed = |client: &Client, code: u16| {
+        client.send_input(InputEvent::Key { code, down: true });
+        std::thread::sleep(Duration::from_millis(150));
+        fake.input.lock().unwrap().iter().any(|(_, e)| matches!(e, InputEvent::Key { code: c, .. } if *c == code))
+    };
+    assert!(!typed(&b, 31));
+    assert!(typed(&a, 30));
+
+    // A new size carries the watcher along, under its new keys.
+    a.resize_display(800, 600).unwrap();
+    let epoch = fake.resized.lock().unwrap().last().unwrap().1;
+    wait("the watcher's new size", || seen_b.0.lock().unwrap().last() == Some(&(800, 600)));
+    frames(epoch, &[&seen_a, &seen_b]);
+
+    // Asked and agreed, control moves; given, it moves back.
+    assert!(b.ask_control().unwrap().waiting);
+    wait("the control ask", || a.viewers().is_some_and(|room| room.asking.iter().any(|ask| ask.control && ask.id == id_b)));
+    assert!(!a.answer_viewer(id_b, true).unwrap().in_control());
+    wait("control for the second", || b.viewers().is_some_and(|room| room.in_control()));
+    assert_eq!(service.status().client_fingerprint.as_deref(), Some(second.as_str()));
+    wait("the second's control right", || b.permissions().is_some_and(|p| p.control));
+    assert!(typed(&b, 32));
+    assert!(!typed(&a, 33));
+    assert!(b.give_control(id_a).unwrap().viewers.iter().any(|v| v.id == id_a && v.control));
+    assert_eq!(service.status().client_fingerprint.as_deref(), Some(first.as_str()));
+    assert!(typed(&a, 34));
+
+    // The viewer in control leaves: the stream goes on for the other, now in control.
+    a.disconnect();
+    drop(a);
+    wait("the second in control", || service.status().client_fingerprint.as_deref() == Some(second.as_str()));
+    assert!(fake.stopped.lock().unwrap().is_empty() && fake.lost.lock().unwrap().is_empty(), "the stream went on");
+    assert!(service.status().watchers.is_empty());
+    frames(epoch, &[&seen_b]);
+    wait("the second's control right", || b.permissions().is_some_and(|p| p.control));
+    assert!(typed(&b, 35));
+    b.stop();
+    wait("the stream's end", || fake.stopped.lock().unwrap().len() == 1);
+}

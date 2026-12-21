@@ -55,7 +55,9 @@ private final class ClipboardFlight: @unchecked Sendable {
 
 @MainActor
 final class ViewerModel: ObservableObject {
-    enum Phase: Equatable { case hosts, connecting, pairing, starting, viewing, reconnecting }
+    /// `busy`: another viewer has the desktop, and this device may ask to watch; `asking`: it
+    /// asked (DESK-6)
+    enum Phase: Equatable { case hosts, connecting, pairing, starting, busy, asking, viewing, reconnecting }
 
     private struct Recovery {
         let id = UUID()
@@ -100,6 +102,9 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var inputMode = ViewerInputMode.trackpad
     @Published private(set) var clipboardMessage: String?
     @Published private(set) var clipboardBusy = false
+    /// Who else is in the stream, and who asks (DESK-6)
+    @Published private(set) var room: ViewerRoom?
+    @Published private(set) var roomMessage: String?
     var clipboardReadable: Bool { phase == .viewing && hasClipboard && ViewerClipboardAction.read.allowed(grant) }
     var clipboardWritable: Bool { phase == .viewing && hasClipboard && ViewerClipboardAction.write("").allowed(grant) }
     var chatAvailable: Bool { phase == .viewing && hasChat && grant?.view == true && grant?.chat == true }
@@ -132,6 +137,7 @@ final class ViewerModel: ObservableObject {
     /// The app the next start asks for. A reconnect clears it: it never relaunches a remote command.
     private var wantedApp: String?
     private var hasAppSessions = false
+    private var hasViewers = false
     /// The host can give the desktop a monitor of its own that turns with this screen (DESK-2).
     private var hasResizableMonitor = false
     @Published private(set) var ownMonitor = false
@@ -318,6 +324,7 @@ final class ViewerModel: ObservableObject {
         hasClipboard = welcome.capabilities?.textClipboard == true
         hasRichClipboard = hasClipboard && welcome.capabilities?.richClipboard == true
         hasChat = welcome.capabilities?.sessionChat == true
+        hasViewers = welcome.capabilities?.multiViewer == true
         hasAppSessions = welcome.capabilities?.appSessions == true
         hasResizableMonitor = welcome.capabilities?.resizableMonitor == true
         if !hasResizableMonitor { ownMonitor = false }
@@ -423,8 +430,15 @@ final class ViewerModel: ObservableObject {
                     }
                     self.log.info("\(media.codec.label) SDR \(format.width)x\(format.height)@\(format.fps)")
                     self.observe(attempt, media)
+                    // Others can ask this device to watch only while it follows the room.
+                    if self.hasViewers { self.roomAction { try $0.followViewers() } }
                 case let .failure(error):
-                    if self.recovery != nil, attempt.peer?.reconnectable == true {
+                    if error.localizedDescription.contains("host busy"), self.hasViewers, app == nil, !replacing {
+                        // Another viewer has the desktop: this device can ask it to let it watch.
+                        media.deactivate()
+                        self.media = nil
+                        self.phase = .busy
+                    } else if self.recovery != nil, attempt.peer?.reconnectable == true {
                         self.scheduleRecovery()
                     } else if !self.fallbackToH264(attempt, media, reason: "\(media.codec.label) rejected the negotiated format.")
                                 && !self.fallbackFromHighMotion(attempt, media, reason: "The higher-motion format was not supported.") {
@@ -433,6 +447,65 @@ final class ViewerModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Asks the viewer in control to let this device watch (DESK-6).
+    func askToWatch() {
+        guard phase == .busy, let attempt = current else { return }
+        codec = codec == .sharp ? .h264 : codec
+        let media = ViewerMedia(codec: codec, pictureMode: pictureMode) { [weak attempt] in attempt?.peer?.requestKeyframe() }
+        self.media = media
+        phase = .asking
+        let quality = quality
+        let fullChroma = localSharp
+        work.async { [weak self] in
+            guard !attempt.isCancelled, let peer = attempt.peer else { return }
+            let result = Result { try peer.watch(media, quality: quality, fullChroma: fullChroma) }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt, self.media === media else { return }
+                switch result {
+                case let .success(format):
+                    self.format = format
+                    self.runningApp = nil
+                    self.grant = attempt.peer?.grant
+                    media.audio.setGrant(self.grant?.audio != false)
+                    self.audioStatus = media.audio.status
+                    self.phase = .viewing
+                    if let peer = attempt.peer, let fingerprint = self.fingerprint {
+                        self.files.streamStarted(peer, media: media, host: fingerprint)
+                    }
+                    self.log.info("Watching \(format.width)x\(format.height)@\(format.fps)")
+                    self.observe(attempt, media)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func answer(_ ask: ViewerRoom.Ask, allow: Bool) { roomAction { try $0.answer(ask.id, allow: allow) } }
+    func giveControl(_ viewer: ViewerRoom.Viewer) { roomAction { try $0.giveControl(to: viewer.id) } }
+    func askControl() { roomAction { try $0.askControl() } }
+
+    private func roomAction(_ act: @escaping @Sendable (any ViewerPeer) throws -> ViewerRoom) {
+        guard let attempt = current else { return }
+        chatWork.async { [weak self] in
+            guard let peer = attempt.peer else { return }
+            let result = Result { try act(peer) }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt else { return }
+                switch result {
+                case let .success(room): self.noteRoom(room)
+                case let .failure(error): self.roomMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func noteRoom(_ now: ViewerRoom) {
+        // Control went to another viewer: this device's input stops.
+        if room?.inControl == true && !now.inControl { pauseControl() }
+        room = now
+        roomMessage = nil
     }
 
     private func observe(_ attempt: ViewerAttempt, _ media: ViewerMedia) {
@@ -470,6 +543,17 @@ final class ViewerModel: ObservableObject {
                 }
                 let audioStatus = media.audio.status
                 if audioStatus != self.audioStatus { self.audioStatus = audioStatus }
+                if self.hasViewers, let peer = attempt.peer {
+                    if let now = peer.viewers, now != self.room { self.noteRoom(now) }
+                    // The stream this device watches went on at another size, under new keys; the
+                    // media takes the new epoch, which files and chat read.
+                    if self.room?.inControl == false, let stream = peer.followStream(), let format = self.format,
+                       stream.width > 0, (stream.width, stream.height) != (format.width, format.height) {
+                        self.format = ViewerFormat(width: stream.width, height: stream.height, fps: format.fps, codec: format.codec,
+                                                   color: format.color, audio_channels: format.audio_channels,
+                                                   audio_sample_rate: format.audio_sample_rate)
+                    }
+                }
                 if self.grant?.view == false {
                     self.end("The desktop revoked viewing access.")
                     return
@@ -935,6 +1019,8 @@ final class ViewerModel: ObservableObject {
         pictureMode = .standard
         motionNotice = nil
         inputMode = .trackpad
+        room = nil
+        roomMessage = nil
         host = ""
         phase = .hosts
         issue = message

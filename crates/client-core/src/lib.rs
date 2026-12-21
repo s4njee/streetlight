@@ -40,6 +40,7 @@ use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD
     RICH_CLIPBOARD_TAG};
 use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
+pub use streetlight_proto::control::{RoomViewer, ViewerAsk, ViewerRoom};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
 use streetlight_proto::media::{self, StreamKind};
@@ -191,6 +192,10 @@ enum Cmd {
     /// `ClientMsg::ResizePlayVideo` or `ResizeDisplay`, answered with the stream as it goes on.
     Resize { msg: ClientMsg, reply: oneshot::Sender<Result<StreamInfo>> },
     StartInputOnly { reply: oneshot::Sender<Result<u64>> },
+    /// `ClientMsg::Watch`, answered once the viewer in control does (DESK-6).
+    Watch { request: StreamRequest, full_chroma: bool, reply: oneshot::Sender<Result<StreamInfo>> },
+    /// A message the host answers with the room (DESK-6).
+    Room { msg: ClientMsg, reply: oneshot::Sender<Result<ViewerRoom>> },
     Stop { reply: std::sync::mpsc::Sender<Result<()>> },
     RequestIdr,
     SetBitrate(u32),
@@ -233,6 +238,10 @@ struct Shared {
     host_stopped: AtomicBool,
     /// Sealed probes sent on this connection. The host refuses one that doesn't count up.
     probes: AtomicU32,
+    /// The viewers of the stream, as the host last told it (DESK-6)
+    room: Mutex<Option<ViewerRoom>>,
+    /// The size of the stream being received; it changes when a watched stream goes on at another
+    size: Mutex<(u32, u32)>,
 }
 
 struct RumbleSlot {
@@ -262,7 +271,54 @@ pub struct Client {
     client_name: String,
     capabilities: Option<DesktopCapabilities>,
     data_dir: PathBuf,
-    media: Mutex<Option<MediaReceiver>>,
+    media: Arc<Mutex<Option<MediaReceiver>>>,
+}
+
+/// What the control task needs to restart a watcher's media when the stream it watches goes on
+/// under new keys (DESK-6).
+#[derive(Clone)]
+struct Follow {
+    media: Arc<Mutex<Option<MediaReceiver>>>,
+    /// Weak, so the control task ends when the Client goes
+    cmd: mpsc::WeakUnboundedSender<Cmd>,
+    shared: Arc<Shared>,
+    host: SocketAddr,
+    forwarded: Option<SocketAddr>,
+    sealed: bool,
+}
+
+impl Follow {
+    /// Goes on with the stream the host pushed, with the same sink. Its `configure` is called
+    /// again, on a worker thread.
+    fn restart(&self, info: StreamInfo) {
+        let Some(cmd) = self.cmd.upgrade() else { return };
+        let mut media = self.media.lock().unwrap();
+        let Some(sink) = media.take().and_then(MediaReceiver::finish) else { return };
+        self.shared.streaming.store(false, Ordering::Release);
+        self.shared.scoped_input.store(true, Ordering::Release);
+        match begin_media(self.host, self.forwarded, self.sealed, &info, sink, cmd, self.shared.clone()) {
+            Ok(receiver) => {
+                *media = Some(receiver);
+                self.shared.streaming.store(true, Ordering::Release);
+                tracing::info!("the stream goes on at {}x{}", info.width, info.height);
+            }
+            Err(error) => *self.shared.stopped.lock().unwrap() = Some(format!("{error:#}")),
+        }
+    }
+}
+
+/// Configures the sink for a stream and starts receiving it.
+fn begin_media(host: SocketAddr, forwarded: Option<SocketAddr>, sealed: bool, info: &StreamInfo, mut sink: Box<dyn MediaSink>, cmd: mpsc::UnboundedSender<Cmd>, shared: Arc<Shared>) -> Result<MediaReceiver> {
+    let mut address = host;
+    address.set_port(if info.media_port != 0 { info.media_port } else { MEDIA_PORT });
+    let address = forwarded.unwrap_or(address);
+    let epoch = u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1);
+    *shared.cursor.lock().unwrap() = Default::default();
+    shared.cursor_epoch.store(epoch, Ordering::Relaxed);
+    shared.adopt_early_bitmap(epoch);
+    sink.configure(info)?;
+    *shared.size.lock().unwrap() = (info.width, info.height);
+    MediaReceiver::start(address, info, sealed, sink, cmd, shared)
 }
 
 pub struct ConnectOptions {
@@ -380,10 +436,19 @@ impl Client {
             stopped: Mutex::new(None),
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
+            room: Mutex::new(None),
+            size: Mutex::new((0, 0)),
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
-        rt.spawn(control_task(tx, rx, cmd_rx, shared.clone(), host_fp, our_fp));
+        let media = Arc::new(Mutex::new(None));
+        let forwarded_media = forwarded.map(|(_, media)| media);
+        let follow = Follow {
+            media: media.clone(), cmd: cmd_tx.downgrade(), shared: shared.clone(),
+            host: host_addr, forwarded: forwarded_media,
+            sealed: welcome.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::SEALED_PROBE)),
+        };
+        rt.spawn(control_task(tx, rx, cmd_rx, shared.clone(), host_fp, our_fp, follow));
         rt.spawn(input_worker::run(conn.clone(), in_rx, shared.clone()));
         rt.spawn(feedback_task(conn.clone(), shared.clone()));
         rt.spawn(cursor_positions(conn.clone(),shared.clone()));
@@ -396,14 +461,14 @@ impl Client {
             input: in_tx,
             shared,
             host_addr,
-            forwarded_media: forwarded.map(|(_, media)| media),
+            forwarded_media,
             saved_address,
             our_fp,
             host_name: welcome.host_name.clone(),
             client_name: opts.client_name,
             capabilities: welcome.capabilities.clone(),
             data_dir: opts.data_dir,
-            media: Mutex::new(None),
+            media,
         };
         let _ = client.our_fp;
         Ok((client, welcome))
@@ -736,7 +801,7 @@ impl Client {
     }
 
     /// Starts a stream with an optional curtain request. The host must advertise and grant it.
-    pub fn start_session(&self, req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<control::CurtainMode>, mut sink: impl MediaSink) -> Result<StreamInfo> {
+    pub fn start_session(&self, req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<control::CurtainMode>, sink: impl MediaSink) -> Result<StreamInfo> {
         if curtain.is_some() {
             anyhow::ensure!(
                 self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::CURTAIN)),
@@ -781,6 +846,58 @@ impl Client {
         Ok(info)
     }
 
+    /// Whether more than one viewer can see this host's stream (DESK-6, `MULTI_VIEWER`).
+    pub fn supports_viewers(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::MULTI_VIEWER))
+    }
+
+    /// Asks the host to say who is in the stream as that changes, and says now. A viewer in
+    /// control must do this for others to be able to ask it to watch.
+    pub fn follow_viewers(&self) -> Result<ViewerRoom> {
+        anyhow::ensure!(self.supports_viewers(), "this host takes one viewer at a time");
+        self.call(|reply| Cmd::Room { msg: ClientMsg::FollowViewers, reply })
+    }
+
+    /// The viewers of the stream, as the host last said, once following.
+    pub fn viewers(&self) -> Option<ViewerRoom> { self.shared.room.lock().unwrap().clone() }
+
+    /// The size of the stream being received, which changes without a call when the stream this
+    /// viewer watches goes on at another size.
+    pub fn stream_size(&self) -> (u32, u32) { *self.shared.size.lock().unwrap() }
+
+    /// Asks the viewer in control to let this viewer watch the stream, and waits for the answer,
+    /// up to a minute. `request` gives this viewer's network settings; `full_chroma` says it can
+    /// decode H.264 4:4:4. When the stream later goes on under new keys, the sink's `configure`
+    /// is called again, on a worker thread.
+    pub fn watch(&self, request: StreamRequest, full_chroma: bool, sink: impl MediaSink) -> Result<StreamInfo> {
+        anyhow::ensure!(self.supports_viewers(), "this host takes one viewer at a time");
+        self.shared.streaming.store(false, Ordering::Release);
+        self.shared.input_only.store(false, Ordering::Release);
+        *self.shared.permissions.lock().unwrap() = None;
+        self.stop_media();
+        *self.shared.stopped.lock().unwrap() = None;
+        self.shared.host_stopped.store(false, Ordering::Release);
+        self.shared.scoped_input.store(true, Ordering::Relaxed);
+        let info = self.call(|reply| Cmd::Watch { request, full_chroma, reply })?;
+        self.start_media(&info, sink)?;
+        Ok(info)
+    }
+
+    /// A watcher asks the viewer in control for control.
+    pub fn ask_control(&self) -> Result<ViewerRoom> {
+        self.call(|reply| Cmd::Room { msg: ClientMsg::AskControl, reply })
+    }
+
+    /// The viewer in control allows or refuses another's ask.
+    pub fn answer_viewer(&self, id: u64, allow: bool) -> Result<ViewerRoom> {
+        self.call(|reply| Cmd::Room { msg: ClientMsg::AnswerViewer { id, allow }, reply })
+    }
+
+    /// The viewer in control gives control to a watcher.
+    pub fn give_control(&self, id: u64) -> Result<ViewerRoom> {
+        self.call(|reply| Cmd::Room { msg: ClientMsg::GiveControl { id }, reply })
+    }
+
     /// Whether the host can give this stream's own monitor a new size (`RESIZE_DISPLAY`).
     pub fn supports_resize_display(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::RESIZE_DISPLAY))
@@ -805,17 +922,9 @@ impl Client {
         Ok(info)
     }
 
-    fn start_media(&self, info: &StreamInfo, mut sink: impl MediaSink) -> Result<()> {
-        let epoch=u64::from_le_bytes(info.token[..8].try_into().unwrap()).max(1);
-        *self.shared.cursor.lock().unwrap()=Default::default();
-        self.shared.cursor_epoch.store(epoch,Ordering::Relaxed);
-        self.shared.adopt_early_bitmap(epoch);
-        if let Err(e) = sink.configure(info) { self.stop(); return Err(e); }
-        let mut media_addr = self.host_addr;
-        media_addr.set_port(if info.media_port != 0 { info.media_port } else { MEDIA_PORT });
-        let media_addr = self.forwarded_media.unwrap_or(media_addr);
+    fn start_media(&self, info: &StreamInfo, sink: impl MediaSink) -> Result<()> {
         let sealed = self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::SEALED_PROBE));
-        let rx = match MediaReceiver::start(media_addr, info, sealed, Box::new(sink), self.cmd.clone(), self.shared.clone()) {
+        let rx = match begin_media(self.host_addr, self.forwarded_media, sealed, info, Box::new(sink), self.cmd.clone(), self.shared.clone()) {
             Ok(rx) => rx,
             Err(e) => { self.stop(); return Err(e); }
         };
@@ -1096,6 +1205,11 @@ impl Drop for Client {
     }
 }
 
+/// What the host sends on the control stream, read on a task of its own: a read can't be
+/// interrupted halfway by a command.
+type Inbox = mpsc::Receiver<HostMsg>;
+
+#[allow(clippy::too_many_arguments)]
 async fn control_task(
     mut tx: quinn::SendStream,
     mut rx: quinn::RecvStream,
@@ -1103,19 +1217,27 @@ async fn control_task(
     shared: Arc<Shared>,
     host_fp: [u8; 32],
     our_fp: [u8; 32],
+    follow: Follow,
 ) {
+    let (inbox_tx, mut inbox) = mpsc::channel(16);
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(msg)) = net::recv_msg::<HostMsg>(&mut rx).await {
+            if inbox_tx.send(msg).await.is_err() { break; }
+        }
+    });
+    let _reader = AbortOnDrop(reader);
     let mut ping = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { return };
-                if let Err(e) = handle_cmd(cmd, &mut tx, &mut rx, &shared, &host_fp, &our_fp).await {
+                if let Err(e) = handle_cmd(cmd, &mut tx, &mut inbox, &shared, &host_fp, &our_fp, &follow).await {
                     tracing::warn!("control: {e:#}");
                 }
             }
-            msg = net::recv_msg::<HostMsg>(&mut rx) => match msg {
-                Ok(Some(m)) => unsolicited(m, &shared),
-                _ => {
+            msg = inbox.recv() => match msg {
+                Some(m) => pushed(m, &shared, &follow),
+                None => {
                     *shared.stopped.lock().unwrap() = Some("control stream closed".into());
                     return;
                 }
@@ -1124,6 +1246,25 @@ async fn control_task(
                 let _ = net::send_msg(&mut tx, &ClientMsg::Ping { client_us: now_us() }).await;
             }
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+/// A message the host sent without being asked, or a reply to no command (DESK-6 adds the room
+/// and a watcher's stream going on under new keys).
+fn pushed(m: HostMsg, shared: &Arc<Shared>, follow: &Follow) {
+    match m {
+        HostMsg::StreamStarted(info) => {
+            let follow = follow.clone();
+            // Joining the media thread blocks.
+            tokio::task::spawn_blocking(move || follow.restart(info));
+        }
+        m => unsolicited(m, shared),
     }
 }
 
@@ -1142,34 +1283,46 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
             *shared.stopped.lock().unwrap() = Some(reason);
         }
         HostMsg::SessionAccess(access) => *shared.permissions.lock().unwrap() = Some(access.supported()),
+        HostMsg::Viewers(room) => *shared.room.lock().unwrap() = Some(room),
         HostMsg::Error(e) => tracing::warn!("host error: {e}"),
         other => tracing::debug!("unsolicited {other:?}"),
     }
 }
 
-/// Read a command reply, processing interleaved latency and grant updates.
-async fn next_reply(rx: &mut quinn::RecvStream, shared: &Shared) -> Result<HostMsg> {
+/// The reply a command waits for. The host may push the room, or a watcher's stream going on or
+/// stopping (DESK-6), before it: those are handled as between commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect { Other, Room, Started, Stopped }
+
+/// Read a command reply, processing interleaved latency, grant and room updates.
+async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expect: Expect) -> Result<HostMsg> {
     loop {
-        match net::recv_msg::<HostMsg>(rx).await?.context("connection closed")? {
+        match rx.recv().await.context("connection closed")? {
             m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_)) => unsolicited(m, shared),
+            m @ HostMsg::Viewers(_) if expect != Expect::Room => unsolicited(m, shared),
+            // Stopping anyway
+            HostMsg::StreamStarted(_) if expect == Expect::Stopped => {}
+            m @ HostMsg::StreamStarted(_) if expect != Expect::Started => pushed(m, shared, follow),
+            m @ HostMsg::StreamStopped { .. } if expect != Expect::Stopped => pushed(m, shared, follow),
             m => return Ok(m),
         }
     }
 }
 
-async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream, shared: &Shared, host_fp: &[u8; 32], our_fp: &[u8; 32]) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared: &Arc<Shared>, host_fp: &[u8; 32], our_fp: &[u8; 32], follow: &Follow) -> Result<()> {
     match cmd {
         Cmd::Pair { pin, client_name, reply } => {
             let r = async {
                 let (side, spake_a) = PairSide::client(&pin);
                 net::send_msg(tx, &ClientMsg::PairStart { client_name, spake: spake_a }).await?;
                 loop {
-                    match next_reply(rx, shared).await? {
+                    match next_reply(rx, shared, follow, Expect::Other).await? {
                         HostMsg::PairAwaitingPin => continue,
                         HostMsg::PairSpake { spake } => {
                             let key = side.finish(&spake).context("SPAKE2 failed")?;
                             net::send_msg(tx, &ClientMsg::PairConfirm { mac: key.mac(pair::CLIENT_ID, our_fp, host_fp) }).await?;
-                            let HostMsg::PairResult { ok, mac } = next_reply(rx, shared).await? else { bail!("expected PairResult") };
+                            let HostMsg::PairResult { ok, mac } = next_reply(rx, shared, follow, Expect::Other).await? else { bail!("expected PairResult") };
                             return Ok(if ok && key.verify(pair::HOST_ID, our_fp, host_fp, &mac) { PairOutcome::Paired } else { PairOutcome::WrongPin });
                         }
                         HostMsg::PairResult { ok: false, .. } => return Ok(PairOutcome::Refused),
@@ -1184,7 +1337,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::ListApps { reply } => {
             let r = async {
                 net::send_msg(tx, &ClientMsg::ListApps).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::Apps(a) => Ok(a),
                     HostMsg::Error(e) => bail!("{e}"),
                     other => bail!("unexpected {other:?}"),
@@ -1196,7 +1349,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::ListDisplays { reply } => {
             let r = async {
                 net::send_msg(tx, &ClientMsg::ListDisplays).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::Displays(list) => Ok(list),
                     HostMsg::Error(e) => bail!("{e}"),
                     other => bail!("unexpected {other:?}"),
@@ -1208,7 +1361,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
             let result = async {
                 let msg = match quit { Some(id) => ClientMsg::QuitApp(id), None => ClientMsg::AppSession };
                 net::send_msg(tx, &msg).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::AppSession(session) => Ok(session),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1219,7 +1372,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::AppArtwork { id, reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::AppArtwork(id.clone())).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::AppArtwork(artwork) if artwork.id == id => Ok(artwork.valid_image()),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1230,7 +1383,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::ListAppDetails { reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::ListAppDetails).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::AppDetails(apps) => Ok(apps),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1241,7 +1394,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::ListWakeTargets { reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::ListWakeTargets).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::WakeTargets(targets) if targets.len() <= 16 => {
                         Ok(targets.into_iter().filter(WakeTarget::valid).collect())
                     }
@@ -1254,7 +1407,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::RelayWake { targets, reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::RelayWake(targets)).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::WakeRelayResult(outcome) => Ok(outcome),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1265,7 +1418,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::VideoCapabilities { decoder, reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::VideoCapabilities(decoder)).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::VideoCapabilities(profiles) if profiles.len() <= VideoProfile::ALL.len() => Ok(profiles),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1282,7 +1435,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
                 };
                 net::send_msg(tx, &msg).await?;
                 loop {
-                    match next_reply(rx, shared).await? {
+                    match next_reply(rx, shared, follow, Expect::Started).await? {
                         HostMsg::StreamStarted(i) => return Ok(i),
                         HostMsg::StreamStopped { .. } => continue,
                         HostMsg::Error(e) => bail!("{e}"),
@@ -1296,7 +1449,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::Resize { msg, reply } => {
             let result = async {
                 net::send_msg(tx, &msg).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Started).await? {
                     HostMsg::StreamStarted(info) => Ok(info),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1307,7 +1460,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::StartInputOnly { reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::StartInputOnly).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Other).await? {
                     HostMsg::InputOnlyStarted { epoch } => Ok(epoch),
                     HostMsg::Error(error) => bail!("{error}"),
                     other => bail!("unexpected {other:?}"),
@@ -1318,7 +1471,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
         Cmd::Stop { reply } => {
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 net::send_msg(tx, &ClientMsg::Stop).await?;
-                match next_reply(rx, shared).await? {
+                match next_reply(rx, shared, follow, Expect::Stopped).await? {
                     HostMsg::StreamStopped { .. } => Ok(()),
                     HostMsg::Error(e) => bail!("{e}"),
                     other => bail!("unexpected stop reply {other:?}"),
@@ -1326,6 +1479,31 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut quinn::RecvSt
             }).await.context("stop acknowledgement timed out").and_then(|r| r);
             let _ = reply.send(result);
         },
+        Cmd::Watch { request, full_chroma, reply } => {
+            let r = async {
+                net::send_msg(tx, &ClientMsg::Watch { request, full_chroma }).await?;
+                match next_reply(rx, shared, follow, Expect::Started).await? {
+                    HostMsg::StreamStarted(info) => Ok(info),
+                    HostMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(r);
+        }
+        Cmd::Room { msg, reply } => {
+            let r = async {
+                net::send_msg(tx, &msg).await?;
+                match next_reply(rx, shared, follow, Expect::Room).await? {
+                    HostMsg::Viewers(room) => {
+                        *shared.room.lock().unwrap() = Some(room.clone());
+                        Ok(room)
+                    }
+                    HostMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(r);
+        }
         Cmd::RequestIdr => {
             net::send_msg(tx, &ClientMsg::RequestIdr).await?;
             shared.stats.lock().unwrap().idr_requests += 1;
@@ -1728,6 +1906,8 @@ mod media_tests {
             stopped: Mutex::new(None),
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
+            room: Mutex::new(None),
+            size: Mutex::new((0, 0)),
         })
     }
 

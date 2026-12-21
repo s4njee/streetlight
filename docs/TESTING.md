@@ -630,6 +630,30 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## More than one viewer (DESK-6, 2026-12-21)
+
+```bash
+cargo test -p streetlight-proto viewer_room
+cargo test -p streetlight-host-core --all-features media
+cargo test -p streetlight-host-core --all-features --test desktop_service a_second_viewer
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/multi-viewer.sh              # two headless viewers, a scratch host in a private network namespace
+```
+
+| Check | Result |
+|---|---|
+| The room's messages are appended to the protocol and round-trip | Pass |
+| The media server sends one stream to two viewers under their own keys; a viewer that leaves gets nothing more | Pass |
+| Service: a second viewer finds the host busy and asks; an older viewer is refused; a refusal, then an allow; one epoch, two keys, frames to both; only the viewer in control types | Pass |
+| Service: a resize carries the watcher to 800 × 600; control asked for and agreed, then given back; the viewer in control leaves and the watcher gets the stream | Pass |
+| Live, two Linux viewers at 1280 × 720 30 Hz, each decoding: Lap watches (717 frames, 0 errors, 30.1 fps), asks for control at 6 s and gets it, and keeps decoding after Desk leaves | Pass |
+| Live: Desk leaves while in control; Lap gets control and the stream goes on (645 frames, 0 errors) | Pass |
+| Mac (`build.sh --checks`): a room decodes, and an ask shows once | Pass |
+| iPad: `testABusyDesktopIsWatchedAndControlIsAskedFor` | Built, not run: the MacBook's simulator support is out of date |
+| Android: `ViewerRoomTest`; app, test app and lint (no new findings) | Built, not run: a test run uninstalls the app on the attached emulator |
+
+The browser viewer and the windowed Linux viewer have the same panel, checked by `node scripts/check-bridge.mjs`.
+
 ## Sharp text (DESK-5, 2026-12-21)
 
 ```bash

@@ -335,8 +335,70 @@ async function start(app, viewOnly = false) {
     activeApp = app;
     document.body.className = "streaming";
     toast(`${app.name}: ${info.width}×${info.height} @ ${info.fps} fps${info.view_only ? " · View only" : ""}`);
-  } catch (e) { if (id === flow) toast(e.message, true); }
+  } catch (e) {
+    if (id !== flow) return;
+    // Someone else has the desktop: this viewer can ask them to let it watch (DESK-6).
+    if (e.message.includes("host busy") && connected?.capabilities?.extensions?.includes(24) && !app.target && app.id === "desktop") askToWatch();
+    else toast(e.message, true);
+  }
 }
+
+/* ---- more than one viewer (DESK-6) --------------------------------------------------------- */
+function askToWatch() {
+  const id = ++flow;
+  const back = () => { ++flow; showApps(); };
+  current = { back };
+  const ask = async () => {
+    screen("Asking to watch", connected?.host_name, h("p", {}, "Waiting for the viewer in control to answer. They have a minute."),
+      h("span", { class: "spinner" }),
+      h("div", { class: "row" }, h("button", { class: "btn", onclick: async () => { ++flow; await sl.call("disconnect"); showHosts(); } }, "Stop asking")));
+    try {
+      const info = await sl.call("watch");
+      if (id !== flow) return;
+      activeApp = { id: "desktop", name: "Desktop" };
+      document.body.className = "streaming";
+      toast(`Watching · ${info.width}×${info.height} · press Ctrl Alt Shift C for viewers and chat`);
+    } catch (e) { if (id === flow) { toast(e.message, true); showApps(); } }
+  };
+  screen("Someone is using this computer", connected?.host_name,
+    h("p", {}, "Another viewer has this desktop now. You can ask them to let you watch: they'll be asked on their screen, and can later hand you control."),
+    h("div", { class: "row" }, h("button", { class: "btn primary", onclick: ask }, "Ask to watch"), h("button", { class: "btn", onclick: back }, "Back")));
+}
+
+/* The panel's list of viewers: the one in control answers asks and hands control over; a watcher
+   asks for it. */
+let viewersBox = null;
+function viewersPanel(v, run, say) {
+  viewersBox = h("div", {});
+  showViewers(v, run, say);
+  return [h("h2", {}, "Viewers"), viewersBox];
+}
+function showViewers(v, run = viewersBox?.run, say = viewersBox?.say) {
+  if (!viewersBox || !v?.room) return;
+  Object.assign(viewersBox, { run, say });
+  const room = v.room, mine = room.viewers.find(x => x.you)?.control;
+  const act = (label, cmd, args, done, primary = false) => {
+    const b = h("button", { class: "btn" + (primary ? " primary" : ""), onclick: () => run(b, async () => {
+      const r = await sl.call(cmd, args);
+      showViewers(r);
+      if (done) say(done);
+    }) }, label);
+    return b;
+  };
+  const rows = room.viewers.map(x => h("div", { class: "row" },
+    h("span", {}, x.name + (x.you ? " (you)" : "")), h("span", { class: "muted" }, x.control ? "in control" : "watching"),
+    h("div", { class: "spacer" }),
+    mine && !x.control ? act("Give control", "giveControl", { id: x.id }, `${x.name} has control now.`) : null));
+  const asks = room.asking.map(a => h("div", { class: "row" },
+    h("span", {}, a.control ? `${a.name} asks for control` : `${a.name} asks to watch`), h("div", { class: "spacer" }),
+    act("Allow", "answerViewer", { id: a.id, allow: true }, null, true), act("Refuse", "answerViewer", { id: a.id, allow: false })));
+  const mineRow = !mine && room.viewers.length ? [room.waiting
+    ? h("p", { class: "muted" }, "You asked for control: waiting for an answer.")
+    : h("div", { class: "row" }, act("Ask for control", "askControl", {}, "Asked the viewer in control."))] : [];
+  viewersBox.replaceChildren(...[...asks, ...rows, ...mineRow,
+    room.viewers.length < 2 && mine ? h("p", { class: "muted" }, "Nobody else is watching. Others who ask will show up here.") : null].filter(Boolean));
+}
+sl.on("viewers", v => showViewers(v));
 
 async function reconnect(saved, app) {
   const id = ++flow;
@@ -447,6 +509,9 @@ sl.on("streamPanel", f => {
     ...filesPanel(f, run, say),
     ...(f.chat ? chatPanel(id, say) : [h("h2", {}, "Chat"), h("p", { class: "muted" }, "Chat isn't available for this device on this host.")]),
     status);
+  // Below the panel's heading and its Close button
+  if (f.viewers) $panel.firstChild.after(...viewersPanel(f.viewers, run, say));
+  else viewersBox = null;
   document.body.classList.add("panel");
   ($panel.querySelector("input:not([disabled])") || $panel.querySelector("button"))?.focus();
 });

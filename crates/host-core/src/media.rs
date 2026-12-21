@@ -58,21 +58,44 @@ impl SessionKeys {
     }
 }
 
-struct Shared {
-    session: Option<SessionKeys>,
-    /// Opens the session's sealed probes
-    cipher: Option<MediaCipher>,
+/// One viewer of the stream: its keys, and where its probes say it is.
+struct Destination {
+    keys: SessionKeys,
+    /// Opens this viewer's sealed probes
+    cipher: MediaCipher,
     /// The address of the viewer's control connection. Plain probes count only from there.
-    viewer: Option<IpAddr>,
+    viewer: IpAddr,
     /// The counter of the last sealed probe accepted. After one, plain probes are refused.
     last_sealed: Option<u32>,
     warned: bool,
     peer: Option<SocketAddr>,
+    /// Whether it gets the stream's sound
+    audio: bool,
+}
+
+impl Destination {
+    fn new(keys: SessionKeys, viewer: IpAddr, audio: bool) -> Self {
+        Self { cipher: MediaCipher::new(&keys.key), keys, viewer: viewer.to_canonical(), last_sealed: None, warned: false, peer: None, audio }
+    }
+}
+
+/// The viewer `begin` starts a stream for, when the caller doesn't name one.
+pub const FIRST_VIEWER: u64 = 0;
+
+struct Shared {
+    /// Every viewer of the stream, by the caller's id for it (DESK-6). All share the stream's
+    /// epoch, the first eight bytes of their tokens; each has its own key.
+    viewers: std::collections::BTreeMap<u64, Destination>,
+    /// The stream's epoch while there is one
+    epoch: Option<u64>,
     generation: u64,
     idr_requests: u64,
     /// Datagrams the probe thread has looked at, for tests
     checked: u64,
 }
+
+/// The epoch a token belongs to.
+pub fn token_epoch(token: &[u8; 16]) -> u64 { u64::from_le_bytes(token[..8].try_into().unwrap()).max(1) }
 
 #[derive(Clone)]
 pub struct MediaServer {
@@ -129,12 +152,8 @@ impl MediaServer {
         );
         let sock = Arc::new(sock);
         let shared = Arc::new(Mutex::new(Shared {
-            session: None,
-            cipher: None,
-            viewer: None,
-            last_sealed: None,
-            warned: false,
-            peer: None,
+            viewers: Default::default(),
+            epoch: None,
             generation: 0,
             idr_requests: 0,
             checked: 0,
@@ -165,14 +184,36 @@ impl MediaServer {
     /// Start sending a session's media. `viewer` is the address of its control connection: an
     /// older viewer's plain probe is accepted only from there.
     pub fn begin(&self, keys: SessionKeys, viewer: IpAddr) {
+        self.begin_for(FIRST_VIEWER, keys, viewer, true);
+    }
+
+    /// Start a stream for one viewer, `id`, with or without its sound; any other viewer of the
+    /// last one stops.
+    pub fn begin_for(&self, id: u64, keys: SessionKeys, viewer: IpAddr, audio: bool) {
         let mut s = self.shared.lock().unwrap();
-        s.cipher = Some(MediaCipher::new(&keys.key));
-        s.session = Some(keys);
-        s.viewer = Some(viewer.to_canonical());
-        (s.last_sealed, s.warned) = (None, false);
+        s.epoch = Some(token_epoch(&keys.token));
+        s.viewers = [(id, Destination::new(keys, viewer, audio))].into();
         s.idr_requests = 0;
-        s.peer = None;
         s.generation += 1;
+    }
+
+    /// Another viewer of the stream (DESK-6), or the same one under new keys. Its token must be in
+    /// the stream's epoch.
+    pub fn watch(&self, id: u64, keys: SessionKeys, viewer: IpAddr, audio: bool) -> bool {
+        let mut s = self.shared.lock().unwrap();
+        if s.epoch != Some(token_epoch(&keys.token)) { return false; }
+        s.viewers.insert(id, Destination::new(keys, viewer, audio));
+        true
+    }
+
+    /// Stop sending to one viewer; the stream goes on for the others.
+    pub fn unwatch(&self, id: u64) {
+        self.shared.lock().unwrap().viewers.remove(&id);
+    }
+
+    /// The viewers the stream goes to.
+    pub fn viewers(&self) -> Vec<u64> {
+        self.shared.lock().unwrap().viewers.keys().copied().collect()
     }
 
     pub fn record_idr_request(&self) {
@@ -181,9 +222,8 @@ impl MediaServer {
 
     pub fn end(&self) {
         let mut s = self.shared.lock().unwrap();
-        s.session = None;
-        (s.cipher, s.viewer, s.last_sealed) = (None, None, None);
-        s.peer = None;
+        s.viewers.clear();
+        s.epoch = None;
         s.generation += 1;
     }
 
@@ -196,7 +236,7 @@ impl MediaServer {
     pub fn send_if_epoch(&self, epoch: u64, m: MediaMsg) -> bool {
         let generation = {
             let shared = self.shared.lock().unwrap();
-            if !shared.session.as_ref().is_some_and(|s| u64::from_le_bytes(s.token[..8].try_into().unwrap()).max(1) == epoch) { return false; }
+            if shared.epoch != Some(epoch) { return false; }
             shared.generation
         };
         self.enqueue(generation, m)
@@ -209,6 +249,11 @@ impl MediaServer {
             Err(TrySendError::Disconnected(_)) => false,
         }
     }
+
+    #[cfg(test)]
+    fn peer(&self, id: u64) -> Option<SocketAddr> {
+        self.shared.lock().unwrap().viewers.get(&id).and_then(|d| d.peer)
+    }
 }
 
 fn probe_loop(sock: &UdpSocket, shared: &Mutex<Shared>, stop: &AtomicBool) {
@@ -219,34 +264,54 @@ fn probe_loop(sock: &UdpSocket, shared: &Mutex<Shared>, stop: &AtomicBool) {
         };
         let mut s = shared.lock().unwrap();
         s.checked += 1;
-        let probe = match (&s.session, &s.cipher) {
-            (Some(session), Some(cipher)) => check_probe(&mut buf[..n], &session.token, cipher),
-            _ => None,
-        };
-        let accept = match probe {
-            // A copy of a sealed probe has an old counter.
-            Some(Probe::Sealed(counter)) => {
-                let newer = s.last_sealed.is_none_or(|last| counter > last);
-                if newer { s.last_sealed = Some(counter); }
-                newer
-            }
-            // A plain probe shows the token, so a copy may come from anywhere. Since the viewer
-            // can seal, any plain probe is a copy.
-            Some(Probe::Plain) => {
-                let from_viewer = s.last_sealed.is_none() && s.viewer == Some(from.ip().to_canonical());
-                if !from_viewer && !s.warned {
-                    s.warned = true;
-                    tracing::warn!("media probe from {from} ignored: an older viewer's probe must come from its own address");
+        // Each viewer has its own key, so a sealed probe opens for one of them only. A plain
+        // probe carries its viewer's whole token.
+        for destination in s.viewers.values_mut() {
+            let mut packet = buf[..n].to_vec();
+            let probe = check_probe(&mut packet, &destination.keys.token, &destination.cipher);
+            let accept = match probe {
+                // A copy of a sealed probe has an old counter.
+                Some(Probe::Sealed(counter)) => {
+                    let newer = destination.last_sealed.is_none_or(|last| counter > last);
+                    if newer { destination.last_sealed = Some(counter); }
+                    newer
                 }
-                from_viewer
+                // A plain probe shows the token, so a copy may come from anywhere. Since the viewer
+                // can seal, any plain probe is a copy.
+                Some(Probe::Plain) => {
+                    let from_viewer = destination.last_sealed.is_none() && destination.viewer == from.ip().to_canonical();
+                    if !from_viewer && !destination.warned {
+                        destination.warned = true;
+                        tracing::warn!("media probe from {from} ignored: an older viewer's probe must come from its own address");
+                    }
+                    from_viewer
+                }
+                None => continue,
+            };
+            if accept && destination.peer != Some(from) {
+                let kind = if matches!(probe, Some(Probe::Sealed(_))) { "sealed" } else { "plain" };
+                tracing::info!("media peer is {from} ({kind} probe)");
+                destination.peer = Some(from);
             }
-            None => false,
-        };
-        if accept && s.peer != Some(from) {
-            let kind = if matches!(probe, Some(Probe::Sealed(_))) { "sealed" } else { "plain" };
-            tracing::info!("media peer is {from} ({kind} probe)");
-            s.peer = Some(from);
+            break;
         }
+    }
+}
+
+/// What the sender keeps for one viewer: its packetizers, under the key they were made with.
+struct Sender {
+    key: [u8; 16],
+    video: Packetizer,
+    audio: Packetizer,
+    vseq: u32,
+    aseq: u32,
+}
+
+impl Sender {
+    fn new(keys: &SessionKeys) -> Self {
+        let afec = FecConfig { percent: 50, min_parity: 1, ..keys.fec };
+        Self { key: keys.key, video: Packetizer::new(keys.fec, MediaCipher::new(&keys.key)),
+            audio: Packetizer::new(afec, MediaCipher::new(&keys.key)), vseq: 0, aseq: 0 }
     }
 }
 
@@ -259,10 +324,7 @@ fn send_loop(
     segmented: bool,
 ) {
     let mut generation = u64::MAX;
-    let mut video: Option<Packetizer> = None;
-    let mut audio: Option<Packetizer> = None;
-    let (mut vseq, mut aseq) = (0u32, 0u32);
-    let mut pace_mbps = 0;
+    let mut senders: std::collections::BTreeMap<u64, Sender> = Default::default();
     let gso = if segmented { state.max_gso_segments().clamp(1, 64) } else { 1 };
     let mut stats = SendStats::default();
     let mut last_log = Instant::now();
@@ -273,94 +335,89 @@ fn send_loop(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let peer = {
+        let is_audio = matches!(msg, MediaMsg::Audio { .. });
+        // Where this message goes: each viewer with a known address, and its keys.
+        let targets: Vec<(u64, SessionKeys, SocketAddr)> = {
             let s = shared.lock().unwrap();
             if s.generation != message_generation { continue; }
             if s.generation != generation {
                 generation = s.generation;
-                (vseq, aseq) = (0, 0);
+                senders.clear();
                 stats = SendStats::default();
                 last_idr_requests = 0;
                 last_log = Instant::now();
-                if let Some(k) = &s.session {
-                    video = Some(Packetizer::new(k.fec, MediaCipher::new(&k.key)));
-                    let afec = FecConfig {
-                        percent: 50,
-                        min_parity: 1,
-                        ..k.fec
-                    };
-                    audio = Some(Packetizer::new(afec, MediaCipher::new(&k.key)));
-                    pace_mbps = k.pace_mbps;
-                } else {
-                    (video, audio) = (None, None);
-                }
             }
-            s.peer
+            senders.retain(|id, sender| s.viewers.get(id).is_some_and(|d| d.keys.key == sender.key));
+            s.viewers.iter().filter(|(_, d)| !is_audio || d.audio)
+                .filter_map(|(&id, d)| d.peer.map(|peer| (id, d.keys.clone(), peer))).collect()
         };
-        let Some(peer) = peer else { continue };
+        if targets.is_empty() { continue; }
         let origin = match &msg {
             MediaMsg::TaggedVideo { origin, .. } => origin.flags(),
             _ => 0,
         };
-        let (batch, paced) = match msg {
-            MediaMsg::Video {
-                data,
-                keyframe,
-                capture_us,
-            } | MediaMsg::TaggedVideo { data, keyframe, capture_us, .. } => {
-                let Some(p) = video.as_mut() else { continue };
-                let f = origin | if keyframe { flags::KEYFRAME } else { 0 };
-                let b = p.packetize(StreamKind::Video, vseq, capture_us, f, &data);
-                vseq = vseq.wrapping_add(1);
+        match &msg {
+            MediaMsg::Video { keyframe, .. } | MediaMsg::TaggedVideo { keyframe, .. } => {
                 stats.frames += 1;
-                stats.keyframes += u64::from(keyframe);
-                (b, pace_mbps)
+                stats.keyframes += u64::from(*keyframe);
             }
-            MediaMsg::Audio { data, capture_us } => {
-                let Some(p) = audio.as_mut() else { continue };
-                let b = p.packetize(StreamKind::Audio, aseq, capture_us, 0, &data);
-                aseq = aseq.wrapping_add(1);
-                (b, 0)
-            }
-        };
-        let start = Instant::now();
-        let mut sent = 0usize;
-        // One GSO send must stay under the 64 KiB UDP datagram limit.
-        let per_send = gso.min(65_000 / batch.packet_len).max(1);
-        for chunk in batch.buf.chunks(batch.packet_len * per_send) {
-            if stop.load(Ordering::Relaxed) { return; }
-            let t = Transmit {
-                destination: peer,
-                ecn: None,
-                contents: chunk,
-                segment_size: (chunk.len() > batch.packet_len).then_some(batch.packet_len),
-                src_ip: None,
+            MediaMsg::Audio { .. } => {}
+        }
+        for (id, keys, peer) in targets {
+            let sender = senders.entry(id).or_insert_with(|| Sender::new(&keys));
+            let (batch, paced) = match &msg {
+                MediaMsg::Video { data, keyframe, capture_us } | MediaMsg::TaggedVideo { data, keyframe, capture_us, .. } => {
+                    let f = origin | if *keyframe { flags::KEYFRAME } else { 0 };
+                    let b = sender.video.packetize(StreamKind::Video, sender.vseq, *capture_us, f, data);
+                    sender.vseq = sender.vseq.wrapping_add(1);
+                    (b, keys.pace_mbps)
+                }
+                MediaMsg::Audio { data, capture_us } => {
+                    let b = sender.audio.packetize(StreamKind::Audio, sender.aseq, *capture_us, 0, data);
+                    sender.aseq = sender.aseq.wrapping_add(1);
+                    (b, 0)
+                }
             };
-            if let Err(e) = send_with_retry(sock, state, &t) {
-                tracing::debug!("send: {e}");
-                stats.dropped += 1;
-            }
-            sent += chunk.len();
-            if paced > 0 {
-                // bytes * 8 / (Mbit/s) = µs
-                let due = Duration::from_micros((sent as u64 * 8) / paced as u64);
-                while start.elapsed() < due {
-                    if stop.load(Ordering::Relaxed) { return; }
-                    std::hint::spin_loop();
+            let start = Instant::now();
+            let mut sent = 0usize;
+            // One GSO send must stay under the 64 KiB UDP datagram limit.
+            let per_send = gso.min(65_000 / batch.packet_len).max(1);
+            for chunk in batch.buf.chunks(batch.packet_len * per_send) {
+                if stop.load(Ordering::Relaxed) { return; }
+                let t = Transmit {
+                    destination: peer,
+                    ecn: None,
+                    contents: chunk,
+                    segment_size: (chunk.len() > batch.packet_len).then_some(batch.packet_len),
+                    src_ip: None,
+                };
+                if let Err(e) = send_with_retry(sock, state, &t) {
+                    tracing::debug!("send: {e}");
+                    stats.dropped += 1;
+                }
+                sent += chunk.len();
+                if paced > 0 {
+                    // bytes * 8 / (Mbit/s) = µs
+                    let due = Duration::from_micros((sent as u64 * 8) / paced as u64);
+                    while start.elapsed() < due {
+                        if stop.load(Ordering::Relaxed) { return; }
+                        std::hint::spin_loop();
+                    }
                 }
             }
+            stats.bytes += batch.buf.len() as u64;
         }
-        stats.bytes += batch.buf.len() as u64;
         if last_log.elapsed() > Duration::from_secs(5) {
             let secs = last_log.elapsed().as_secs_f64();
             let idr_requests = shared.lock().unwrap().idr_requests;
             tracing::info!(
-                "media: {:.1} fps, {:.1} Mbit/s (incl. FEC), {} send errors, {} IDR requests, {} keyframes sent",
+                "media: {:.1} fps, {:.1} Mbit/s (incl. FEC), {} send errors, {} IDR requests, {} keyframes sent, {} viewers",
                 stats.frames as f64 / secs,
                 stats.bytes as f64 * 8.0 / secs / 1e6,
                 stats.dropped,
                 idr_requests.saturating_sub(last_idr_requests),
                 stats.keyframes,
+                senders.len(),
             );
             last_idr_requests = idr_requests;
             stats = SendStats::default();
@@ -415,7 +472,7 @@ mod tests {
             receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             receiver.send_to(&plain_probe(&token), ("127.0.0.1", port)).unwrap();
             wait(&server, 1);
-            assert!(server.shared.lock().unwrap().peer.is_some());
+            assert!(server.peer(FIRST_VIEWER).is_some());
             let video = || MediaMsg::Video { data: data.clone(), capture_us: 1234, keyframe: true };
             assert!(!server.send_if_epoch(epoch + 1, video()));
             assert!(server.send_if_epoch(epoch, video()));
@@ -429,6 +486,58 @@ mod tests {
         }
     }
 
+    /// DESK-6: one stream to two viewers, each under its own key, in the same epoch.
+    #[test]
+    fn a_stream_goes_to_each_viewer_under_its_own_key() {
+        let server = MediaServer::bind_at("127.0.0.1:0".parse().unwrap()).unwrap();
+        let host = ("127.0.0.1", server.port);
+        let fec = FecConfig { max_shard_bytes: 400, percent: 0, min_parity: 0 };
+        let first = SessionKeys { key: [1; 16], token: [2; 16], fec, pace_mbps: 0 };
+        let mut token = [2; 16];
+        token[8..].copy_from_slice(&[3; 8]);
+        let second = SessionKeys { key: [4; 16], token, fec, pace_mbps: 0 };
+        server.begin_for(10, first.clone(), "127.0.0.1".parse().unwrap(), true);
+        assert!(!server.watch(11, SessionKeys { token: [5; 16], ..second.clone() }, "127.0.0.1".parse().unwrap(), true),
+            "another epoch's viewer joined");
+        assert!(server.watch(11, second.clone(), "127.0.0.1".parse().unwrap(), false));
+        assert_eq!(server.viewers(), vec![10, 11]);
+        let (a, b) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        for socket in [&a, &b] { socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); }
+        a.send_to(&sealed_probe(&MediaCipher::new(&first.key), &first.token, 1), host).unwrap();
+        b.send_to(&sealed_probe(&MediaCipher::new(&second.key), &second.token, 1), host).unwrap();
+        wait(&server, 2);
+        assert_eq!(server.peer(10), Some(a.local_addr().unwrap()));
+        assert_eq!(server.peer(11), Some(b.local_addr().unwrap()));
+
+        let data: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        let packet = |keys: &SessionKeys, kind, seq| {
+            let mut packetizer = Packetizer::new(if kind == StreamKind::Audio {
+                FecConfig { percent: 50, min_parity: 1, ..fec } } else { fec }, MediaCipher::new(&keys.key));
+            packetizer.packetize(kind, seq, 5, if kind == StreamKind::Video { flags::KEYFRAME } else { 0 }, &data).buf.to_vec()
+        };
+        let epoch = token_epoch(&first.token);
+        assert!(server.send_if_epoch(epoch, MediaMsg::Video { data: data.clone(), keyframe: true, capture_us: 5 }));
+        let mut got = [0; 1600];
+        let n = a.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &packet(&first, StreamKind::Video, 0)[..n]);
+        let n = b.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &packet(&second, StreamKind::Video, 0)[..n], "the second viewer's own key");
+        // Sound only to the viewer that has it.
+        assert!(server.send_if_epoch(epoch, MediaMsg::Audio { data: data.clone(), capture_us: 5 }));
+        let n = a.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &packet(&first, StreamKind::Audio, 0)[..n]);
+        // The first leaves, its parity packets read; the stream goes on for the second.
+        a.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        while a.recv(&mut got).is_ok() {}
+        server.unwatch(10);
+        assert!(server.send_if_epoch(epoch, MediaMsg::Video { data: data.clone(), keyframe: true, capture_us: 5 }));
+        let n = b.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &packet(&second, StreamKind::Video, 1)[..n]);
+        b.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        while b.recv(&mut got).is_ok() {}
+        assert!(a.recv(&mut got).is_err(), "the viewer that left got more");
+    }
+
     /// Someone who sees a probe can't send a copy and take the stream.
     #[test]
     fn copied_probes_cannot_take_the_stream() {
@@ -440,7 +549,7 @@ mod tests {
         server.begin(keys.clone(), "::ffff:127.0.0.1".parse().unwrap());
         let viewer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let other = UdpSocket::bind("127.0.0.2:0").unwrap();
-        let peer = || server.shared.lock().unwrap().peer;
+        let peer = || server.peer(FIRST_VIEWER);
         let mut checked = 0;
         let mut send = |from: &UdpSocket, packet: &[u8]| {
             from.send_to(packet, host).unwrap();
