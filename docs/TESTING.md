@@ -528,5 +528,19 @@ The Mac viewer builds on the MacBook with no Swift warnings, and `build.sh --che
 format: every reply the core sends decodes, both actions encode as the core expects, and the 2 KiB and control
 character limits match.
 
-Not yet checked: the clipboard from either viewer against a host that has one, and the Mac viewer's panel against a
-live host. Both would use a real desktop clipboard or pair with the everyday host.
+### With `wl-clipboard` on the host (2026-12-20)
+
+With `wl-clipboard` 2.3.0 installed, the host advertises its clipboard. The script now runs the viewer in an
+invisible nested KWin (`kwin_wayland --virtual` under its own D-Bus), so the viewer has a clipboard of its own and its
+window stays off the desktop. It saves the desktop clipboard first and puts it back afterwards. It passed:
+
+- the two clipboards are separate
+- **Send my clipboard to the host** put the viewer's text on the desktop clipboard
+- **Copy host text here** fetched the desktop's text, and the viewer reported it copied
+- chat and Escape as before; no host warnings, nothing left behind, the desktop clipboard restored
+
+One hop can't be scripted: the fetched text reaching the viewer's own clipboard. The Wayland log
+(`SL_PANEL_DEBUG=1`) shows why. GTK offers the text with `set_selection(…, 0)`, and KWin cancels it at once,
+because no real input gave the viewer an event serial. A real click gives one.
+
+Not yet checked: that hop by hand, and the Mac viewer's panel against a live host.

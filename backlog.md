@@ -80,9 +80,10 @@ game's launch options. Tests run it against a fake host and a fake gamescope.
 
 **NOW-4 · Clipboard and chat in the Linux/Pi and Mac viewers (M). Built 2026-12-20.**
 Linux has a panel over the stream in `web/client` (Ctrl+Alt+Shift+C, or the stream menu); the
-planned Windows viewer reuses that UI. The Mac has a toolbar popover. Checked: Linux chat
-against the KDE host (`scripts/viewer-panel.sh`). Not yet: the clipboard from either viewer,
-since the KDE host here lacks `wl-clipboard`, and the Mac viewer against a live host.
+planned Windows viewer reuses that UI. The Mac has a toolbar popover. Checked with
+`scripts/viewer-panel.sh`: Linux chat, and the clipboard both ways against the KDE host, except
+the last hop into the viewer's clipboard, which needs a real click. Not yet: that hop by hand,
+and the Mac viewer against a live host.
 *Done when:* both work from each viewer against KDE and Mac hosts. Files are DESK-4.
 
 **NOW-5 · App launcher in the native viewers (M).**
