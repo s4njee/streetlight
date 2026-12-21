@@ -58,6 +58,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var clipboardMessage: String?
 
     let input = RemoteInput()
+    /// Files to and from the host, kept through a reconnect (DESK-4)
+    let files = ViewerFileTransfers()
     /// The Mac's controllers, forwarded while this Mac controls the host
     let controllers = ControllerInput()
     let canHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
@@ -98,6 +100,9 @@ final class ViewerModel: ObservableObject {
     var richClipboard: Bool { capabilities?.richClipboard == true }
     var canSendText: Bool { phase == .viewing && capabilities?.textClipboard == true && access?.view == true && access?.clipboardWrite == true }
     var canChat: Bool { phase == .viewing && capabilities?.sessionChat == true && access?.view == true && access?.chat == true }
+    /// Files each way (DESK-4): the host receives what this Mac sends.
+    var canSendFiles: Bool { capabilities?.fileTransfer == true && access?.view == true && access?.fileReceive == true }
+    var canReceiveFiles: Bool { capabilities?.fileTransfer == true && access?.view == true && access?.fileSend == true }
 
     func scan() {
         guard !scanning else { return }
@@ -349,6 +354,8 @@ final class ViewerModel: ObservableObject {
                     self.epoch = peer.sessionEpoch
                     self.retry = nil
                     self.input.peer = peer
+                    self.files.streamStarted(peer, epoch: self.epoch, host: self.currentFingerprint ?? "",
+                                             send: self.canSendFiles, receive: self.canReceiveFiles)
                     self.phase = .viewing
                     media.setMuted(self.muted)
                 case let .failure(error): self.end(error.localizedDescription)
@@ -386,6 +393,7 @@ final class ViewerModel: ObservableObject {
                     case let .success(info):
                         self.info = info
                         self.epoch = peer.sessionEpoch
+                        self.files.streamRestarted(epoch: self.epoch)
                     case let .failure(error):
                         NSLog("Streetlight: the host's monitor can't follow the window: %@", error.localizedDescription)
                     }
@@ -410,7 +418,7 @@ final class ViewerModel: ObservableObject {
         if let reason = peer.stopReason {
             let plan = currentFingerprint.map { Retry(target: address.trimmingCharacters(in: .whitespacesAndNewlines), fingerprint: $0, app: runningApp) }
             if peer.reconnectable, let plan {
-                end()
+                end(keepFiles: true)
                 retry = plan
                 scheduleRetry()
             } else { end(reason) }
@@ -418,7 +426,10 @@ final class ViewerModel: ObservableObject {
         }
         stats = peer.stats
         // The host can change this device's grant during a stream.
-        if let now = peer.access, now != access { access = now }
+        if let now = peer.access, now != access {
+            access = now
+            files.accessChanged(send: canSendFiles, receive: canReceiveFiles)
+        }
     }
 
     func copyHostText() {
@@ -540,8 +551,10 @@ final class ViewerModel: ObservableObject {
 
     func refreshPicture() { if phase == .viewing { peer?.refreshPicture() } }
 
-    func end(_ message: String? = nil, onFinished: (() -> Void)? = nil) {
+    /// With `keepFiles`, the viewer reconnects: a transfer the dropout stopped waits for it.
+    func end(_ message: String? = nil, keepFiles: Bool = false, onFinished: (() -> Void)? = nil) {
         let wasViewing = phase == .viewing
+        files.streamEnded(keep: keepFiles)
         retryJob?.cancel()
         retryJob = nil
         retry = nil

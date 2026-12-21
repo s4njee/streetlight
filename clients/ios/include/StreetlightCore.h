@@ -88,6 +88,20 @@ bool sl_file_send(const SLClient *c, uint64_t epoch, const char *source,
                   sl_file_progress_cb progress, void *ctx, char **err);
 bool sl_file_receive(const SLClient *c, uint64_t epoch, const char *offer_json, const char *directory,
                      sl_file_progress_cb progress, void *ctx, char **err);
+
+/* A transfer that outlives its connection (DESK-4). sl_file_job_run blocks: 0 finished, 1 failed or
+ * cancelled (err says why), 2 the connection dropped: run it again on the next stream with the
+ * same host to carry on from its last chunk. Stop a running job by returning false from its progress
+ * callback; sl_file_job_cancel ends one that isn't running, such as an interrupted one. */
+typedef struct SLFileJob SLFileJob;
+SLFileJob *sl_file_job_send(const char *source, char **err);
+SLFileJob *sl_file_job_receive(const char *offer_json, const char *directory, char **err);
+char *sl_file_job_name(const SLFileJob *job);
+uint64_t sl_file_job_total(const SLFileJob *job);
+uint8_t sl_file_job_run(const SLFileJob *job, const SLClient *c, uint64_t epoch,
+                        sl_file_progress_cb progress, void *ctx, char **err);
+void sl_file_job_cancel(const SLFileJob *job, const SLClient *c, uint64_t epoch);
+void sl_file_job_free(SLFileJob *job);
 bool sl_reconnectable(const SLClient *c);
 char *sl_discover_json(uint32_t timeout_ms);
 

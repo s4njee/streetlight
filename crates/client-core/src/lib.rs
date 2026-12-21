@@ -6,10 +6,11 @@
 mod impairment;
 mod clock;
 mod input_worker;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod file_exchange;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios"))]
-pub use file_exchange::WAITING_FOR_HOST as FILE_WAITING_FOR_HOST;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "ios"))]
+pub use file_exchange::{FileJob, Interrupted, MOVING as FILE_MOVING, WAITING_FOR_HOST as FILE_WAITING_FOR_HOST,
+    interrupted as file_interrupted};
 pub mod audio;
 pub mod latency;
 pub mod discovery;
@@ -711,6 +712,10 @@ impl Client {
             _ => {}
         }
         Ok(reply)
+    }
+
+    pub fn supports_file_transfer(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&transfer::FILE_TRANSFER))
     }
 
     pub fn supports_dragged_file(&self) -> bool {

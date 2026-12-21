@@ -50,7 +50,7 @@ enum ViewerChatReply: Decodable, Equatable, Sendable {
     }
 }
 
-/// Clipboard and chat for the stream on screen, in a popover from the toolbar. Chat is pulled,
+/// Clipboard, files and chat for the stream on screen, in a popover from the toolbar. Chat is pulled,
 /// never pushed, so it polls only while this is open.
 struct ViewerSessionPanel: View {
     @ObservedObject var model: ViewerModel
@@ -78,6 +78,8 @@ struct ViewerSessionPanel: View {
             } else {
                 Text("This Mac can't use the host's clipboard.").foregroundStyle(Chrome.muted)
             }
+            Divider()
+            ViewerFilesSection(files: model.files)
             Divider()
             Text("Chat").font(.headline)
             if model.canChat || closed { chat } else {

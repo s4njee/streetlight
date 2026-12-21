@@ -20,6 +20,8 @@ internal data class VideoSpec(
     val audio: Boolean, val control: Boolean,
     val clipboardRead: Boolean = false, val clipboardWrite: Boolean = false,
     val chat: Boolean = false,
+    /** The host takes files from this device, and offers it files (DESK-4) */
+    val fileReceive: Boolean = false, val fileSend: Boolean = false,
     /** The host's sound: 2, 6 (5.1) or 8 (7.1) channels */
     val audioChannels: Int = 2,
 ) {
@@ -35,6 +37,8 @@ internal data class VideoSpec(
         info.optJSONObject("permissions")?.optBoolean("clipboard_read") == true,
         info.optJSONObject("permissions")?.optBoolean("clipboard_write") == true,
         info.optJSONObject("permissions")?.optBoolean("chat") == true,
+        info.optJSONObject("permissions")?.optBoolean("file_receive") == true,
+        info.optJSONObject("permissions")?.optBoolean("file_send") == true,
         info.optInt("audio_channels", 2)) {
         require(info.optString("color") in setOf("Sdr709", "Sdr601Full")) { "The host returned an unsupported color format." }
     }

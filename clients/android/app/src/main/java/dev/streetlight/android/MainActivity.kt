@@ -23,6 +23,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.LinearProgressIndicator
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -428,6 +431,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                      fullscreen: Boolean, toggleFullscreen: () -> Unit) {
     val info = model.stream
     var clipboard by remember(info?.generation) { mutableStateOf(false) }
+    var files by remember { mutableStateOf(false) }
     var chat by remember(info?.generation) { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
@@ -533,6 +537,9 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                     Text(if (clipboard) "Hide clipboard" else "Clipboard")
                 }
             }
+            if (model.files.canSend || model.files.canReceive || model.files.shown != null) {
+                TextButton(onClick = { model.pauseControl(); files = !files }) { Text(if (files) "Hide files" else "Files") }
+            }
             if (model.canControl) {
                 TextButton(onClick = {
                     if (model.controlling) model.pauseControl()
@@ -568,6 +575,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                 enabled = !model.clipboardBusy) { Text("Copy host clipboard") }
             model.clipboardStatus?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelSmall) }
         }
+        if (files) FilesPanel(model.files)
         }
     }
     if (chat && model.canChat && info != null) {
@@ -576,6 +584,50 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     if (help) AlertDialog(onDismissRequest = { help = false }, title = { Text("Viewer gestures") },
         text = { Text("Slide to move the pointer. Tap to click, tap with two fingers to right-click, hold to drag, and slide with two fingers to scroll. Pinch to zoom. In view-only, drag to pan a zoomed picture. Direct touch is available only when the host supports it.") },
         confirmButton = { TextButton(onClick = { help = false }) { Text("Done") } })
+}
+
+/** Files each way (DESK-4): the system's pickers choose what to send and where to save. */
+@Composable private fun FilesPanel(files: ViewerFiles) {
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { files.send(it) } }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        uri?.let { files.receive(it) }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (files.canSend) TextButton(onClick = { pick.launch(arrayOf("*/*")) }, enabled = !files.busy) { Text("Send a file") }
+            if (files.canReceive) TextButton(onClick = files::checkOffer, enabled = !files.checking) { Text("Check for the host's file") }
+        }
+        files.offer?.takeIf { !it.folder }?.let { offer ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${offer.name}, ${byteText(offer.size)}", Modifier.weight(1f, fill = false), maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { save.launch(offer.name) }, enabled = !files.busy) { Text("Save it") }
+            }
+        }
+        files.shown?.let { shown ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(when {
+                        shown.paused -> "${shown.name} is paused: the connection dropped. It goes on when the viewer reconnects."
+                        shown.waiting -> "Waiting for the host to accept ${shown.name}…"
+                        else -> "${if (shown.sending) "Sending" else "Receiving"} ${shown.name}: ${byteText(shown.done)} of ${byteText(shown.total)}"
+                    }, style = MaterialTheme.typography.bodySmall)
+                    if (!shown.paused && !shown.waiting && shown.total > 0)
+                        LinearProgressIndicator(progress = { shown.done.toFloat() / shown.total }, modifier = Modifier.fillMaxWidth())
+                }
+                TextButton(onClick = files::cancel) { Text("Cancel") }
+            }
+        }
+        files.message?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelSmall) }
+        if (files.canSend) Text("Or drop a file on the stream from another app.", color = Muted, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+private fun byteText(bytes: Long): String = when {
+    bytes >= 1L shl 30 -> "%.1f GB".format(bytes / (1L shl 30).toDouble())
+    bytes >= 1L shl 20 -> "%.1f MB".format(bytes / (1L shl 20).toDouble())
+    bytes >= 1024 -> "${bytes / 1024} KB"
+    else -> "$bytes bytes"
 }
 
 @Composable

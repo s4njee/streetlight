@@ -246,6 +246,8 @@ mod files_unavailable {
         pub fn close(&self) {}
         pub fn exchange(&self, _: Action) -> Reply { Reply::Failed(Failure::Denied) }
         pub fn claim_dragged_file(&self, _: impl FnOnce() -> Option<std::path::PathBuf>) -> Reply { Reply::Failed(Failure::Denied) }
+        pub fn busy(&self) -> bool { false }
+        pub fn regrant(&self, _: Permissions) {}
     }
 }
 
@@ -352,6 +354,11 @@ struct Pcm {
     next_us: u32,
 }
 
+/// How long a dropped viewer's transfers wait for it: as long as a transfer may sit idle.
+const KEEP_FILES: Duration = Duration::from_secs(120);
+
+struct KeptFiles { viewer: String, files: Arc<SessionFiles>, since: Instant }
+
 struct State {
     platform: Arc<dyn DesktopPlatform>,
     config: Config,
@@ -363,6 +370,8 @@ struct State {
     wake_sent: Mutex<BTreeMap<String, Instant>>,
     media: MediaServer,
     session: Mutex<Option<Session>>,
+    /// A dropped viewer's file transfers, kept for its next stream (DESK-4).
+    kept_files: Arc<Mutex<Option<KeptFiles>>>,
     lifecycle: Mutex<()>,
     audio: Mutex<Option<Pcm>>,
     closed: AtomicBool,
@@ -469,6 +478,38 @@ impl State {
         trust.iter().any(|c| c.fingerprint == fingerprint && c.permissions.view && c.apps)
     }
 
+    /// Keeps a dropped viewer's transfers for its return, for as long as a transfer may sit idle.
+    fn keep_files(&self, s: &Session) {
+        let kept = KeptFiles { viewer: s.fingerprint.clone(), files: s.files.clone(), since: Instant::now() };
+        if let Some(old) = self.kept_files.lock().unwrap().replace(kept) { old.files.close(); }
+        let slot = Arc::downgrade(&self.kept_files);
+        let files = Arc::downgrade(&s.files);
+        let _ = std::thread::Builder::new().name("sl-kept-files".into()).spawn(move || {
+            std::thread::sleep(KEEP_FILES);
+            let (Some(slot), Some(files)) = (slot.upgrade(), files.upgrade()) else { return };
+            let mut slot = slot.lock().unwrap();
+            if slot.as_ref().is_some_and(|kept| Arc::ptr_eq(&kept.files, &files)) {
+                slot.take();
+                files.close();
+            }
+        });
+    }
+
+    /// A new stream's file room: the one its viewer dropped out of, if that's still kept.
+    fn files_for(&self, fingerprint: &str, grants: Permissions) -> Arc<SessionFiles> {
+        match self.kept_files.lock().unwrap().take() {
+            Some(kept) if kept.viewer == fingerprint && kept.since.elapsed() < KEEP_FILES => {
+                kept.files.regrant(grants);
+                kept.files
+            }
+            Some(kept) => {
+                kept.files.close();
+                Arc::new(SessionFiles::new(grants))
+            }
+            None => Arc::new(SessionFiles::new(grants)),
+        }
+    }
+
     fn stop_locked(&self, owner: Option<u64>, reason: SessionEnd) {
         let session = {
             let mut s = self.session.lock().unwrap();
@@ -479,7 +520,7 @@ impl State {
             s.take()
         };
         if let Some(s) = session {
-            s.files.close();
+            if reason == SessionEnd::Lost && s.files.busy() { self.keep_files(&s) } else { s.files.close() }
             if s.video.is_some() {
                 self.media.end();
                 self.audio.lock().unwrap().take();
@@ -773,7 +814,7 @@ impl Host for State {
         self.audio_packets.store(0, Ordering::Release);
         *self.session.lock().unwrap() = Some(Session {
             owner, epoch, ready: false, scoped: true, client, fingerprint: fingerprint.into(), video: None,
-            access, chat: ChatRoom::new(false), files: Arc::new(SessionFiles::new(access)),
+            access, chat: ChatRoom::new(false), files: self.files_for(fingerprint, access),
         });
         if self.input_only_access(fingerprint).is_none() {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
@@ -1121,7 +1162,7 @@ impl State {
         };
         let granted = Permissions::basic(true, access.control && self.control_enabled.load(Ordering::Acquire), audio_enabled)
             .with_clipboard(access, self.platform.clipboard_available()).with_chat(access, true).with_files(access, self.config.files);
-        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: Arc::new(SessionFiles::new(granted)) });
+        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted) });
         if let Err(reason) = started {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
             bail!("{reason}");
@@ -1268,7 +1309,7 @@ impl Service {
         let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
-            session: Mutex::new(None), lifecycle: Mutex::new(()), audio: Mutex::new(None),
+            session: Mutex::new(None), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });

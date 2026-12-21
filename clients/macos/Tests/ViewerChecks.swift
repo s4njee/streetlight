@@ -558,6 +558,7 @@ struct ViewerChecks {
         speakerChecks()
         resizeChecks()
         MainActor.assumeIsolated { clipboardChecks() }
+        fileChecks()
         print("PASS geometry, codec framing, input mapping and labeling, chat wire, app list, artwork and kept games, and AppKit focus, drag and release")
     }
 
@@ -626,6 +627,19 @@ struct ViewerChecks {
         precondition([ClipContent.text(""), .picture(png), .formatted(html: "", plain: nil)].map(\.kind)
             == ["text", "picture", "formatted text"])
         print("Clipboard checks passed: formatted text, RTF and pictures each way, and a file's icon left out.")
+    }
+
+    /// What the panel shows of the host's offer, and a transfer's failure in words (DESK-4).
+    private static func fileChecks() {
+        let file = try? FileOfferSummary(json: #"{"id":7,"manifest":{"name":"report.pdf","contents":{"File":{"size":4096}}}}"#)
+        precondition(file?.name == "report.pdf" && file?.size == 4096 && file?.folder == false)
+        let folder = try? FileOfferSummary(json: #"{"id":8,"manifest":{"name":"photos","contents":{"Folder":[{"path":["a"],"kind":"Directory"},{"path":["a","b.jpg"],"kind":{"File":{"size":10}}},{"path":["c.jpg"],"kind":{"File":{"size":5}}}]}}}"#)
+        precondition(folder?.folder == true && folder?.size == 15, "a folder's size is its files'")
+        precondition((try? FileOfferSummary(json: "{}")) == nil && (try? FileOfferSummary(json: "not json")) == nil)
+        precondition(FileJobFailure.describe("file transfer failed: DestinationExists").hasPrefix("Something with that name"))
+        precondition(FileJobFailure.describe("") == "The transfer did not complete.")
+        precondition(FileJobFailure.describe("desktop session changed") == "desktop session changed", "unknown text as it is")
+        print("File checks passed: the host's offer for the panel, and failures in words.")
     }
 
     private static func resizeChecks() {

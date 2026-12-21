@@ -99,7 +99,7 @@ struct ViewerRoot: View {
         .sheet(isPresented: $privacy) { ViewerPrivacy() }
         .sheet(isPresented: $clipboard, onDismiss: { model.closeClipboard() }) { clipboardSheet }
         .sheet(isPresented: $chat) { ViewerChatSheet(model: model, dismiss: { chat = false }) }
-        .sheet(isPresented: $files) { ViewerFilesSheet(model: model, dismiss: { files = false }) }
+        .sheet(isPresented: $files) { ViewerFilesSheet(model: model, files: model.files, dismiss: { files = false }) }
     }
 
     private var directory: some View {
@@ -286,6 +286,8 @@ struct ViewerRoot: View {
                         ViewerSurface(media: media, format: model.format, zoom: zoom, model: model)
                             .id(ObjectIdentifier(media))
                             .accessibilityLabel("Remote desktop video")
+                            // A file or folder dropped here from another app goes to the desktop (DESK-4).
+                            .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
                     if model.phase != .viewing {
                         stage

@@ -170,8 +170,8 @@ struct ViewerWindow: View {
                 Button { model.muted.toggle() } label: {
                     Label(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "speaker.slash" : "speaker.wave.2")
                 }.buttonStyle(ChromeButton()).disabled(model.media?.audioWarning != nil)
-                Button { sessionPanel.toggle() } label: { Label("Clipboard and chat", systemImage: "text.bubble").labelStyle(.iconOnly) }
-                    .buttonStyle(ChromeButton()).help("Clipboard and chat")
+                Button { sessionPanel.toggle() } label: { Label("Clipboard, files and chat", systemImage: "text.bubble").labelStyle(.iconOnly) }
+                    .buttonStyle(ChromeButton()).help("Clipboard, files and chat")
                     .popover(isPresented: $sessionPanel, arrowEdge: .bottom) { ViewerSessionPanel(model: model) }
                 Button { model.refreshPicture() } label: { Label("Refresh picture", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
                     .buttonStyle(ChromeButton()).help("Request a fresh video keyframe")
@@ -260,7 +260,8 @@ struct ViewerWindow: View {
         if let info = model.info, let media = model.media, model.phase == .viewing {
             VideoSurface(input: model.input, media: media, info: info, control: model.control, actualPixels: model.actualPixels,
                          pointer: model.pointerSource, relativeAllowed: model.target != .all,
-                         onSize: { model.viewResized(width: $0, height: $1) }) { model.focused = $0 }
+                         onSize: { model.viewResized(width: $0, height: $1) },
+                         onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil) { model.focused = $0 }
                 .background(Color.black)
         } else {
             ScrollView {

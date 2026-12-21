@@ -630,6 +630,29 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Files everywhere, dropped and resumed (DESK-4, 2026-12-21)
+
+```bash
+cargo test -p streetlight-proto resumed
+cargo test -p streetlight-host-core --all-features --test desktop_service transfer
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/viewer-files.sh              # the real Linux viewer in a hidden KWin, against a scratch host
+```
+
+| Check | Result |
+|---|---|
+| Upload cut a third of the way in: the job says it was interrupted, the host keeps the room for the same viewer, the next stream goes on from at least a third, and the file arrives whole | Pass |
+| Download cut two thirds of the way in: nothing appears half-way, and it goes on into the same download after the reconnect | Pass |
+| A dropout with nothing moving keeps nothing; a finished job doesn't run again | Pass |
+| A resize in the middle of a download restarts the stream under a new epoch; the download follows it | Pass |
+| Linux viewer, live: a folder sent from the panel and approved with `streetlight-host files`, the same tree on the host; a 96 MiB offer received through a relay that cuts the connection at a third; paused, reconnected by itself, finished with 67 MiB moved after the cut | Pass |
+| Mac (`build.sh --checks`): the host's offer for the panel, failures in words | Pass |
+| Mac, iPad and Android against a host, drops on each | Not run: built only. The iPad simulator is out of date on the MacBook, and Android's tests uninstall the app on the attached emulator |
+| Android: `FileTransferTest` (the offer, failures in words, a job made and ended through the bridge) | Built, not run |
+
+The live script uses two bridge calls that exist only with `SL_UI_EVAL`, as a script can't use the file dialogs or
+drop a file.
+
 ## Formatted text and pictures on the clipboard (DESK-3, 2026-12-21)
 
 ```bash

@@ -5,6 +5,9 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
+import android.app.Activity
+import android.content.ClipDescription
+import android.view.DragEvent
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -67,6 +70,8 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     init {
         isFocusableInTouchMode = true
         contentDescription = "Remote desktop picture"
+        // A file dragged here from another app goes to the host (DESK-4).
+        setOnDragListener { _, event -> dragged(event) }
         clipChildren = true
         geometry.reset(model.actualPixels)
         picture.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -489,5 +494,24 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
             MotionEvent.BUTTON_TERTIARY to "Middle", MotionEvent.BUTTON_BACK to "Back",
             MotionEvent.BUTTON_FORWARD to "Forward",
         )
+    }
+
+    private fun dragged(event: DragEvent): Boolean = when (event.action) {
+        DragEvent.ACTION_DRAG_STARTED -> model.files.canSend && event.clipDescription?.let { description ->
+            (0 until description.mimeTypeCount).any { description.getMimeType(it) != ClipDescription.MIMETYPE_TEXT_PLAIN }
+        } == true
+        DragEvent.ACTION_DROP -> {
+            val clip = event.clipData
+            val uri = (0 until (clip?.itemCount ?: 0)).firstNotNullOfOrNull { clip?.getItemAt(it)?.uri }
+            val activity = context as? Activity
+            val access = uri?.let { activity?.requestDragAndDropPermissions(event) }
+            if (uri == null || access == null) false else {
+                model.files.send(uri) { access.release() }
+                if ((clip?.itemCount ?: 0) > 1)
+                    Toast.makeText(context, "Sending the first file: drop one at a time.", Toast.LENGTH_SHORT).show()
+                true
+            }
+        }
+        else -> true
     }
 }

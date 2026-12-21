@@ -86,13 +86,15 @@ Streetlight does it the other way round:
 | The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Clipboard with formatted text and pictures, chat | ✅ | ✅ | ✅ | ✅ |
-| Files | ➖ | ✅ | ➖ | ➖ |
+| Files each way, dropped on the stream, resumed after a dropout¶ | ✅ | ✅ | ✅ | ✅ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
 ‡ Light bar and battery too. The Linux and Mac viewers send the touchpad; Android needs Android 12 for gyro, light bar and battery.<br>
 § From a KDE host. Linux reads the default sink's speakers (or `SL_AUDIO_CHANNELS`), the Mac its output's in Audio MIDI
-Setup, the iPad its route's, as with HDMI, and Android 13 or newer where media plays. Not yet heard on real speakers.
+Setup, the iPad its route's, as with HDMI, and Android 13 or newer where media plays. Not yet heard on real speakers.<br>
+¶ One item at a time, approved on the PC. Android sends and receives single files, not folders. Only the Linux viewer
+is tested live; the Mac, iPad and Android viewers are built and not yet tried with a host.
 
 A Windows viewer is [planned](backlog-windows.md).
 

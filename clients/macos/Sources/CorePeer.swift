@@ -16,6 +16,7 @@ struct DesktopCapabilities: Decodable {
     /// Formatted text and pictures too (DESK-3)
     var richClipboard: Bool { extensions.contains(9) }
     var sessionChat: Bool { extensions.contains(3) }
+    var fileTransfer: Bool { extensions.contains(4) }
     var appSessions: Bool { extensions.contains(21) }
 }
 
@@ -205,6 +206,12 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     }
 
     var sessionEpoch: UInt64 { sl_session_epoch(handle) }
+    /// The host's offered file as JSON, or nil when it offers none.
+    func offeredFile(epoch: UInt64) throws -> String? { try FileJob.offered(handle, epoch: epoch) }
+    func run(_ job: FileJob, epoch: UInt64, progress: FileJobProgress) -> FileJob.Outcome {
+        job.run(handle, epoch: epoch, progress: progress)
+    }
+    func cancel(_ job: FileJob, epoch: UInt64) { job.cancel(handle, epoch: epoch) }
 
     /// Whether the host can give this stream's own monitor a new size.
     var resizesDisplay: Bool { sl_supports_resize_display(handle) }

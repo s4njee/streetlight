@@ -3,6 +3,7 @@
 //!   native → JS: streetlight.__resolve(id, ok, value) / streetlight.__event(name, data)
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +70,25 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
         end_stream(Some("returned to menu".into()));
     }));
     *view.on_panel.borrow_mut() = Some(Box::new(open_panel));
+    // Files dropped on the stream go to the host (DESK-4).
+    let drop = gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    drop.connect_drop(|_, value, _, _| {
+        let Ok(files) = value.get::<gdk::FileList>() else { return false };
+        let paths: Vec<_> = files.files().iter().filter_map(|file| file.path()).collect();
+        let Some(path) = paths.first().cloned() else { return false };
+        let Ok((client, epoch)) = streaming_client() else { return false };
+        if !client.permissions().is_some_and(|p| p.view && p.file_receive) || !client.supports_file_transfer() { return false; }
+        open_panel();
+        let result = crate::files::send(path, client, epoch);
+        let note = match result {
+            Err(message) => json!({ "state": "failed", "message": message }),
+            Ok(()) if paths.len() > 1 => json!({ "state": "note", "message": format!("Sending the first of {} items: drop one at a time.", paths.len()) }),
+            Ok(()) => return true,
+        };
+        file_event(note);
+        true
+    });
+    view.root.add_controller(drop);
     UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0 }));
 
     window.connect_close_request(|_| {
@@ -116,6 +136,11 @@ fn resolve(id: u64, r: Result<Value, String>) {
     js(format!("window.streetlight.__resolve({id}, {ok}, {v})"));
 }
 
+/// A file transfer's progress, for the panel.
+pub(crate) fn file_event(data: Value) {
+    event("fileProgress", data);
+}
+
 fn event(name: &str, data: Value) {
     js(format!("window.streetlight.__event({}, {data})", Value::String(name.into())));
 }
@@ -154,6 +179,10 @@ fn panel_features(client: &Client) -> Value {
         // Formatted text and pictures too
         "rich": client.supports_rich_clipboard(),
         "chat": client.supports_chat() && p.is_some_and(|p| p.chat),
+        // Files each way (DESK-4): the host receives what this device sends.
+        "files_send": client.supports_file_transfer() && p.is_some_and(|p| p.file_receive),
+        "files_receive": client.supports_file_transfer() && p.is_some_and(|p| p.file_send),
+        "file": crate::files::status(),
     })
 }
 
@@ -333,6 +362,49 @@ fn handle(msg: Value) {
                 background(id, move || client.clipboard_at(epoch, ClipboardAction::Write(text)).map(|_| json!({ "kind": "text" })).map_err(err));
             });
         }
+        "fileSend" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            let Some(window) = UI.with(|u| u.borrow().as_ref().map(|u| u.window.clone())) else { return };
+            let folder = args["folder"].as_bool().unwrap_or(false);
+            let dialog = gtk4::FileDialog::builder()
+                .title(if folder { "Send a folder to the host" } else { "Send a file to the host" }).modal(true).build();
+            glib::spawn_future_local(async move {
+                let picked = if folder { dialog.select_folder_future(Some(&window)).await } else { dialog.open_future(Some(&window)).await };
+                let Some(path) = picked.ok().and_then(|file| file.path()) else { return resolve(id, Ok(json!({ "chosen": false }))) };
+                if streaming_client().map(|(_, now)| now) != Ok(epoch) { return resolve(id, Err("the stream ended".into())); }
+                resolve(id, crate::files::send(path, client, epoch).map(|()| json!({ "chosen": true })));
+            });
+        }
+        "fileOffered" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            background(id, move || crate::files::offered(&client, epoch));
+        }
+        "fileReceive" => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            let Some(window) = UI.with(|u| u.borrow().as_ref().map(|u| u.window.clone())) else { return };
+            let dialog = gtk4::FileDialog::builder().title("Save the host's file in").modal(true).build();
+            if let Some(downloads) = glib::user_special_dir(glib::UserDirectory::Downloads) {
+                dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(downloads)));
+            }
+            glib::spawn_future_local(async move {
+                let Some(path) = dialog.select_folder_future(Some(&window)).await.ok().and_then(|file| file.path())
+                else { return resolve(id, Ok(json!({ "chosen": false }))) };
+                if streaming_client().map(|(_, now)| now) != Ok(epoch) { return resolve(id, Err("the stream ended".into())); }
+                resolve(id, crate::files::receive(path, client, epoch).map(|()| json!({ "chosen": true })));
+            });
+        }
+        // Test hooks, only with SL_UI_EVAL: a script can't use the file dialogs or drop files.
+        "fileSendPath" | "fileReceiveTo" if std::env::var_os("SL_UI_EVAL").is_some() => {
+            let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
+            let path = PathBuf::from(args["path"].as_str().unwrap_or_default());
+            let result = if cmd == "fileSendPath" { crate::files::send(path, client, epoch) }
+                else { crate::files::receive(path, client, epoch) };
+            resolve(id, result.map(|()| json!({ "chosen": true })));
+        }
+        "fileCancel" => {
+            crate::files::cancel(streaming_client().ok());
+            resolve(id, Ok(Value::Null));
+        }
         "chat" => {
             let (client, epoch) = match streaming_client() { Ok(c) => c, Err(e) => return resolve(id, Err(e)) };
             let action = match args["text"].as_str() {
@@ -382,6 +454,7 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
             Ok(sess) => {
                 let color = UI.with(|u| u.borrow().as_ref().unwrap().view.set_stream_color(sess.info.color));
                 if let Err(e) = color { drop(sess); return resolve(id, Err(format!("{e:#}"))); }
+                let resumer = expected.clone();
                 let permitted = !view_only && expected.permissions().is_none_or(|p| p.control);
                 let info = json!({ "width": sess.info.width, "height": sess.info.height, "fps": sess.info.fps, "codec": format!("{:?}", sess.info.codec),
                     "permissions": expected.permissions(), "view_only": !permitted });
@@ -394,6 +467,9 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
                     u.webview.set_visible(false);
                     u.session = Some(sess);
                 });
+                // A transfer the last stream's dropout paused goes on (DESK-4).
+                let epoch = resumer.session_epoch();
+                crate::files::resume(resumer, epoch);
                 resolve(id, Ok(info));
             }
             Err(e) => resolve(id, Err(format!("{e:#}"))),

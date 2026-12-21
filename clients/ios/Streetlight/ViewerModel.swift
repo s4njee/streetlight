@@ -160,6 +160,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var hasRichClipboard = false
     private var hasChat = false
     private var hasFiles = false
+    /// Files to and from the desktop, kept through a reconnect (DESK-4)
+    let files = ViewerFileTransfers()
     private var clipboardRequest: ClipboardFlight?
     @Published private var foreground = false
     private var recovery: Recovery?
@@ -407,6 +409,9 @@ final class ViewerModel: ObservableObject {
                     media.audio.setGrant(self.grant?.audio != false)
                     self.audioStatus = media.audio.status
                     self.phase = .viewing
+                    if let peer = attempt.peer, let fingerprint = self.fingerprint {
+                        self.files.streamStarted(peer, media: media, host: fingerprint)
+                    }
                     self.log.info("\(media.codec.label) SDR \(format.width)x\(format.height)@\(format.fps)")
                     self.observe(attempt, media)
                 case let .failure(error):
@@ -854,6 +859,7 @@ final class ViewerModel: ObservableObject {
         let route = plan.routes[attempt % plan.routes.count]
         plan.attempts += 1
         recovery = plan
+        files.streamEnded(keep: true)
         tearDown(graceful: false)
         phase = .reconnecting
         retryTask?.cancel()
@@ -910,6 +916,7 @@ final class ViewerModel: ObservableObject {
         retryTask = nil
         recovery = nil
         fingerprint = nil
+        files.streamEnded(keep: false)
         tearDown(graceful: phase == .viewing && message == nil)
         displayTarget = nil
         codec = .h264

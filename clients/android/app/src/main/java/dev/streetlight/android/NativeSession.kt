@@ -41,6 +41,14 @@ internal object RustBindings {
     external fun close(handle: Long)
     external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
     external fun padFeedback(handle: Long, generation: Long): String
+    external fun fileOffered(handle: Long, generation: Long): String?
+    external fun fileJobSend(path: String): Long
+    external fun fileJobReceive(offer: String, directory: String): Long
+    external fun fileJobRun(handle: Long, generation: Long, job: Long): Boolean
+    external fun fileJobProgress(job: Long): LongArray
+    external fun fileJobName(job: Long): String
+    external fun fileJobStop(job: Long)
+    external fun fileJobEnd(handle: Long, generation: Long, job: Long)
     external fun profiles(directory: String): String
     external fun editProfile(directory: String, fingerprint: String, alias: String, endpoint: String): Boolean
     external fun forgetProfile(directory: String, fingerprint: String): Boolean
@@ -121,6 +129,26 @@ internal class NativeSession {
             check(isCurrent(token)) { "Desktop session changed." }
             ChatUpdate.parse(RustBindings.chat(owner, token, after, text))
         }
+
+    /** The host's offered file as JSON, or null when it offers none (DESK-4). */
+    suspend fun fileOffered(token: Long): String? = operation(cancelSessionOnCancellation = false) { owner ->
+        check(isCurrent(token)) { "Desktop session changed." }
+        RustBindings.fileOffered(owner, token)
+    }
+
+    /**
+     * Runs or resumes a file job on stream [token], blocking a worker until it ends: true when it
+     * finished, false when the connection dropped. Throws when it failed or was stopped.
+     */
+    suspend fun runFileJob(token: Long, job: Long): Boolean = operation(cancelSessionOnCancellation = false) { owner ->
+        check(isCurrent(token)) { "Desktop session changed." }
+        RustBindings.fileJobRun(owner, token, job)
+    }
+
+    /** Ends a job that isn't running, on the host too while stream [token] is live. */
+    fun endFileJob(token: Long, job: Long) {
+        RustBindings.fileJobEnd(handle.get(), token, job)
+    }
 
     // The input gate only takes a native state lock and queues local events.
     // Keep ordering at the Android event source instead of racing executor jobs.

@@ -282,6 +282,14 @@ same layout. If the same viewer asks for the same monitors, curtain and refresh 
 all. Any other stream lets them go first, and so does the end of the grace time. Games are kept by their own timer.
 Streams with an app on their monitor are not kept.
 
+**Files.** A file or folder moves in 64 KiB chunks over the control connection, one item each way at a time, and the
+PC's user approves what arrives. Viewers move it with client-core's `FileJob`, which outlives the connection it started
+on. When the connection drops in the middle, the KDE host keeps that viewer's transfers for 120 s, and the job says it
+was interrupted instead of failing. The viewer runs it again on its next stream with the same host, and it goes on
+from the last chunk: for an upload the host says how much it has, and for a download the viewer pulls from what it
+already wrote, which stays hidden until the whole item is there. A resize or a quality change restarts the stream
+under a new epoch on the same connection; the job follows it. Viewers take files dropped on the stream too.
+
 **Surround sound.** A viewer asks for as many channels as its speakers have: stereo, 5.1 or 7.1. The host captures
 PipeWire's default sink in that layout and sends it as multistream Opus, and every viewer decodes it with client-core's
 `audio::OpusDecoder`. Most PCs have a stereo sink, though, and games open as many channels as the default sink has. So

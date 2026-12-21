@@ -136,3 +136,85 @@ pub unsafe extern "C" fn sl_file_receive(
         err,
     )
 }
+
+/// A transfer that outlives its connection (DESK-4): run it, and after a dropout run it again on
+/// the next stream with the same host to carry on from its last chunk.
+pub struct SLFileJob(file_exchange::FileJob);
+
+/// A job sending the item at `source`. NULL, with `err` set, if it can't be read.
+/// # Safety
+/// `source` must be a NUL-terminated string; `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_send(source: *const c_char, err: *mut *mut c_char) -> *mut SLFileJob {
+    let job = (|| file_exchange::FileJob::send(Path::new(unsafe { input_text(source)? })))();
+    match job {
+        Ok(job) => Box::into_raw(Box::new(SLFileJob(job))),
+        Err(issue) => { set_err(err, issue); ptr::null_mut() }
+    }
+}
+
+/// A job receiving the exact offer `offer_json` into `directory`, under the offer's name.
+/// # Safety
+/// Both strings must be NUL-terminated; `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_receive(offer: *const c_char, directory: *const c_char,
+                                             err: *mut *mut c_char) -> *mut SLFileJob {
+    let job = (|| {
+        let offer: Offer = serde_json::from_str(&cstr(offer)).context("invalid file offer")?;
+        Ok::<_, anyhow::Error>(file_exchange::FileJob::receive(offer, Path::new(unsafe { input_text(directory)? })))
+    })();
+    match job {
+        Ok(job) => Box::into_raw(Box::new(SLFileJob(job))),
+        Err(issue) => { set_err(err, issue); ptr::null_mut() }
+    }
+}
+
+/// The item's name and its size in bytes.
+/// # Safety
+/// `job` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_name(job: *const SLFileJob) -> *mut c_char {
+    out_string(unsafe { &*job }.0.name().to_owned())
+}
+
+/// # Safety
+/// `job` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_total(job: *const SLFileJob) -> u64 {
+    unsafe { &*job }.0.total()
+}
+
+/// Runs or resumes the job on `c`'s stream with `epoch`, blocking. 0 when it finished, 1 when it
+/// failed or was cancelled (`err` says why), 2 when the connection dropped: run it again on the
+/// viewer's next stream.
+/// # Safety
+/// `job` and `c` must be live; the callback and context valid for the call; `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_run(job: *const SLFileJob, c: *const Client, epoch: u64,
+                                         progress: Option<FileProgress>, context: *mut c_void,
+                                         err: *mut *mut c_char) -> u8 {
+    let result = unsafe { &*job }.0.run(unsafe { &*c }, epoch, &|stage, done, total| {
+        progress.is_none_or(|cb| cb(context, stage, done, total))
+    });
+    match result {
+        Ok(()) => 0,
+        Err(issue) if file_exchange::interrupted(&issue) => 2,
+        Err(issue) => { set_err(err, issue); 1 }
+    }
+}
+
+/// Ends a job that isn't running, such as an interrupted one, on the host too when `c` is live
+/// and still on the stream with `epoch`. A running job stops when its progress callback says so.
+/// # Safety
+/// `job` must be live; `c` null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_cancel(job: *const SLFileJob, c: *const Client, epoch: u64) {
+    unsafe { &*job }.0.cancel(unsafe { c.as_ref() }.map(|c| (c, epoch)));
+}
+
+/// # Safety
+/// `job` must be null or a job from this API, freed once and not running.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_file_job_free(job: *mut SLFileJob) {
+    if !job.is_null() { drop(unsafe { Box::from_raw(job) }); }
+}

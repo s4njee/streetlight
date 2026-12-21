@@ -94,6 +94,8 @@ struct VideoSurface: NSViewRepresentable {
     var relativeAllowed = true
     /// The view's size in pixels whenever it changes
     var onSize: ((Int, Int) -> Void)? = nil
+    /// Files dropped on the stream: whether they were taken (DESK-4). Nil takes no drops.
+    var onDrop: (([URL]) -> Bool)? = nil
     let onFocus: (Bool) -> Void
 
     func makeNSView(context: Context) -> StreamNSView { StreamNSView(input: input) }
@@ -101,6 +103,7 @@ struct VideoSurface: NSViewRepresentable {
     func updateNSView(_ view: StreamNSView, context: Context) {
         view.onFocus = onFocus
         view.onSize = onSize
+        view.onDrop = onDrop
         view.setVideo(media, width: info.width, height: info.height)
         view.control = control
         view.actualPixels = actualPixels
@@ -124,6 +127,7 @@ final class StreamNSView: NSView {
     private var observers: [NSObjectProtocol] = []
     var onFocus: ((Bool) -> Void)?
     var onSize: ((Int, Int) -> Void)?
+    var onDrop: (([URL]) -> Bool)?
     private var reportedSize: (Int, Int)?
     var control = false { didSet { if oldValue && !control { disarm() }; pointerRectsChanged() } }
 
@@ -149,6 +153,7 @@ final class StreamNSView: NSView {
         self.input = input
         self.lock = lock
         super.init(frame: .zero)
+        registerForDraggedTypes([.fileURL])
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
@@ -421,5 +426,21 @@ final class StreamNSView: NSView {
         if !capturing { input.peer?.point(px, py) }
         let (x, y) = wheel.add(x: event.scrollingDeltaX, y: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
         if x != 0 || y != 0 { input.peer?.scroll(x, y) }
+    }
+}
+
+/// Files dragged from Finder onto the stream go to the host (DESK-4).
+extension StreamNSView {
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        onDrop != nil && !droppedURLs(sender).isEmpty ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppedURLs(sender)
+        return !urls.isEmpty && onDrop?(urls) == true
     }
 }

@@ -444,11 +444,59 @@ sl.on("streamPanel", f => {
       h("button", { class: "btn", onclick: closePanel }, "Close")),
     clipboard.length ? h("div", { class: "row" }, ...clipboard)
       : h("p", { class: "muted" }, "This device can't use the host's clipboard."),
+    ...filesPanel(f, run, say),
     ...(f.chat ? chatPanel(id, say) : [h("h2", {}, "Chat"), h("p", { class: "muted" }, "Chat isn't available for this device on this host.")]),
     status);
   document.body.classList.add("panel");
   ($panel.querySelector("input:not([disabled])") || $panel.querySelector("button"))?.focus();
 });
+
+/* Files each way (DESK-4): one item at a time, chosen here or dropped on the stream. A transfer
+   the connection drops waits, and goes on once the viewer reconnects. */
+let fileLine = null;
+const sizeText = n => n >= 1 << 30 ? (n / (1 << 30)).toFixed(1) + " GB" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB"
+  : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " bytes";
+function showFile(d) {
+  if (!fileLine) return;
+  const [text, cancel] = fileLine.children;
+  const going = d && ["waiting", "moving", "paused"].includes(d.state);
+  const verb = d?.sending ? "Sending" : "Receiving";
+  text.textContent = !d ? "" : {
+    waiting: `Waiting for the host to accept ${d.name}…`,
+    moving: `${verb} ${d.name}: ${d.total ? Math.floor(100 * (d.done ?? 0) / d.total) : 100}% of ${sizeText(d.total ?? 0)}`,
+    paused: `${d.name} is paused: the connection dropped. It goes on when the viewer reconnects.`,
+    done: d.sending ? `Sent ${d.name} to the host.` : `Saved ${d.name}.`,
+    cancelled: "Cancelled the transfer.",
+  }[d.state] ?? d.message ?? "";
+  cancel.hidden = !going;
+}
+sl.on("fileProgress", showFile);
+
+function filesPanel(f, run, say) {
+  if (!f.files_send && !f.files_receive) return [h("h2", {}, "Files"), h("p", { class: "muted" }, "This device can't transfer files with this host.")];
+  const buttons = [];
+  if (f.files_send) for (const folder of [false, true]) {
+    const b = h("button", { class: "btn", onclick: () => run(b, () => sl.call("fileSend", { folder })) }, folder ? "Send a folder…" : "Send a file…");
+    buttons.push(b);
+  }
+  const offer = h("div", { class: "row" });
+  if (f.files_receive) {
+    const check = h("button", { class: "btn", onclick: () => run(check, async () => {
+      const o = await sl.call("fileOffered");
+      if (!o) { offer.replaceChildren(); return say("The host isn't offering a file."); }
+      const save = h("button", { class: "btn primary", onclick: () => run(save, async () => {
+        if ((await sl.call("fileReceive")).chosen) offer.replaceChildren();
+      }) }, "Save it…");
+      offer.replaceChildren(h("span", {}, `${o.name}${o.folder ? " (folder)" : ""}, ${sizeText(o.size)}`), save);
+    }) }, "Check for the host's file");
+    buttons.push(check);
+  }
+  fileLine = h("div", { class: "row", "aria-live": "polite" }, h("span", { class: "muted" }),
+    h("button", { class: "btn", hidden: true, onclick: () => sl.call("fileCancel") }, "Cancel"));
+  showFile(f.file);
+  return [h("h2", {}, "Files"), h("div", { class: "row" }, ...buttons), offer, fileLine,
+    ...(f.files_send ? [h("p", { class: "muted" }, "Or drop a file or folder on the stream.")] : [])];
+}
 
 /* Chat is pulled, never pushed: poll while the panel is open, as the other viewers do. */
 function chatPanel(id, say) {

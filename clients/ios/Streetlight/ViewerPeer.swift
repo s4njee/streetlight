@@ -198,6 +198,10 @@ protocol ViewerPeer: AnyObject, Sendable {
     func offeredFile(epoch: UInt64) throws -> ViewerFileOffer?
     func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws
     func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws
+    /// Runs or resumes a transfer that outlives its connection (DESK-4), blocking until it ends.
+    func runFileJob(_ job: FileJob, epoch: UInt64, progress: FileJobProgress) -> FileJob.Outcome
+    /// Ends a transfer that isn't running, on the desktop too while stream `epoch` is live.
+    func cancelFileJob(_ job: FileJob, epoch: UInt64)
     func stop()
     /// The sole operation allowed to interrupt a blocking call on the worker.
     func cancel()
@@ -250,6 +254,10 @@ extension ViewerPeer {
     func receiveFile(_ offer: ViewerFileOffer, in workspace: ViewerFileWorkspace, epoch: UInt64, run: ViewerFileRun) throws {
         throw ViewerFileError.unavailable
     }
+    func runFileJob(_ job: FileJob, epoch: UInt64, progress: FileJobProgress) -> FileJob.Outcome {
+        .failed(ViewerFileError.unavailable.localizedDescription)
+    }
+    func cancelFileJob(_ job: FileJob, epoch: UInt64) { job.cancel(nil, epoch: 0) }
 }
 
 struct ViewerBackend: Sendable {
@@ -520,6 +528,12 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         }
         return try ViewerFileOffer.read(json)
     }
+
+    func runFileJob(_ job: FileJob, epoch: UInt64, progress: FileJobProgress) -> FileJob.Outcome {
+        job.run(handle, epoch: epoch, progress: progress)
+    }
+
+    func cancelFileJob(_ job: FileJob, epoch: UInt64) { job.cancel(handle, epoch: epoch) }
 
     func sendFile(at url: URL, epoch: UInt64, run: ViewerFileRun) throws {
         var error: UnsafeMutablePointer<CChar>?

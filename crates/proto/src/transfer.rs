@@ -92,6 +92,28 @@ impl Manifest {
         match &self.contents { Contents::File { .. } => 1, Contents::Folder(entries) => entries.len() }
     }
 
+    /// Where a transfer `done` bytes in stands: the entry and the offset in it, past finished
+    /// files, empty ones and directories, as the host counts. `(extent, 0)` once all have moved.
+    pub fn position(&self, done: u64) -> (u16, u64) {
+        let mut left = done;
+        for index in 0..self.extent() as u16 {
+            if let Some(size) = self.file_size(index) {
+                if left < size { return (index, left); }
+                left -= size;
+            }
+        }
+        (self.extent() as u16, 0)
+    }
+
+    /// How many bytes come before `offset` in entry `index`, or None for no such place.
+    pub fn done_at(&self, index: u16, offset: u64) -> Option<u64> {
+        if usize::from(index) == self.extent() && offset == 0 {
+            return Some((0..index).filter_map(|i| self.file_size(i)).sum());
+        }
+        let size = self.file_size(index)?;
+        (offset <= size).then(|| (0..index).filter_map(|i| self.file_size(i)).sum::<u64>() + offset)
+    }
+
     pub fn file_size(&self, index: u16) -> Option<u64> {
         match &self.contents {
             Contents::File { size } if index == 0 => Some(*size),
@@ -140,7 +162,7 @@ pub struct Request {
     pub action: Action,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     /// Only returns the host's explicitly offered item.
     Offered,
@@ -226,6 +248,28 @@ mod tests {
         assert_eq!(manifest(vec![dir.clone(), file.clone(), entry(&["Notes", "A.txt"], file.kind)]).validate(), Err(Failure::InvalidManifest));
         assert_eq!(manifest(vec![entry(&["large"], EntryKind::File { size: MAX_BUNDLE_BYTES + 1 })]).validate(), Err(Failure::TooLarge));
         assert_eq!(manifest(vec![]).validate(), Ok(0));
+    }
+
+    #[test]
+    fn a_resumed_transfer_finds_its_place_past_folders_and_empty_files() {
+        let entry = |path: &[&str], kind| Entry { path: path.iter().map(|s| (*s).into()).collect(), kind };
+        let manifest = Manifest { name: "tree".into(), contents: Contents::Folder(vec![
+            entry(&["a"], EntryKind::File { size: 10 }),
+            entry(&["d"], EntryKind::Directory),
+            entry(&["d", "empty"], EntryKind::File { size: 0 }),
+            entry(&["d", "b"], EntryKind::File { size: 5 }),
+        ]) };
+        assert_eq!(manifest.position(0), (0, 0));
+        assert_eq!(manifest.position(9), (0, 9));
+        assert_eq!(manifest.position(10), (3, 0), "past the folder and the empty file");
+        assert_eq!(manifest.position(14), (3, 4));
+        assert_eq!(manifest.position(15), (4, 0));
+        assert_eq!(manifest.done_at(3, 4), Some(14));
+        assert_eq!(manifest.done_at(4, 0), Some(15));
+        assert_eq!(manifest.done_at(0, 11), None);
+        assert_eq!(manifest.done_at(1, 0), None, "a folder holds no bytes");
+        let single = Manifest { name: "f".into(), contents: Contents::File { size: 3 } };
+        assert_eq!((single.position(2), single.position(3)), ((0, 2), (1, 0)));
     }
 
     #[test]

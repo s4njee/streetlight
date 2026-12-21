@@ -207,8 +207,14 @@ host's picture to the app that pastes it. The C and Android bindings gain rich c
 *Left:* the iPad and Android are built but untested on a device; the last hop into a Wayland
 viewer's own clipboard needs a real click, as before.
 
-**DESK-4 · File transfer everywhere (M).** Add it to the Mac, Android and Linux viewers,
-then drag and drop and resuming interrupted transfers.
+**DESK-4 · File transfer everywhere (M). Done 2026-12-21.** The Linux viewer's panel, the Mac's
+session popover and Android's session strip send and receive files, as the iPad already did; Linux,
+the Mac and the iPad send folders too. Each viewer takes a file dropped on the stream. A transfer
+that a dropout interrupts waits: the KDE host keeps a dropped viewer's transfers for 120 s, and the
+viewer's next stream with the same host goes on from the last chunk, either way. Client-core's
+`FileJob` does it, with C calls and the JNI (ABI 4). A resize no longer stops a transfer.
+`scripts/viewer-files.sh` checks the Linux viewer live. *Left:* the Mac, iPad and Android are built
+but not yet tried with a host; Android receives single files only; one item per drop.
 
 **DESK-5 · Sharp text mode (M).** Normal video blurs coloured text. Offer the existing H.264
 4:4:4 path as **Sharp text** where the viewer can decode it. It encodes on the CPU, so

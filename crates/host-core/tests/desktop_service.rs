@@ -1325,3 +1325,136 @@ fn dragging_claims_only_the_sessions_current_file_and_uses_normal_download() {
     assert!(steps.load(Ordering::Relaxed) > payload.len() as u64 / chunk as u64);
     assert!(viewer.claim_dragged_file_at(active).unwrap().is_none());
 }
+
+/// A transfer the connection drops in the middle of goes on from its last chunk on the viewer's
+/// next stream, both ways (DESK-4). Another viewer's stream doesn't get it.
+#[test]
+fn a_dropout_pauses_a_file_transfer_and_the_next_stream_resumes_it() {
+    use streetlight_client_core::{FileJob, file_interrupted};
+    use streetlight_proto::transfer::Direction;
+    let fake = Arc::new(Fake::default());
+    let (service, host, viewer, fingerprint) = paired(&fake, |config| config.files = true);
+    let mut grants = Permissions::basic(true, true, true);
+    (grants.file_send, grants.file_receive) = (true, true);
+    service.set_device_policy(&fingerprint, Some(grants)).unwrap();
+    let start = |port| {
+        let client = connect(port, viewer.path());
+        let info = client.start(small_request(), Count(Arc::default())).unwrap();
+        (client, u64::from_le_bytes(info.token[..8].try_into().unwrap()))
+    };
+    let chunk = streetlight_proto::transfer::CHUNK_BYTES;
+    let payload: Vec<u8> = (0..40 * chunk + 123).map(|i| (i % 251) as u8).collect();
+    // Cut the connection once the transfer is past `at` bytes, as a network that drops out would.
+    let cut_at = |relay: &Relay, at: u64| {
+        let cut = relay.cut.clone();
+        move |_: u8, done: u64, _: u64| { if done >= at { cut.store(true, Ordering::Relaxed); } true }
+    };
+
+    // To the host: offered, approved on the PC, cut at a third, resumed.
+    let mine = viewer.path().join("outgoing.bin");
+    std::fs::write(&mine, &payload).unwrap();
+    let inbox = host.path().join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    let relay = Relay::new(service.port());
+    let (client, _) = start(relay.port);
+    let room = service.status().files_room.unwrap();
+    let approver = {
+        let (files, inbox) = (service.session_files(&room).unwrap(), inbox.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(incoming) = files.status(Direction::ToHost) {
+                    files.approve_in_directory(incoming.id.parse().unwrap(), &inbox, None).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("no file offered");
+        })
+    };
+    let job = FileJob::send(&mine).unwrap();
+    let epoch = client.session_epoch();
+    let error = job.run(&client, epoch, &cut_at(&relay, payload.len() as u64 / 3)).unwrap_err();
+    approver.join().unwrap();
+    assert!(file_interrupted(&error), "{error:#}");
+    wait("the dropped stream's loss", || !fake.lost.lock().unwrap().is_empty());
+    drop((client, relay));
+    let (client, epoch) = start(service.port());
+    assert_eq!(service.status().files_room.as_deref(), Some(room.as_str()), "the same room, for the same viewer");
+    let resumed_from = AtomicU64::new(u64::MAX);
+    job.run(&client, epoch, &|stage, done, _| {
+        if stage == streetlight_client_core::FILE_MOVING { resumed_from.fetch_min(done, Ordering::Relaxed); }
+        true
+    }).unwrap();
+    assert_eq!(std::fs::read(inbox.join("outgoing.bin")).unwrap(), payload);
+    assert!(resumed_from.load(Ordering::Relaxed) >= payload.len() as u64 / 3, "it went on, not from the start");
+    assert!(job.run(&client, epoch, &|_, _, _| true).is_err(), "a finished job doesn't run again");
+    client.disconnect();
+    drop(client);
+
+    // To the viewer: offered by the PC, cut at two thirds, resumed into the same download.
+    let theirs = host.path().join("offered.bin");
+    std::fs::write(&theirs, &payload).unwrap();
+    let downloads = viewer.path().join("downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    let relay = Relay::new(service.port());
+    let (client, epoch) = start(relay.port);
+    let room = service.status().files_room.unwrap();
+    service.session_files(&room).unwrap().offer_path(&theirs).unwrap();
+    let offer = client.offered_file_at(epoch).unwrap().unwrap();
+    let job = FileJob::receive(offer, &downloads);
+    let error = job.run(&client, epoch, &cut_at(&relay, payload.len() as u64 * 2 / 3)).unwrap_err();
+    assert!(file_interrupted(&error), "{error:#}");
+    assert!(!downloads.join("offered.bin").exists(), "nothing is published half-way");
+    wait("the second dropped stream", || fake.lost.lock().unwrap().len() >= 2);
+    drop((client, relay));
+    let (client, epoch) = start(service.port());
+    job.run(&client, epoch, &|_, _, _| true).unwrap();
+    assert_eq!(std::fs::read(downloads.join("offered.bin")).unwrap(), payload);
+    client.disconnect();
+    drop(client);
+
+    // A dropout with nothing moving keeps nothing.
+    let relay = Relay::new(service.port());
+    let (client, _) = start(relay.port);
+    let quiet = service.status().files_room.unwrap();
+    relay.cut.store(true, Ordering::Relaxed);
+    wait("the third dropped stream", || fake.lost.lock().unwrap().len() >= 3);
+    drop((client, relay));
+    let (client, _) = start(service.port());
+    assert_ne!(service.status().files_room.unwrap(), quiet);
+    drop(client);
+}
+
+/// A resize restarts the stream under a new epoch on the same connection (DESK-2): a transfer
+/// in flight follows it instead of failing (DESK-4).
+#[test]
+fn a_transfer_goes_on_through_a_resize() {
+    use streetlight_client_core::FileJob;
+    let fake = Arc::new(Fake::default());
+    fake.resizes.store(true, Ordering::Relaxed);
+    let (service, host, viewer, fingerprint) = paired(&fake, |config| config.files = true);
+    let mut grants = Permissions::basic(true, true, true);
+    (grants.file_send, grants.file_receive) = (true, true);
+    service.set_device_policy(&fingerprint, Some(grants)).unwrap();
+    let client = connect(service.port(), viewer.path());
+    let request = StreamRequest { display: DisplayRequest { virtual_display: true, ..small_request().display }, ..small_request() };
+    client.start(request, Count(Arc::default())).unwrap();
+    let payload: Vec<u8> = (0..20 * streetlight_proto::transfer::CHUNK_BYTES).map(|i| (i % 249) as u8).collect();
+    let theirs = host.path().join("offered.bin");
+    std::fs::write(&theirs, &payload).unwrap();
+    let room = service.status().files_room.unwrap();
+    service.session_files(&room).unwrap().offer_path(&theirs).unwrap();
+    let first = client.session_epoch();
+    let offer = client.offered_file_at(first).unwrap().unwrap();
+    let job = FileJob::receive(offer, viewer.path());
+    let resized = AtomicBool::new(false);
+    job.run(&client, first, &|_, done, total| {
+        if done >= total / 2 && !resized.swap(true, Ordering::Relaxed) { client.resize_display(1281, 721).unwrap(); }
+        true
+    }).unwrap();
+    assert!(resized.load(Ordering::Relaxed));
+    assert_ne!(client.session_epoch(), first, "the stream restarted under new keys");
+    assert_eq!(std::fs::read(viewer.path().join("offered.bin")).unwrap(), payload);
+    client.disconnect();
+}

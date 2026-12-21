@@ -71,6 +71,20 @@ impl Transfer {
         self.touched = Instant::now();
     }
 
+    /// Goes back to an earlier place in what this host sends, for a viewer that lost chunks
+    /// with its connection and resumes where its own copy ends.
+    fn rewind(&mut self, index: u16, offset: u64) -> Result<()> {
+        let done = self.offer.manifest.done_at(index, offset).ok_or(Failure::InvalidChunk)?;
+        if self.phase != Phase::Ready || self.source.is_none() || done > self.done {
+            return Err(Failure::InvalidChunk);
+        }
+        self.index = index;
+        self.offset = offset;
+        self.done = done;
+        self.advance(0);
+        Ok(())
+    }
+
     fn remaining(&self, index: u16, offset: u64) -> Result<u64> {
         if self.phase != Phase::Ready {
             return Err(Failure::NotReady);
@@ -125,6 +139,9 @@ impl Transfer {
             } => {
                 if !(1..=CHUNK_BYTES as u32).contains(&limit) {
                     return Err(Failure::InvalidChunk);
+                }
+                if (index, offset) != (self.index, self.offset) {
+                    self.rewind(index, offset)?;
                 }
                 let count = self.remaining(index, offset)?.min(u64::from(limit)) as usize;
                 let bytes = self
@@ -185,6 +202,10 @@ impl Room {
             t.end(Phase::Failed(Failure::Cancelled));
         }
         slot
+    }
+    fn busy(&mut self) -> bool {
+        [Direction::ToHost, Direction::ToViewer].into_iter()
+            .any(|dir| self.slot(dir).as_ref().is_some_and(Transfer::active))
     }
     pub fn close(&mut self) {
         self.closed = true;
@@ -321,13 +342,25 @@ pub struct SessionFiles {
 
 impl SessionFiles {
     pub fn new(grants: Permissions) -> Self {
-        let bits = u8::from(Direction::ToHost.allowed(grants))
-            | (u8::from(Direction::ToViewer.allowed(grants)) << 1);
         Self {
             id: rand::random(),
-            grants: AtomicU8::new(bits),
+            grants: AtomicU8::new(Self::bits(grants)),
             room: Mutex::new(Room::default()),
         }
+    }
+    fn bits(grants: Permissions) -> u8 {
+        u8::from(Direction::ToHost.allowed(grants)) | (u8::from(Direction::ToViewer.allowed(grants)) << 1)
+    }
+    /// Whether a transfer is under way, to keep for a viewer that dropped out.
+    pub fn busy(&self) -> bool {
+        self.room.lock().unwrap().busy()
+    }
+    /// Carries the room into the viewer's next stream, under that stream's grants: a direction
+    /// it no longer has loses its transfer.
+    pub fn regrant(&self, grants: Permissions) {
+        self.grants.store(Self::bits(grants), Ordering::Release);
+        let mut room = self.room.lock().unwrap();
+        self.cleanup(&mut room);
     }
     fn bit(dir: Direction) -> u8 {
         match dir {

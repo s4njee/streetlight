@@ -1,5 +1,6 @@
 import Foundation
 import StreetlightCore
+import UniformTypeIdentifiers
 
 enum ViewerFileDirection { case send, receive }
 
@@ -208,5 +209,210 @@ struct ViewerFileSession: Sendable {
 
     func run(_ direction: ViewerFileDirection) -> ViewerFileRun {
         ViewerFileRun { allows(direction) }
+    }
+}
+
+/// The transfer under way, held by the model so it outlives the Files sheet and a dropout
+/// (DESK-4): when the connection drops in the middle, it waits, and goes on from its last chunk
+/// once the viewer has reconnected to the same desktop. One item at a time.
+@MainActor
+final class ViewerFileTransfers: ObservableObject {
+    struct Shown: Equatable {
+        let name: String
+        let sending: Bool
+        var progress = FileJobProgress.Snapshot()
+        /// The connection dropped: it goes on with the next stream.
+        var paused = false
+    }
+
+    @Published private(set) var shown: Shown?
+    @Published private(set) var message: String?
+    /// A finished download, waiting in the app's workspace to be saved to Files.
+    @Published private(set) var received: ViewerStagedFile?
+
+    private struct Work {
+        let job: FileJob
+        let workspace: ViewerFileWorkspace
+        let host: String
+    }
+
+    private var work: Work?
+    private var progress: FileJobProgress?
+    private var preparing: ViewerFileRun?
+    private var running = false
+    private struct Live {
+        let peer: any ViewerPeer
+        let media: ViewerMedia
+        let host: String
+        /// The stream as it is now: a resize gives it a new epoch.
+        var session: ViewerFileSession { .init(peer: peer, media: media, epoch: media.epoch ?? 0) }
+        func allows(_ direction: ViewerFileDirection) -> Bool { media.epoch != nil && peer.grant?.allowsFile(direction) == true }
+    }
+
+    private var live: Live?
+    private var keep = false
+    private var ticker: Task<Void, Never>?
+
+    var busy: Bool { work != nil || preparing != nil }
+
+    func streamStarted(_ peer: any ViewerPeer, media: ViewerMedia, host: String) {
+        live = Live(peer: peer, media: media, host: host)
+        keep = false
+        guard let work, !running else { return }
+        if work.host == host, shown?.paused == true { run(work) } else { drop() }
+    }
+
+    /// With `keep`, the viewer is reconnecting: a transfer the dropout stopped waits for it.
+    func streamEnded(keep: Bool) {
+        live = nil
+        self.keep = keep
+        guard !keep else { return }
+        preparing?.cancel()
+        progress?.stop()
+        if !running { drop() }
+    }
+
+    /// Sends the item at `url`, from Files or a drop. A copy goes, made first in the app's workspace.
+    func send(_ url: URL) {
+        guard let live, live.allows(.send) else { message = ViewerFileError.unavailable.localizedDescription; return }
+        guard !busy else { message = "A transfer is under way. Wait for it, or cancel it first."; return }
+        message = nil
+        let snapshotRun = ViewerFileRun { live.allows(.send) }
+        preparing = snapshotRun
+        shown = Shown(name: url.lastPathComponent, sending: true)
+        Task.detached(priority: .utility) {
+            let made = Result { () throws -> (FileJob, ViewerFileWorkspace) in
+                let workspace = try ViewerFileWorkspace()
+                let copy = try ViewerFileIO.snapshot(url, in: workspace, run: snapshotRun)
+                return (try FileJob.send(copy), workspace)
+            }
+            await MainActor.run { self.prepared(made, run: snapshotRun, host: live.host) }
+        }
+    }
+
+    /// Takes the first item dropped on the stream.
+    func dropped(_ providers: [NSItemProvider]) -> Bool {
+        guard let live, live.allows(.send), !busy, let provider = providers.first else { return false }
+        let snapshotRun = ViewerFileRun { live.allows(.send) }
+        preparing = snapshotRun
+        message = providers.count > 1 ? "Sending the first of \(providers.count) items: drop one at a time." : nil
+        let suggested = provider.suggestedName
+        shown = Shown(name: suggested ?? "Dropped item", sending: true)
+        // The provider's copy lasts only as long as its callback: copy it into the workspace there.
+        _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _ in
+            let made = Result { () throws -> (FileJob, ViewerFileWorkspace) in
+                guard let url else { throw ViewerFileError.provider }
+                let workspace = try ViewerFileWorkspace()
+                let copy = workspace.directory.appendingPathComponent(suggested.map { name in
+                    url.pathExtension.isEmpty || name.hasSuffix(".\(url.pathExtension)") ? name : "\(name).\(url.pathExtension)"
+                } ?? url.lastPathComponent)
+                try FileManager.default.copyItem(at: url, to: copy)
+                return (try FileJob.send(copy), workspace)
+            }
+            Task { @MainActor in self.prepared(made, run: snapshotRun, host: live.host) }
+        }
+        return true
+    }
+
+    /// Receives `offer` into a workspace, for the sheet to save to Files once it has arrived.
+    func receive(_ offer: ViewerFileOffer) {
+        guard let live, live.allows(.receive), !busy else { return }
+        message = nil
+        received = nil
+        do {
+            let workspace = try ViewerFileWorkspace()
+            let job = try FileJob.receive(offerJSON: offer.json, into: workspace.directory)
+            start(Work(job: job, workspace: workspace, host: live.host))
+        } catch { message = Self.words(error) }
+    }
+
+    func cancel() {
+        preparing?.cancel()
+        guard let work else { return }
+        progress?.stop()
+        guard !running else { return }
+        let session = live?.session
+        Task.detached(priority: .utility) {
+            if let session { session.peer.cancelFileJob(work.job, epoch: session.epoch) } else { work.job.cancel(nil, epoch: 0) }
+        }
+        drop()
+        message = ViewerFileError.cancelled.localizedDescription
+    }
+
+    func discardReceived() { received = nil }
+
+    private static func words(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? ViewerFileError.failed.localizedDescription
+    }
+
+    private func prepared(_ made: Result<(FileJob, ViewerFileWorkspace), Error>, run snapshotRun: ViewerFileRun, host: String) {
+        guard preparing === snapshotRun else { return }
+        preparing = nil
+        switch made {
+        case let .success((job, workspace)) where !snapshotRun.wasCancelled && live?.host == host:
+            start(Work(job: job, workspace: workspace, host: host))
+        case .success:
+            shown = nil
+            message = ViewerFileError.cancelled.localizedDescription
+        case let .failure(error):
+            shown = nil
+            message = snapshotRun.wasCancelled ? ViewerFileError.cancelled.localizedDescription : Self.words(error)
+        }
+    }
+
+    private func start(_ work: Work) {
+        self.work = work
+        shown = Shown(name: work.job.name, sending: work.job.sending, progress: .init(total: work.job.total))
+        run(work)
+    }
+
+    private func run(_ work: Work) {
+        guard let live else { return }
+        let progress = FileJobProgress()
+        self.progress = progress
+        running = true
+        shown?.paused = false
+        ticker?.cancel()
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.running else { return }
+                self.shown?.progress = progress.snapshot
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        let session = live.session
+        Task.detached(priority: .utility) {
+            let outcome = session.peer.runFileJob(work.job, epoch: session.epoch, progress: progress)
+            await MainActor.run { self.finished(work, outcome) }
+        }
+    }
+
+    private func finished(_ work: Work, _ outcome: FileJob.Outcome) {
+        guard work.job === self.work?.job else { return }
+        running = false
+        ticker?.cancel()
+        switch outcome {
+        case .interrupted where keep || live != nil:
+            shown?.paused = true
+            // The new stream may already be up.
+            if let live, live.host == work.host { run(work) }
+        case .interrupted:
+            drop()
+            message = "The connection dropped, so the transfer ended."
+        case .finished:
+            message = work.job.sending ? "Item sent to the desktop." : "Download complete. Choose where to save it."
+            if !work.job.sending { received = ViewerStagedFile(workspace: work.workspace, name: work.job.name) }
+            drop()
+        case .failed(let why):
+            drop()
+            message = why
+        }
+    }
+
+    private func drop() {
+        if let work, !running { Task.detached(priority: .utility) { work.job.cancel(nil, epoch: 0) } }
+        work = nil
+        progress = nil
+        shown = nil
     }
 }

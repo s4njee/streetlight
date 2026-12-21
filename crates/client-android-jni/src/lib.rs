@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -19,17 +19,38 @@ use jni::{
 };
 use serde_json::{Value, json};
 use streetlight_client_core::{
-    ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ClipboardContent, ConnectOptions, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
+    ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ClipboardContent, ConnectOptions, FileJob, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
     StreamInfo, StreamRequest, VideoFrame,
 };
 
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 3;
+const ABI_VERSION: jint = 4;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
+/// File transfers, which outlive the session they started on (DESK-4).
+static JOBS: LazyLock<Mutex<HashMap<i64, Arc<AndroidJob>>>> = LazyLock::new(Mutex::default);
+
+/// A file job and what the app polls of it: its stage and bytes, and a flag that stops it.
+struct AndroidJob {
+    job: FileJob,
+    stage: AtomicU8,
+    done: AtomicU64,
+    stop: AtomicBool,
+}
+
+fn job(id: jlong) -> Result<Arc<AndroidJob>> {
+    JOBS.lock().unwrap().get(&id).cloned().context("file transfer ended")
+}
+
+fn add_job(job: FileJob) -> jlong {
+    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let job = AndroidJob { job, stage: AtomicU8::new(0), done: AtomicU64::new(0), stop: AtomicBool::new(false) };
+    JOBS.lock().unwrap().insert(id, Arc::new(job));
+    id
+}
 
 #[derive(Default)]
 struct Session {
@@ -290,6 +311,27 @@ impl Session {
         peer.clipboard_write_rich(epoch, content)?;
         self.live_peer(generation)?;
         Ok(())
+    }
+
+    /// The host's offered file as JSON.
+    fn offered_file(&self, generation: i64) -> Result<Option<String>> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        peer.offered_file_at(epoch)?.map(|offer| serde_json::to_string(&offer).map_err(Into::into)).transpose()
+    }
+
+    /// Runs or resumes a file job on this stream: whether it finished, or the connection dropped.
+    fn run_file_job(&self, generation: i64, job: &AndroidJob) -> Result<bool> {
+        let (peer, epoch) = self.live_peer(generation)?;
+        let result = job.job.run(&peer, epoch, &|stage, done, _| {
+            job.stage.store(stage, Ordering::Relaxed);
+            job.done.store(done, Ordering::Relaxed);
+            !job.stop.load(Ordering::Relaxed)
+        });
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if streetlight_client_core::file_interrupted(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn chat(&self, generation: i64, action: ChatAction) -> Result<ChatReply> {
@@ -654,6 +696,101 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_clipboard(
         };
         let reply = lookup(handle)?.clipboard(generation, action)?;
         reply.map(|text| Ok(env.new_string(text)?.into_raw())).transpose().map(|value| value.unwrap_or_default())
+    })
+}
+
+/// The host's offered file as JSON, or null when it offers none.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileOffered(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        Ok(match lookup(handle)?.offered_file(generation)? {
+            Some(offer) => env.new_string(offer)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
+/// A job sending the app's snapshot at `path`.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobSend(env: JNIEnv, _: JObject, path: JString) -> jlong {
+    call(env, 0, |env| Ok(add_job(FileJob::send(std::path::Path::new(&string(env, &path)?))?)))
+}
+
+/// A job receiving the exact offer `offer` into the app's staging `directory`.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobReceive(
+    env: JNIEnv,
+    _: JObject,
+    offer: JString,
+    directory: JString,
+) -> jlong {
+    call(env, 0, |env| {
+        let offer = serde_json::from_str(&string(env, &offer)?).context("invalid file offer")?;
+        Ok(add_job(FileJob::receive(offer, std::path::Path::new(&string(env, &directory)?))))
+    })
+}
+
+/// Runs or resumes a job on the session's stream, blocking: true when it finished, false when the
+/// connection dropped (run it again on the next stream). Throws when it failed or was stopped.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobRun(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    id: jlong,
+) -> jboolean {
+    call(env, 0, |_| {
+        let job = job(id)?;
+        Ok(u8::from(lookup(handle)?.run_file_job(generation, &job)?))
+    })
+}
+
+/// The job's stage (0 moving, 1 waiting for the host), bytes done and total.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobProgress(env: JNIEnv, _: JObject, id: jlong) -> jni::sys::jlongArray {
+    call(env, std::ptr::null_mut(), |env| {
+        let job = job(id)?;
+        let values = [i64::from(job.stage.load(Ordering::Relaxed)), job.done.load(Ordering::Relaxed) as i64, job.job.total() as i64];
+        let array = env.new_long_array(3)?;
+        env.set_long_array_region(&array, 0, &values)?;
+        Ok(array.into_raw())
+    })
+}
+
+/// The name of the item the job moves.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobName(env: JNIEnv, _: JObject, id: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| Ok(env.new_string(job(id)?.job.name())?.into_raw()))
+}
+
+/// Stops a running job at its next chunk.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobStop(_: JNIEnv, _: JObject, id: jlong) {
+    if let Ok(job) = job(id) { job.stop.store(true, Ordering::Relaxed); }
+}
+
+/// Ends a job that isn't running, on the host too while the session's stream is live, and
+/// forgets it. Also frees a finished one.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_fileJobEnd(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    generation: jlong,
+    id: jlong,
+) {
+    call(env, (), |_| {
+        let Some(job) = JOBS.lock().unwrap().remove(&id) else { return Ok(()) };
+        job.stop.store(true, Ordering::Relaxed);
+        let live = lookup(handle).ok().and_then(|session| session.live_peer(generation).ok());
+        job.job.cancel(live.as_ref().map(|(peer, epoch)| (peer.as_ref(), *epoch)));
+        Ok(())
     })
 }
 

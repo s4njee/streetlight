@@ -104,6 +104,9 @@ internal data class HostDisplay(val id: String?, val label: String, val detail: 
     fun wireTarget(): String = if (id == null) JSONObject.quote("All") else JSONObject().put("Display", id).toString()
 }
 
+/** The host moves files with viewers (DESK-4). */
+private const val FILE_TRANSFER = 4
+
 internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     enum class Phase { Idle, Connecting, Pairing, Starting, ChooseDisplay, Viewing, Reconnecting, Stopping }
 
@@ -135,6 +138,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var richClipboard by mutableStateOf(false)
         private set
     private var chatSupported = false
+    private var filesSupported = false
+    /** Files to and from the host, kept through a reconnect (DESK-4) */
+    val files = ViewerFiles(app.cacheDir, app.contentResolver, viewModelScope)
     private var windowFocused = false
     private var focusRevision = 0L
     var clipboardBusy by mutableStateOf(false)
@@ -366,6 +372,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         chatSupported = extensions != null && (0 until extensions.length()).any {
             extensions.optInt(it) == ChatUpdate.CAPABILITY
         }
+        filesSupported = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FILE_TRANSFER }
         val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
         sharedVideo = localVideo.filter { it.codec.wire in wireNames }.toSet()
         check(sharedVideo.isNotEmpty()) { "This computer and Android device do not share a hardware video codec." }
@@ -479,6 +486,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             stream = info
             clipboardStatus = null
             viewportSpec = info
+            files.streamStarted(peer, info.generation, hostFingerprint.orEmpty(),
+                send = filesSupported && info.fileReceive, receive = filesSupported && info.fileSend)
             surfaceMissingSince = SystemClock.elapsedRealtime()
             if (app == null) selectedDisplay = if (ownMonitor) null else target
             runningApp = app
@@ -738,6 +747,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             return
         }
         pauseControl()
+        files.streamEnded(keep = true)
         old.cancel()
         session = null
         observedPeer = null
@@ -909,6 +919,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val peer = session ?: return
         lastDiagnostic = snapshot(outcome ?: message?.let { DiagnosticOutcome.from(phase, it) } ?: DiagnosticOutcome.ENDED)
         pauseControl()
+        files.streamEnded(keep = false)
         session = null
         observedPeer = null
         surfaceVersion++

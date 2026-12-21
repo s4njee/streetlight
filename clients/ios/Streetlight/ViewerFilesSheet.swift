@@ -1,8 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The transfer itself belongs to the model's `files`, so it goes on when this sheet closes and
+/// through a dropout (DESK-4). The sheet checks the desktop's offer and saves a download to Files.
 struct ViewerFilesSheet: View {
     @ObservedObject var model: ViewerModel
+    @ObservedObject var files: ViewerFileTransfers
     let dismiss: () -> Void
     @State private var picker = false
     @State private var pickingSource = true
@@ -22,8 +25,8 @@ struct ViewerFilesSheet: View {
                 if model.canSendFiles { sendSection }
                 if model.canReceiveFiles { receiveSection }
                 if !model.canSendFiles && !model.canReceiveFiles { Text("File access is no longer available.") }
-                if job != nil { progressSection }
-                if let status { Text(status).accessibilityIdentifier("fileTransferStatus") }
+                if job != nil || files.shown != nil { progressSection }
+                if let status = status ?? files.message { Text(status).accessibilityIdentifier("fileTransferStatus") }
             }
             .navigationTitle("Files")
             .navigationBarTitleDisplayMode(.inline)
@@ -36,13 +39,15 @@ struct ViewerFilesSheet: View {
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             }
         }
+        .onAppear { takeReceived(files.received) }
+        .onChange(of: files.received?.url) { _, _ in takeReceived(files.received) }
         .onChange(of: model.canReceiveFiles) { _, allowed in
             if !allowed { if direction == .receive { run?.cancel() }; discard() }
         }
         .onChange(of: model.canSendFiles) { _, allowed in
             if !allowed && direction == .send { run?.cancel() }
         }
-        .onDisappear { run?.cancel(); job?.cancel(); discard() }
+        .onDisappear { run?.cancel(); job?.cancel(); offer = nil }
     }
 
     private var sendSection: some View {
@@ -58,7 +63,7 @@ struct ViewerFilesSheet: View {
             }
             #endif
         }
-        .disabled(job != nil)
+        .disabled(job != nil || files.busy)
     }
 
     private var receiveSection: some View {
@@ -105,19 +110,30 @@ struct ViewerFilesSheet: View {
                     .accessibilityIdentifier("checkFileOffer")
             }
         }
-        .disabled(job != nil)
+        .disabled(job != nil || files.busy)
     }
 
     private var progressSection: some View {
         Section {
-            if progress.waiting { ProgressView("Waiting for desktop approval") }
-            else if progress.total > 0 {
-                ProgressView(value: Double(progress.done), total: Double(progress.total)) {
-                    Text(byteCount(progress.done))
-                }
-            } else { ProgressView("Working with Files") }
-            Button("Cancel transfer", role: .destructive) { run?.cancel() }
-                .accessibilityIdentifier("cancelFileTransfer")
+            if let shown = files.shown, job == nil {
+                if shown.paused {
+                    Text("\(shown.name) is paused: the connection dropped. It goes on when the viewer reconnects.")
+                } else if shown.progress.waiting { ProgressView("Waiting for desktop approval") }
+                else if shown.progress.total > 0 {
+                    ProgressView(value: Double(shown.progress.done), total: Double(shown.progress.total)) {
+                        Text("\(shown.name): \(byteCount(shown.progress.done))")
+                    }
+                } else { ProgressView("Working with Files") }
+                Button("Cancel transfer", role: .destructive) { files.cancel() }
+                    .accessibilityIdentifier("cancelFileTransfer")
+            } else {
+                if progress.total > 0 {
+                    ProgressView(value: Double(progress.done), total: Double(progress.total)) {
+                        Text(byteCount(progress.done))
+                    }
+                } else { ProgressView("Working with Files") }
+                Button("Cancel", role: .destructive) { run?.cancel() }
+            }
         }
     }
 
@@ -139,7 +155,15 @@ struct ViewerFilesSheet: View {
     private var labEnabled: Bool { ProcessInfo.processInfo.arguments.contains("--test-file-lab") }
     #endif
 
-    private func discard() { staged = nil; offer = nil; saveName = ""; nameCollision = false }
+    private func discard() { staged = nil; offer = nil; saveName = ""; nameCollision = false; files.discardReceived() }
+
+    /// A download the model finished, perhaps while this sheet was closed.
+    private func takeReceived(_ file: ViewerStagedFile?) {
+        guard let file, staged?.url != file.url else { return }
+        staged = file
+        saveName = file.name
+        offer = nil
+    }
 
     private func choose(source: Bool) {
         pickingSource = source
@@ -154,24 +178,14 @@ struct ViewerFilesSheet: View {
     }
 
     private func send(_ url: URL) {
-        perform(.send, work: { session, run in
-            let workspace = try ViewerFileWorkspace()
-            let snapshot = try ViewerFileIO.snapshot(url, in: workspace, run: run)
-            try withExtendedLifetime(workspace) { try session.peer.sendFile(at: snapshot, epoch: session.epoch, run: run) }
-        }) { _ in status = "Item sent to the desktop." }
+        status = nil
+        files.send(url)
     }
 
     private func receive(_ confirmed: ViewerFileOffer) {
-        perform(.receive, work: { session, run in
-            let workspace = try ViewerFileWorkspace()
-            try session.peer.receiveFile(confirmed, in: workspace, epoch: session.epoch, run: run)
-            return ViewerStagedFile(workspace: workspace, name: confirmed.name)
-        }) { file in
-            staged = file
-            saveName = file.name
-            offer = nil
-            status = "Download complete. Choose where to save it."
-        }
+        status = nil
+        offer = nil
+        files.receive(confirmed)
     }
 
     private func save(_ url: URL) {

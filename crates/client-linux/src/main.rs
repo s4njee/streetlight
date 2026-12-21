@@ -8,6 +8,8 @@ mod audio;
 #[cfg(feature = "webview")]
 mod bridge;
 mod clip;
+#[cfg(feature = "webview")]
+mod files;
 mod decode;
 mod drm;
 mod dualsense;
