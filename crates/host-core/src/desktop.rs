@@ -36,6 +36,8 @@ mod ffi;
 pub enum SessionEnd {
     Stopped,
     Disconnected,
+    /// The connection timed out or was reset: a dropout, which the viewer may come back from.
+    Lost,
     Replaced,
     Shutdown,
 }
@@ -106,6 +108,9 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn launch_app(&self, _app: &AppDetails) -> Result<(), String> { Err("app launch is unavailable".into()) }
     /// Stop capturing for `epoch` and release any input still held.
     fn stop(&self, epoch: u64);
+    /// Like [`Self::stop`], for a stream whose connection dropped: the platform may keep its
+    /// place (DESK-1) for `format.viewer` to come back to with a stream in the same format.
+    fn stop_lost(&self, epoch: u64) { self.stop(epoch) }
     /// A capture started successfully for this authenticated control peer.
     fn session_ready(&self, _epoch: u64, _peer: SocketAddr) {}
     /// A previously ready capture has stopped. Both hooks run under the lifecycle lock.
@@ -284,6 +289,9 @@ pub struct StreamFormat {
     /// Leave the cursor out of the video and report it with [`Service::cursor`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cursor_metadata: bool,
+    /// The paired viewer's fingerprint: whose stream this is, to give a kept place back to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub viewer: String,
 }
 
 /// What the platform should do with the next frame.
@@ -468,7 +476,7 @@ impl State {
             if s.video.is_some() {
                 self.media.end();
                 self.audio.lock().unwrap().take();
-                self.platform.stop(s.epoch);
+                if reason == SessionEnd::Lost { self.platform.stop_lost(s.epoch) } else { self.platform.stop(s.epoch) }
             } else {
                 self.platform.stop_input_only(s.epoch);
             }
@@ -735,6 +743,10 @@ impl Host for State {
     fn disconnected(&self, owner: u64) {
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Disconnected);
+    }
+    fn lost(&self, owner: u64) {
+        let _gate = self.lifecycle.lock().unwrap();
+        self.stop_locked(Some(owner), SessionEnd::Lost);
     }
     fn start_input_only(&self, owner: u64, client: String, fingerprint: &str, peer: SocketAddr) -> Result<(u64, Permissions)> {
         let _gate = self.lifecycle.lock().unwrap();
@@ -1043,7 +1055,7 @@ impl State {
         // A game's own display draws its cursor into the picture, unless the platform draws one.
         let cursor_metadata = caps.cursor_metadata && self.platform.supports_cursor_metadata()
             && (app_limits.is_none() || self.platform.draws_app_pointer());
-        let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain, cursor_metadata };
+        let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain, cursor_metadata, viewer: fingerprint.to_owned() };
         let audio_enabled = format.audio;
         self.stop_locked(Some(owner), SessionEnd::Replaced);
         let keys = SessionKeys::new(&req);

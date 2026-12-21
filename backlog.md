@@ -182,11 +182,13 @@ own controller and no keyboard or mouse access. Depends on DESK-6.
 
 ## DESK: everyday remote desktop
 
-**DESK-1 · Reconnect without losing your place (M).** Keep the virtual monitor and its
-windows for a grace period after a dropout, and follow a viewer that moves from Wi-Fi to
-cellular.
-*Done when:* a 20-second outage returns to the same window layout, still view-only until
-the user takes control.
+**DESK-1 · Reconnect without losing your place (M). Done 2026-12-21.** After a dropout (a timeout
+or reset, not a viewer closing), a KDE host keeps the stream's monitors and curtain for
+`reconnect_grace_secs` (90). The same viewer asking for the same layout gets them back with
+their windows. Viewers retry for about a minute, view-only. An address change under 6 s
+already moves with QUIC and the media probes. `scripts/reconnect-desk.sh` checks a 20-second
+outage live. *Left:* streams with an app on their monitor aren't kept; a real Wi-Fi to cellular
+move needs a host reachable from both (REACH).
 
 **DESK-2 · Resize the desktop with the window (M).** A new size currently needs a new
 stream. The resize message exists in the shared core.

@@ -157,7 +157,7 @@ final class ViewerModel: ObservableObject {
     private var retryTask: Task<Void, Never>?
     private let retryDelays: [Duration]
 
-    init(backend: ViewerBackend = .live, retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+    init(backend: ViewerBackend = .live, retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)],
          localHEVC: Bool = ViewerCodec.canDecodeHEVC, hevcStartupNS: UInt64 = 5_000_000_000,
          localHighMotion: Bool = ViewerPictureMode.canTryHighMotion) {
         self.backend = backend

@@ -35,6 +35,9 @@ pub struct Settings {
     /// For a viewer with 5.1 or 7.1 speakers when the PC's sink has fewer: a temporary sink with
     /// the viewer's channels becomes the PC's default while it streams (GAME-9).
     pub surround_sink: bool,
+    /// How long a desktop stream's own monitors, and their windows, wait for a viewer whose
+    /// connection dropped (DESK-1). Zero lets them go at once.
+    pub reconnect_grace_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +89,7 @@ impl Default for Settings {
             game_keepalive_secs: 300,
             hidden_apps: Vec::new(),
             surround_sink: true,
+            reconnect_grace_secs: 90,
         }
     }
 }

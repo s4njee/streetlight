@@ -67,6 +67,42 @@ pub struct Kde {
     parkings: Arc<AtomicU64>,
     /// `settings.game_keepalive_secs`; zero quits a game with its stream.
     keep_game: Mutex<Duration>,
+    /// A desktop stream's monitors, kept after its connection dropped (DESK-1).
+    kept_desk: Arc<Mutex<Option<KeptDesk>>>,
+    /// `settings.reconnect_grace_secs`; zero lets a dropped stream's monitors go at once.
+    keep_desk: Mutex<Duration>,
+}
+
+/// What a desktop stream on monitors of its own was set up with, to keep them for its viewer.
+struct DeskPlace {
+    viewer: String,
+    layout: DisplayLayout,
+    curtain_mode: Option<CurtainMode>,
+    fps: u32,
+    source: Source,
+    size: (u32, u32),
+}
+
+/// A desktop stream's monitors and curtain, kept after its connection dropped so that its
+/// viewer comes back to its windows where they were, behind the same curtain (DESK-1).
+struct KeptDesk {
+    place: DeskPlace,
+    target: OutputTarget,
+    // The curtain gives the PC's monitors back before its own monitors go.
+    curtain: Option<Arc<Mutex<Curtain>>>,
+    outputs: VirtualMonitors,
+    generation: u64,
+}
+
+impl DeskPlace {
+    /// Whether a stream in `format` is this place's viewer coming back to the same monitors.
+    fn fits(&self, format: &StreamFormat) -> bool {
+        !self.viewer.is_empty()
+            && self.viewer == format.viewer
+            && format.layout.as_ref() == Some(&self.layout)
+            && format.curtain == self.curtain_mode
+            && format.fps == self.fps
+    }
 }
 
 struct Parked {
@@ -88,8 +124,10 @@ struct Session {
     /// the script putting its windows on the stream's monitor
     app: Option<RunningApp>,
     _placement: Option<Placement>,
-    _curtain: Option<Arc<Mutex<Curtain>>>,
-    _virtual_outputs: VirtualMonitors,
+    curtain: Option<Arc<Mutex<Curtain>>>,
+    virtual_outputs: VirtualMonitors,
+    /// For a desktop stream on monitors of its own: what to keep if its connection drops
+    desk: Option<DeskPlace>,
     game: Option<Arc<Mutex<Game>>>,
     /// The game's app id and size, when this stream is a game. Cleared when a viewer quits it,
     /// so the stop that follows doesn't keep it.
@@ -382,6 +420,8 @@ impl Kde {
             parked: Arc::new(Mutex::new(None)),
             parkings: Arc::new(AtomicU64::new(0)),
             keep_game: Mutex::new(Duration::from_secs(300)),
+            kept_desk: Arc::new(Mutex::new(None)),
+            keep_desk: Mutex::new(Duration::from_secs(90)),
         })
     }
 
@@ -397,6 +437,77 @@ impl Kde {
         self.embed_cursor.store(settings.embed_cursor, Ordering::Relaxed);
         *self.rc_mode.lock().unwrap() = settings.rc_mode.clone();
         *self.keep_game.lock().unwrap() = Duration::from_secs(settings.game_keepalive_secs.into());
+        *self.keep_desk.lock().unwrap() = Duration::from_secs(settings.reconnect_grace_secs.into());
+    }
+
+    /// Keeps a dropped desktop stream's monitors and curtain for its viewer to come back to,
+    /// and lets them go when the time is up. Not for games (kept by [`Self::park`]) or apps.
+    fn keep_desk(&self, session: &mut Session) {
+        let keep = *self.keep_desk.lock().unwrap();
+        if keep.is_zero() || session.game.is_some() || session.app.is_some() {
+            return;
+        }
+        let Some(place) = session.desk.take() else { return };
+        // The controls thread holds the curtain too: stop it first.
+        session.running.store(false, Ordering::Relaxed);
+        if let Some(thread) = session.controls.take() {
+            let _ = thread.join();
+        }
+        let generation = self.parkings.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(seconds = keep.as_secs(), monitors = place.layout.monitors.len(),
+            "the viewer dropped out: keeping its monitors and windows for it");
+        let desk = KeptDesk {
+            place,
+            target: session.target.clone(),
+            curtain: session.curtain.take(),
+            outputs: std::mem::take(&mut session.virtual_outputs),
+            generation,
+        };
+        let old = self.kept_desk.lock().unwrap().replace(desk);
+        drop(old);
+        let kept = self.kept_desk.clone();
+        std::thread::Builder::new()
+            .name("sl-kept-desk".into())
+            .spawn(move || {
+                std::thread::sleep(keep);
+                let mut slot = kept.lock().unwrap();
+                if slot.as_ref().is_some_and(|desk| desk.generation == generation) {
+                    let expired = slot.take();
+                    drop(slot);
+                    tracing::info!("letting the dropped stream's monitors go: its viewer did not come back");
+                    drop(expired);
+                }
+            })
+            .ok();
+    }
+
+    /// Ends stream `epoch`, keeping its game for a while, and its monitors too when its
+    /// connection dropped (`lost`).
+    fn end(&self, epoch: u64, lost: bool) {
+        let session = {
+            let mut s = self.session.lock().unwrap();
+            if s.as_ref().is_some_and(|s| s.epoch == epoch) {
+                s.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut session) = session {
+            if lost {
+                self.keep_desk(&mut session);
+            }
+            self.park(&mut session);
+            drop(session);
+            self.release_input();
+            tracing::info!(epoch, "capture stopped");
+        }
+    }
+
+    /// Lets kept monitors go: for the host shutting down. Nothing would be left to reach them.
+    pub fn release_kept_desk(&self) {
+        if self.kept_desk.lock().unwrap().take().is_some() {
+            tracing::info!("letting the dropped stream's monitors go: the host is stopping");
+        }
     }
 
     /// Keeps the stopped session's game running, if it still runs and games are kept, and quits
@@ -505,6 +616,7 @@ impl Kde {
         epoch: u64,
         format: &StreamFormat,
         game: Option<(Arc<Mutex<Game>>, String)>,
+        kept: Option<KeptDesk>,
     ) -> Result<Session> {
         let service = self.service().context("server is shutting down")?;
         let bitrate = service
@@ -515,6 +627,7 @@ impl Kde {
         let mut watched = None;
         let game_app = game.as_ref().map(|(_, id)| (id.clone(), (format.width, format.height)));
         let game = game.map(|(game, _)| game);
+        let mut desk_place = None;
         let (source, target, capture_size, virtual_outputs, curtain) = if let Some(game) = &game
         {
             let size = (format.width, format.height);
@@ -532,7 +645,7 @@ impl Kde {
                     }],
                 };
                 let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode), true, 60)?;
-                (outputs, curtain)
+                (outputs, curtain.map(|curtain| Arc::new(Mutex::new(curtain))))
             } else {
                 (VirtualMonitors::default(), None)
             };
@@ -547,9 +660,19 @@ impl Kde {
                 outputs,
                 curtain,
             )
+        } else if let Some(desk) = kept {
+            tracing::info!(monitors = desk.place.layout.monitors.len(), "the viewer is back: its kept monitors and windows");
+            let KeptDesk { place, target, curtain, outputs, .. } = desk;
+            let target = OutputTarget { generation: epoch, ..target };
+            let (source, size) = (place.source.clone(), place.size);
+            desk_place = Some(place);
+            (source, target, size, outputs, curtain)
         } else if let Some(layout) = &format.layout {
-            virtual_capture(epoch, layout, format.curtain, self.can_arrange, format.fps)
-                .context("could not create the KDE virtual display capture")?
+            let (source, target, size, outputs, curtain) = virtual_capture(epoch, layout, format.curtain, self.can_arrange, format.fps)
+                .context("could not create the KDE virtual display capture")?;
+            desk_place = Some(DeskPlace { viewer: format.viewer.clone(), layout: layout.clone(), curtain_mode: format.curtain,
+                fps: format.fps, source: source.clone(), size });
+            (source, target, size, outputs, curtain.map(|curtain| Arc::new(Mutex::new(curtain))))
         } else if let Some(window) = &self.window {
             let current =
                 Window::read(&window.uuid)?.context("the shared KWin window is unavailable")?;
@@ -627,7 +750,6 @@ impl Kde {
 
         // Follow the service's bitrate and keyframe requests.
         let running = Arc::new(AtomicBool::new(true));
-        let curtain = curtain.map(|curtain| Arc::new(Mutex::new(curtain)));
         let controls = {
             let input = self.input.clone();
             let game = game.clone();
@@ -785,8 +907,9 @@ impl Kde {
             video,
             _audio: audio,
             target,
-            _curtain: curtain,
-            _virtual_outputs: virtual_outputs,
+            curtain,
+            virtual_outputs,
+            desk: desk_place,
             game,
             game_app,
             app: None,
@@ -805,8 +928,11 @@ impl Kde {
         let previous = self.session.lock().unwrap().take();
         self.release_input();
         drop(previous);
+        // Monitors kept for a viewer that dropped out: back to it, or gone before new ones come.
+        let kept = self.kept_desk.lock().unwrap().take()
+            .filter(|desk| game.is_none() && desk.place.fits(format));
         let session = self
-            .start_session(epoch, format, game)
+            .start_session(epoch, format, game, kept)
             .map_err(|e| format!("{e:#}"))?;
         tracing::info!(epoch, path = session.game.as_ref().map(|game| game.lock().unwrap().path()).unwrap_or("KWin"),
             output = %self.output, ?format, "capture started");
@@ -1345,20 +1471,11 @@ impl DesktopPlatform for Kde {
     }
 
     fn stop(&self, epoch: u64) {
-        let session = {
-            let mut s = self.session.lock().unwrap();
-            if s.as_ref().is_some_and(|s| s.epoch == epoch) {
-                s.take()
-            } else {
-                None
-            }
-        };
-        if let Some(mut session) = session {
-            self.park(&mut session);
-            drop(session);
-            self.release_input();
-            tracing::info!(epoch, "capture stopped");
-        }
+        self.end(epoch, false);
+    }
+
+    fn stop_lost(&self, epoch: u64) {
+        self.end(epoch, true);
     }
 
     fn app_session(&self) -> Option<(String, bool, Option<Duration>)> {
@@ -1463,6 +1580,26 @@ impl Drop for Kde {
 mod tests {
     use super::*;
     use streetlight_proto::control::MouseButton;
+
+    #[test]
+    fn kept_monitors_go_back_only_to_their_viewer_in_the_same_layout() {
+        let layout = DisplayLayout { monitors: vec![VirtualMonitor { x: 0, y: 0, pixel_width: 2560, pixel_height: 1440, scale_120: 240 }] };
+        let place = DeskPlace { viewer: "abc".into(), layout: layout.clone(), curtain_mode: None, fps: 60,
+            source: Source::Output { name: Some("Virtual-streetlight-1-0".into()) }, size: (2560, 1440) };
+        let format = StreamFormat { width: 2560, height: 1440, fps: 60, codec: Codec::Hevc, color: Default::default(),
+            hdr_metadata: None, hardware_required: false, audio: true, audio_channels: 2, displays: vec![],
+            layout: Some(layout.clone()), curtain: None, cursor_metadata: true, viewer: "abc".into() };
+        assert!(place.fits(&format));
+        assert!(!place.fits(&StreamFormat { viewer: "another".into(), ..format.clone() }), "another viewer");
+        assert!(!place.fits(&StreamFormat { viewer: String::new(), ..format.clone() }), "an unknown viewer");
+        let mut resized = layout.clone();
+        resized.monitors[0].pixel_width = 1920;
+        assert!(!place.fits(&StreamFormat { layout: Some(resized), ..format.clone() }), "another size");
+        assert!(!place.fits(&StreamFormat { layout: None, ..format.clone() }), "mirroring");
+        assert!(!place.fits(&StreamFormat { curtain: Some(CurtainMode { local_input: false }), ..format.clone() }), "a curtain now");
+        assert!(!place.fits(&StreamFormat { fps: 120, ..format.clone() }), "another refresh rate");
+        assert!(place.fits(&StreamFormat { codec: Codec::H264, cursor_metadata: false, ..format }), "the picture may change");
+    }
 
     #[test]
     fn counts_one_monitors_custom_modes() {

@@ -692,7 +692,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         appsLoaded = null
         liveDelivery = null
         work = viewModelScope.launch {
-            for (wait in listOf(1, 2, 4, 8)) {
+            // About a minute: a KDE host keeps the stream's monitor for 90 s (DESK-1).
+            for (wait in listOf(1, 2, 4, 8, 15, 30)) {
                 retrySeconds = wait
                 delay(wait * 1000L)
                 val peer = NativeSession()

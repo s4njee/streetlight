@@ -42,6 +42,8 @@ Streetlight does it the other way round:
 - **A monitor for each stream.** KDE creates a real monitor with the viewer's own resolution and scale. A 4K TV on a
   Raspberry Pi gets 3840×2160, whatever your PC has. Your own monitors keep their settings. The Linux, Pi and Mac
   viewers can do this. The phone and tablet viewers show an existing monitor for now.
+- **A dropout doesn't cost you your windows.** If the connection drops, a KDE host keeps the stream's monitor, and its
+  curtain, for 90 seconds. The viewer reconnects on its own, back to the same windows, with control off until you take it.
 - **Frames stay on the GPU.** On KDE, capture, colour conversion and encoding use the same GPU memory. On a
   Raspberry Pi 5, the display hardware shows the decoded frame directly.
 - **Lost packets are repaired, not resent.** Each frame carries 20% extra data. With 2% packet loss, no frame was lost.
@@ -308,6 +310,8 @@ scripts/viewer-games.sh                                 # the Linux viewer back 
 scripts/high-refresh.sh                                 # 1440p at 120, 144 and 165 fps; SOAK=1800 for 30 minutes
 scripts/dualsense.sh                                    # a viewer's DualSense, read by SDL as Steam Input reads it
 scripts/gamescope-pointer.sh                            # the pointer the viewer draws over a gamescope game
+scripts/surround-sink.sh                                # the temporary surround sink, on a sealed PipeWire
+scripts/reconnect-desk.sh                               # a stream's monitor and windows kept through a dropout
 ```
 
 > [!CAUTION]

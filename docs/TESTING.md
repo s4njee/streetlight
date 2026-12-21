@@ -630,6 +630,31 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Reconnect without losing your place (DESK-1, 2026-12-21)
+
+```bash
+cargo test -p streetlight-host --lib kept_monitors                 # who gets kept monitors back
+cargo test -p streetlight-host-core --all-features --test desktop_service a_dropped_connection
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/reconnect-desk.sh                                          # live, on KWin monitors no screen shows
+```
+
+The service test cuts a viewer's QUIC packets with a relay. The live script runs a scratch host in private namespaces
+beside the installed one. Its window is mpv showing magenta full screen on the stream's monitor, killed before that
+monitor could go, so nothing reached a real screen. A viewer killed with `kill -9` gives the host a timeout, not a
+close, as a network that goes away does.
+
+| Check | Result |
+|---|---|
+| A connection cut by the relay ends as lost after QUIC's 6 s; one the viewer closes ends as stopped; the stream says whose it is | Pass |
+| Kept monitors fit only the same viewer, monitors, curtain and refresh rate; codec and pointer may change | Pass |
+| Live: the window on the stream's monitor; the viewer dropped; the monitor kept; back 22 s later to the same monitor, still magenta. Two runs | Pass |
+| Live: a stream that ends normally takes its monitor with it | Pass |
+| Live: a viewer that doesn't come back: the monitor kept for the grace time (30 s here), then gone | Pass |
+| Live: back at another size: a new monitor, and the kept one gone | Pass |
+| Mac, iPad and Android viewers build with the longer retries (1, 2, 4, 8, 15 and 30 s) | Pass |
+| A real move from Wi-Fi to cellular | Not run: the host is reachable only on the LAN |
+
 ## Surround sound (GAME-9, 2026-12-21)
 
 ```bash

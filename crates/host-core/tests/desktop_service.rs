@@ -17,6 +17,8 @@ struct Fake {
     kept: Mutex<Option<String>>,
     started: Mutex<Vec<(u64, StreamFormat)>>,
     stopped: Mutex<Vec<u64>>,
+    /// Streams whose connection dropped
+    lost: Mutex<Vec<u64>>,
     input: Mutex<Vec<(u64, InputEvent)>>,
     dragged: Mutex<Option<(u64, std::path::PathBuf)>>,
     h264_444: AtomicBool,
@@ -46,6 +48,7 @@ impl DesktopPlatform for Fake {
         Ok(())
     }
     fn stop(&self, epoch: u64) { self.stopped.lock().unwrap().push(epoch); }
+    fn stop_lost(&self, epoch: u64) { self.lost.lock().unwrap().push(epoch); }
     fn supports_apps(&self) -> bool { self.has_apps.load(Ordering::Relaxed) }
     fn supports_wake_relay(&self) -> bool {
         self.wake_relay.load(Ordering::Relaxed)
@@ -661,6 +664,65 @@ fn paired(fake: &Arc<Fake>, configure: impl FnOnce(&mut Config)) -> (Service, te
     (service, host, viewer, fingerprint)
 }
 
+/// Carries a viewer's QUIC packets to the host until cut, as a network that drops out would.
+struct Relay { port: u16, cut: Arc<AtomicBool>, running: Arc<AtomicBool> }
+
+impl Relay {
+    fn new(host_port: u16) -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (cut, running) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (dropping, live) = (cut.clone(), running.clone());
+        std::thread::spawn(move || {
+            let host: std::net::SocketAddr = format!("127.0.0.1:{host_port}").parse().unwrap();
+            let mut viewer = None;
+            let mut buf = [0u8; 65536];
+            while live.load(Ordering::Relaxed) {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+                if dropping.load(Ordering::Relaxed) { continue; }
+                if from == host {
+                    if let Some(viewer) = viewer { let _ = socket.send_to(&buf[..n], viewer); }
+                } else {
+                    viewer = Some(from);
+                    let _ = socket.send_to(&buf[..n], host);
+                }
+            }
+        });
+        Self { port, cut, running }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) { self.running.store(false, Ordering::Relaxed); }
+}
+
+#[test]
+fn a_dropped_connection_is_lost_and_a_closed_one_is_stopped() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, fingerprint) = paired(&fake, |_| {});
+    let latest = || fake.started.lock().unwrap().last().cloned().unwrap();
+
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), Count(Arc::default())).unwrap();
+    let (closed, format) = latest();
+    assert_eq!(format.viewer, fingerprint, "the stream says whose it is");
+    client.disconnect();
+    drop(client);
+    wait("the closed stream's stop", || fake.stopped.lock().unwrap().contains(&closed));
+    assert!(fake.lost.lock().unwrap().is_empty(), "a viewer that closes did not drop out");
+
+    let relay = Relay::new(service.port());
+    let client = connect(relay.port, viewer.path());
+    client.start(small_request(), Count(Arc::default())).unwrap();
+    let (dropped, _) = latest();
+    relay.cut.store(true, Ordering::Relaxed);
+    // QUIC gives up after 6 s without a packet.
+    wait("the dropped stream's loss", || fake.lost.lock().unwrap().contains(&dropped));
+    assert!(!fake.stopped.lock().unwrap().contains(&dropped));
+    drop(client);
+}
+
 fn small_request() -> StreamRequest {
     StreamRequest { display: DisplayRequest { width: 640, height: 360, fps: 30, scale: 1.0, virtual_display: false },
         codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None }
@@ -974,7 +1036,8 @@ fn rust_platform_pairs_streams_and_gets_typed_input() {
     assert_eq!((info.width, info.height, info.codec), (1280, 720, Codec::H264));
 
     let (epoch, format) = fake.started.lock().unwrap().last().cloned().expect("platform started");
-    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, color: ColorSpace::Sdr709, hdr_metadata: None, hardware_required: false, audio: false, audio_channels: 0, displays: vec![], layout: None, curtain: None, cursor_metadata: false });
+    assert_eq!(format, StreamFormat { width: 1280, height: 720, fps: 30, codec: Codec::H264, color: ColorSpace::Sdr709, hdr_metadata: None, hardware_required: false, audio: false, audio_channels: 0, displays: vec![], layout: None, curtain: None, cursor_metadata: false, viewer: format.viewer.clone() });
+    assert!(!format.viewer.is_empty(), "the stream says whose it is");
     assert_eq!(service.status().format, Some(format));
     let controls = service.video_controls(epoch).expect("epoch is live");
     assert!(controls.keyframe && controls.bitrate_kbps == 5000);

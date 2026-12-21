@@ -258,6 +258,15 @@ relative motion, which a game's locked pointer takes; when the pointer reappears
 pointer at all, so for its games the host sends one where the viewer last put the mouse, hidden 3 s after the mouse
 rests or as soon as relative motion takes it somewhere only the game knows.
 
+**Dropouts.** QUIC sends a keep-alive every 500 ms, and the viewer a media probe, so a viewer whose address changes,
+as a phone's does between networks, keeps its stream: QUIC moves the connection and the host sends media wherever the
+newest sealed probe came from. After 6 s with no packets, though, the connection is gone. The host tells a dropout
+(timed out or reset) from a viewer that closed, and for a dropout the KDE host keeps the stream's own monitors, and its
+curtain, for `reconnect_grace_secs` (90 by default). Viewers reconnect for about a minute, view-only, and ask for the
+same layout. If the same viewer asks for the same monitors, curtain and refresh rate, it gets them back, windows and
+all. Any other stream lets them go first, and so does the end of the grace time. Games are kept by their own timer.
+Streams with an app on their monitor are not kept.
+
 **Surround sound.** A viewer asks for as many channels as its speakers have: stereo, 5.1 or 7.1. The host captures
 PipeWire's default sink in that layout and sends it as multistream Opus, and every viewer decodes it with client-core's
 `audio::OpusDecoder`. Most PCs have a stereo sink, though, and games open as many channels as the default sink has. So

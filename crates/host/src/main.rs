@@ -91,6 +91,7 @@ fn serve() -> Result<()> {
     drop(rt);
     host.service.halt();
     host.kde.quit_kept_game();
+    host.kde.release_kept_desk();
     result
 }
 

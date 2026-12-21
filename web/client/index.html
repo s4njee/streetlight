@@ -342,7 +342,8 @@ async function reconnect(saved, app) {
   const id = ++flow;
   const cancel = async () => { if (id === flow) { ++flow; await sl.call("disconnect"); showHosts(); } };
   current = {back:cancel};
-  for (const wait of [1,2,4,8]) {
+  // About a minute: a KDE host keeps the stream's monitor for 90 s (DESK-1).
+  for (const wait of [1,2,4,8,15,30]) {
     screen("Reconnecting", saved.addr, h("p", {}, `Retrying the saved host in ${wait} seconds. Input stays off after reconnect.`),
       h("button", {class:"btn", onclick:cancel}, "Cancel"));
     await new Promise(resolve => setTimeout(resolve, wait * 1000));

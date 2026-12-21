@@ -197,6 +197,8 @@ pub trait Host: Send + Sync + Sized + 'static {
     }
     fn stop(&self, owner: u64);
     fn disconnected(&self, owner: u64) { self.stop(owner); }
+    /// The connection timed out or was reset, rather than closed: a dropout.
+    fn lost(&self, owner: u64) { self.disconnected(owner); }
     fn start_input_only(&self, _owner: u64, _client: String, _fingerprint: &str, _peer: std::net::SocketAddr) -> Result<(u64, Permissions)> {
         bail!("input-only sessions are not supported")
     }
@@ -233,7 +235,8 @@ pub async fn serve<H: Host>(state: Arc<H>, endpoint: quinn::Endpoint) {
                         let probe = matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(ref c)) if &c.reason[..] == b"probe");
                         if probe { tracing::debug!("{remote}: route probe"); } else { tracing::info!("{remote}: {e:#}"); }
                     }
-                    let _ = tokio::task::spawn_blocking(move || state.disconnected(id)).await;
+                    let dropped = matches!(conn.close_reason(), Some(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset));
+                    let _ = tokio::task::spawn_blocking(move || if dropped { state.lost(id) } else { state.disconnected(id) }).await;
                 }
                 Err(e) => tracing::debug!("QUIC handshake failed: {e}"),
             }

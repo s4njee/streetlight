@@ -437,9 +437,12 @@ final class ViewerModel: ObservableObject {
         return reply
     }
 
+    /// About a minute: a KDE host keeps the stream's monitor for 90 s (DESK-1).
+    static let retrySeconds = [1, 2, 4, 8, 15, 30]
+
     private func scheduleRetry() {
-        guard var attempt = retry, attempt.number < 4 else { end("The connection stayed offline. Try connecting again."); return }
-        backoffSeconds = 1 << attempt.number
+        guard var attempt = retry, attempt.number < Self.retrySeconds.count else { end("The connection stayed offline. Try connecting again."); return }
+        backoffSeconds = Self.retrySeconds[attempt.number]
         attempt.number += 1
         retry = attempt
         phase = .reconnecting
