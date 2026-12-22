@@ -232,6 +232,30 @@ final class ViewerAddressTests: XCTestCase {
     }
 }
 
+@MainActor
+final class RemoteKeyboardTests: XCTestCase {
+    func testEachChangeIsPassedOnAndEnterStartsAgain() {
+        let keyboard = RemoteKeyboard()
+        var typed: [[String]] = []
+        keyboard.typed = { typed.append([$0, $1]) }
+        for text in ["t", "teh", "the "] {
+            keyboard.text = text
+            keyboard.textViewDidChange(keyboard)
+        }
+        keyboard.text = "the \n"
+        keyboard.textViewDidChange(keyboard)
+        XCTAssertEqual(typed, [["", "t"], ["t", "teh"], ["teh", "the "], ["the ", "the \n"]])
+        XCTAssertEqual(keyboard.text, "")
+        keyboard.deleteBackward()
+        XCTAssertEqual(typed.last, ["", "\u{8}"], "Backspace reaches text typed earlier")
+    }
+
+    func testShortcutsHaveKeys() {
+        XCTAssertEqual(["a", "C", "z", "1", "0"].map { evdevCode(for: Character($0)) }, [30, 46, 44, 2, 11])
+        XCTAssertNil(evdevCode(for: Character("é")))
+    }
+}
+
 private final class FakePeer: ViewerPeer, @unchecked Sendable {
     let pairing = DispatchSemaphore(value: 0)
     let starting = DispatchSemaphore(value: 0)

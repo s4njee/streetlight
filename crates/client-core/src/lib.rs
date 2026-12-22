@@ -6,6 +6,7 @@
 mod impairment;
 mod clock;
 mod input_worker;
+mod typing;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod file_exchange;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "ios"))]
@@ -29,6 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 /// How long an app must keep the host's pointer hidden before a viewer captures its own, so a
 /// pointer that blinks out between two images doesn't lock it.
 pub const POINTER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
+pub use typing::retype;
 pub use clock::{ClockReport, MAX_ONE_WAY_ERROR_US};
 pub use streetlight_proto::control::{
     AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, DISPLAY_SELECTION,
@@ -1102,7 +1104,25 @@ impl Client {
         if !self.shared.active_session() || !self.shared.local_input.load(Ordering::Acquire)
             || self.permissions().is_some_and(|p| !p.view || !p.control)
             || matches!(ev, InputEvent::Scoped { .. }) { return; }
+        if let InputEvent::Text(text) = ev {
+            if !self.supports_text() { return; }
+            for piece in typing::pieces(&text) {
+                let _ = self.input.send(input_worker::Command::Send(stamp, InputEvent::Text(piece)));
+            }
+            return;
+        }
         let _ = self.input.send(input_worker::Command::Send(stamp, ev));
+    }
+
+    /// Whether the host types any text (DESK-11): `InputEvent::Text`, of any length here, with
+    /// `\n` for Enter and U+0008 for Backspace.
+    pub fn supports_text(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::TEXT_INPUT))
+    }
+
+    /// Types what makes `new` of `old`, typed just before: how a keyboard composes or corrects a word.
+    pub fn retype(&self, old: &str, new: &str) {
+        self.send_input(InputEvent::Text(retype(old, new)));
     }
 
     pub fn permissions(&self) -> Option<Permissions> { *self.shared.permissions.lock().unwrap() }

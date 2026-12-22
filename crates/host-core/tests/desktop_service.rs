@@ -37,6 +37,7 @@ struct Fake {
     cursor: AtomicBool,
     draws_pointer: AtomicBool,
     touch: AtomicBool,
+    text: AtomicBool,
     /// What the capture really delivers, 0 when the platform doesn't know.
     capture_rate: std::sync::atomic::AtomicU32,
     resizes: AtomicBool,
@@ -122,6 +123,7 @@ impl DesktopPlatform for Fake {
     fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
     fn draws_app_pointer(&self) -> bool { self.draws_pointer.load(Ordering::Relaxed) }
     fn supports_touch(&self) -> bool { self.touch.load(Ordering::Relaxed) }
+    fn supports_text(&self) -> bool { self.text.load(Ordering::Relaxed) }
     fn source_size(&self, selected: &[&DisplayInfo]) -> Option<(u32, u32)> {
         let [display] = selected else { return None };
         Some((display.pixel_width, display.pixel_height))
@@ -1485,6 +1487,34 @@ fn a_transfer_goes_on_through_a_resize() {
 }
 
 /// DESK-15: a viewer that records is shown on the host and to the room until it stops or leaves.
+#[test]
+fn text_is_typed_in_order_and_only_where_the_host_takes_it() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let client = connect(service.port(), viewer.path());
+    assert!(!client.supports_text());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    client.send_input(InputEvent::Text("no".into()));
+    client.send_input(InputEvent::Key { code: 30, down: true });
+    wait("the key", || !fake.input.lock().unwrap().is_empty());
+    assert!(matches!(fake.input.lock().unwrap()[..], [(_, InputEvent::Key { .. })]), "a host that types no text got none");
+    drop(client);
+
+    fake.text.store(true, Ordering::Relaxed);
+    fake.input.lock().unwrap().clear();
+    let client = connect(service.port(), viewer.path());
+    assert!(client.supports_text());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let long = "日本語 👍🏽 ".repeat(30);
+    client.retype("", &long);
+    client.retype("teh", "the\u{1b}\n");
+    client.send_input(InputEvent::Key { code: 30, down: true });
+    let sent = || fake.input.lock().unwrap().iter().map(|(_, event)| event.clone()).collect::<Vec<_>>();
+    wait("the text and the key after it", || matches!(sent().last(), Some(InputEvent::Key { .. })));
+    let typed: String = sent().iter().filter_map(|event| match event { InputEvent::Text(text) => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(typed, long + "\u{8}\u{8}he\n");
+}
+
 #[test]
 fn a_viewer_that_records_is_shown_on_the_host_until_it_stops_or_leaves() {
     let fake = Arc::new(Fake::default());

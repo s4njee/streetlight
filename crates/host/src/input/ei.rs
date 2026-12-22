@@ -21,7 +21,7 @@ use reis::{PendingRequestResult, ei};
 use streetlight_proto::control::{InputEvent, MouseButton, TouchPhase};
 
 /// One input event as libei takes it
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
     Key { code: u32, down: bool },
     Motion { dx: f32, dy: f32 },
@@ -30,7 +30,16 @@ pub enum Ev {
     Button { code: u32, down: bool },
     /// 120 per notch, positive right and down
     Scroll { dx: i32, dy: i32 },
+    /// For KWin only, as gamescope takes no text
+    Text(String),
+    /// An X11 key symbol pressed and let go, among the text
+    Symbol(u32),
 }
+
+/// What a sender may ask of gamescope's server
+const GAMESCOPE: [&str; 5] = ["ei_keyboard", "ei_pointer", "ei_pointer_absolute", "ei_button", "ei_scroll"];
+/// A program may take a key later than text sent after it; this lets it catch up.
+const AFTER_SYMBOL: std::time::Duration = std::time::Duration::from_millis(20);
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -77,35 +86,53 @@ impl Translator {
                 // Other fingers: gamescope has no touch to give them to
                 _ => vec![],
             },
+            // gamescope takes keys only, on a US layout
+            InputEvent::Text(ref text) => text.chars().filter_map(super::text::us_key).flat_map(|(code, shift)| {
+                let key = |code: u16, down| Ev::Key { code: code.into(), down };
+                let shifted = |down| shift.then(|| key(42, down));
+                [shifted(true), Some(key(code, true)), Some(key(code, false)), shifted(false)].into_iter().flatten()
+            }).collect(),
             InputEvent::Gamepad(_) | InputEvent::GamepadDisconnected { .. } | InputEvent::Scoped { .. }
             | InputEvent::PadState { .. } | InputEvent::PadMotion(_) | InputEvent::PadTouchpad { .. } | InputEvent::PadBattery { .. } => vec![],
         }
     }
 }
 
-/// A libei sender connected to one gamescope, on a thread of its own so its
+/// A libei sender connected to one gamescope, or to KWin for text, on a thread of its own so its
 /// server's events are answered while no input comes
 pub struct EiSender {
     tx: Option<mpsc::Sender<Ev>>,
     wake: UnixStream,
     thread: Option<JoinHandle<()>>,
+    ready: mpsc::Receiver<()>,
 }
 
 impl EiSender {
     pub fn connect(path: &Path) -> Result<Self> {
         let socket = UnixStream::connect(path).with_context(|| format!("connecting to {}", path.display()))?;
+        Self::over(socket, &path.display().to_string(), &GAMESCOPE)
+    }
+
+    /// Over a connected socket, for a device with these interfaces
+    pub fn over(socket: UnixStream, name: &str, wants: &'static [&'static str]) -> Result<Self> {
         let ctx = ei::Context::new(socket).context("libei context")?;
         let (wake, wake_rx) = UnixStream::pair()?;
         wake_rx.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel();
-        let name = path.display().to_string();
+        let (ready_tx, ready) = mpsc::channel();
+        let name = name.to_owned();
         let thread = std::thread::Builder::new().name("libei".into()).spawn(move || {
-            match run(&ctx, &rx, &wake_rx) {
+            match run(&ctx, &rx, &wake_rx, wants, &ready_tx) {
                 Ok(()) => tracing::debug!("libei {name}: done"),
                 Err(e) => tracing::info!("libei {name}: {e:#}"),
             }
         })?;
-        Ok(Self { tx: Some(tx), wake, thread: Some(thread) })
+        Ok(Self { tx: Some(tx), wake, thread: Some(thread), ready })
+    }
+
+    /// Waits until the server has a device that takes this input; false when it has none.
+    pub fn ready(&self, timeout: std::time::Duration) -> bool {
+        self.ready.recv_timeout(timeout).is_ok()
     }
 
     /// False once the connection has ended
@@ -135,7 +162,7 @@ struct Device {
     emulating: bool,
 }
 
-fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<()> {
+fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream, wants: &[&str], ready: &mpsc::Sender<()>) -> Result<()> {
     let mut serial = 0u32;
     let mut sequence = 0u32;
     let mut connection: Option<ei::Connection> = None;
@@ -160,7 +187,7 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<
             match ctx.read() {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => anyhow::bail!("gamescope closed the connection"),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => anyhow::bail!("the server closed the connection"),
                 Err(e) => return Err(e).context("read"),
             }
             while let Some(ev) = ctx.pending_event() {
@@ -170,7 +197,7 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<
                         h.handshake_version(1);
                         h.name("streetlight");
                         h.context_type(ei::handshake::ContextType::Sender);
-                        for i in ["ei_callback", "ei_connection", "ei_seat", "ei_device", "ei_pingpong", "ei_keyboard", "ei_pointer", "ei_pointer_absolute", "ei_button", "ei_scroll"] {
+                        for i in ["ei_callback", "ei_connection", "ei_seat", "ei_device", "ei_pingpong"].iter().chain(wants) {
                             h.interface_version(i, 1);
                         }
                         h.finish();
@@ -184,14 +211,14 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<
                     }
                     ei::Event::Connection(_, ei::connection::Event::Ping { ping }) => ping.done(0),
                     ei::Event::Connection(_, ei::connection::Event::Disconnected { reason, explanation, .. }) => {
-                        anyhow::bail!("gamescope disconnected us ({reason:?}: {explanation:?})")
+                        anyhow::bail!("the server disconnected us ({reason:?}: {explanation:?})")
                     }
                     ei::Event::Seat(seat, ei::seat::Event::Capability { mask, interface }) => {
                         seats.entry(seat).or_default().insert(interface, mask);
                     }
                     ei::Event::Seat(seat, ei::seat::Event::Done) => {
                         let caps = seats.get(&seat).cloned().unwrap_or_default();
-                        let mask = ["ei_keyboard", "ei_pointer", "ei_pointer_absolute", "ei_button", "ei_scroll"].iter().filter_map(|i| caps.get(*i)).fold(0, |a, m| a | m);
+                        let mask = wants.iter().filter_map(|i| caps.get(*i)).fold(0, |a, m| a | m);
                         seat.bind(mask);
                     }
                     ei::Event::Seat(_, ei::seat::Event::Device { device }) => {
@@ -205,7 +232,8 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<
                         device.start_emulating(serial, sequence);
                         sequence = sequence.wrapping_add(1);
                         dev.emulating = true;
-                        tracing::info!("libei: gamescope's device ready ({} interfaces)", dev.interfaces.len());
+                        tracing::info!("libei: device ready ({} interfaces)", dev.interfaces.len());
+                        if wants.iter().any(|i| dev.interfaces.contains_key(*i)) { let _ = ready.send(()); }
                     }
                     ei::Event::Device(_, ei::device::Event::Paused { serial: s }) => {
                         serial = s;
@@ -248,11 +276,26 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream) -> Result<
             && let Some(d) = &dev.device
         {
             while let Some(ev) = queue.pop_front() {
+                let symbol = match ev { Ev::Symbol(symbol) => Some(symbol), _ => None };
                 emit(&dev, ev);
                 d.frame(serial, now_us());
+                if let Some(symbol) = symbol {
+                    text_symbol(&dev, symbol, false);
+                    d.frame(serial, now_us());
+                    if matches!(queue.front(), Some(Ev::Text(_))) {
+                        let _ = ctx.flush();
+                        std::thread::sleep(AFTER_SYMBOL);
+                    }
+                }
             }
         }
         let _ = ctx.flush();
+    }
+}
+
+fn text_symbol(dev: &Device, symbol: u32, down: bool) {
+    if let Some(t) = dev.interfaces.get("ei_text").cloned().and_then(|o| o.downcast::<ei::Text>()) {
+        t.keysym(symbol, if down { ei::keyboard::KeyState::Press } else { ei::keyboard::KeyState::Released });
     }
 }
 
@@ -284,6 +327,12 @@ fn emit(dev: &Device, ev: Ev) {
                 s.scroll_discrete(dx, dy);
             }
         }
+        Ev::Text(text) => {
+            if let Some(t) = get("ei_text").and_then(|o| o.downcast::<ei::Text>()) {
+                t.utf8(&text);
+            }
+        }
+        Ev::Symbol(symbol) => text_symbol(dev, symbol, true),
     }
 }
 
@@ -320,13 +369,21 @@ mod tests {
         let touch = |id, phase| InputEvent::Touch { id, phase, x: 0, y: 0 };
         let abs = Ev::Abs { x: 0.0, y: 0.0 };
         let left = |down| Ev::Button { code: BTN_LEFT, down };
-        assert_eq!(t.translate(&touch(3, TouchPhase::Down), SIZE), vec![abs, left(true)]);
+        assert_eq!(t.translate(&touch(3, TouchPhase::Down), SIZE), vec![abs.clone(), left(true)]);
         assert_eq!(t.translate(&touch(4, TouchPhase::Down), SIZE), vec![]);
         assert_eq!(t.translate(&touch(4, TouchPhase::Move), SIZE), vec![]);
-        assert_eq!(t.translate(&touch(3, TouchPhase::Move), SIZE), vec![abs]);
+        assert_eq!(t.translate(&touch(3, TouchPhase::Move), SIZE), vec![abs.clone()]);
         assert_eq!(t.translate(&touch(4, TouchPhase::Up), SIZE), vec![]);
         assert_eq!(t.translate(&touch(3, TouchPhase::Up), SIZE), vec![left(false)]);
-        assert_eq!(t.translate(&touch(4, TouchPhase::Down), SIZE), vec![abs, left(true)]);
+        assert_eq!(t.translate(&touch(4, TouchPhase::Down), SIZE), vec![abs.clone(), left(true)]);
+    }
+
+    #[test]
+    fn text_is_typed_on_a_us_keyboard() {
+        let mut t = Translator::default();
+        let key = |code, down| Ev::Key { code, down };
+        assert_eq!(t.translate(&InputEvent::Text("éaB".into()), SIZE),
+            vec![key(30, true), key(30, false), key(42, true), key(48, true), key(48, false), key(42, false)]);
     }
 
     #[test]

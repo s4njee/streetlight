@@ -81,6 +81,7 @@ Streetlight does it the other way round:
 | 5.1 and 7.1 sound, when the viewer's speakers have it§ | ✅ | ✅ | ✅ | ✅ |
 | Keyboard and mouse | ✅ | ✅ | ✅ | ✅ |
 | Touch | ➖ | ✅ | ➖ | ✅ |
+| Any text from the on-screen keyboard, emoji and autocorrect too, into a KDE host*† | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
 | The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
@@ -114,7 +115,9 @@ folder in Files on the iPad, and Movies/Streetlight on Android. A new file start
 host shows a notification naming the viewer while it records. Only the Linux viewer is tested live.<br>
 ¶¶ Allow it for the device on the host's page first. Ctrl+Alt+Shift+Esc at the PC ends it and locks the PC. Blocking the
 PC's keyboard and mouse too needs [a permission](docs/DESKTOP-ACCESS.md#privacy-screen). Only the Linux viewer is tested
-live.
+live.<br>
+*† Needs KWin 6.8 and libei 1.6 on the host. X11 programs get only what the PC's own keyboard layout has. Not yet tried
+from a phone.
 
 A Windows viewer is [planned](backlog-windows.md).
 
@@ -343,6 +346,7 @@ scripts/surround-sink.sh                                # the temporary surround
 scripts/reconnect-desk.sh                               # a stream's monitor and windows kept through a dropout
 scripts/resize-desk.sh                                  # a stream's monitor resized with its windows on it
 scripts/privacy-desk.sh                                 # the privacy screen and its way out, in a hidden KWin
+scripts/text-desk.sh                                    # accents, Japanese, emoji and corrections typed, in a hidden KWin
 ```
 
 > [!CAUTION]

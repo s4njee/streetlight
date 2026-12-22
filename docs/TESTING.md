@@ -246,7 +246,7 @@ Additional P1 regression coverage:
   selftest stops new keyboard/mouse events if that heartbeat becomes stale. Release
   events remain permitted. A unit test rejects a stale heartbeat.
 - The unimplemented Text message and unused `sl_input_text` entry point were removed.
-  Hardware key scancodes remain supported; Unicode text composition remains unavailable.
+  Hardware key scancodes remain supported. DESK-11 brought both back, with a host that types them.
 - Raw-pointer C exports have explicit unsafe Rust contracts and safety documentation.
   Their C calling conventions are unchanged. Plain workspace clippy now completes;
   only existing warnings remain.
@@ -679,6 +679,24 @@ cargo test -p streetlight-host --lib plasma_lists_the_hold -- --ignored   # in a
 |---|---|
 | Plasma lists both holds, on sleep and on the screen, with Streetlight's reason while they last, and neither after | Pass, on the host PC's own session |
 | A PC left alone past its sleep and lock times during a stream | Not run |
+
+## Typing any text (DESK-11, 2026-12-22)
+
+```bash
+cargo test -p streetlight-client-core typing
+cargo test -p streetlight-host-core --features desktop --test desktop_service text
+cargo build --release -p streetlight-host -p streetlight-client-core --bin streetlight-host --example text_probe
+scripts/text-desk.sh                 # half a minute, all in a hidden KWin
+```
+
+| Check | Result |
+|---|---|
+| Accents, Japanese, Cyrillic and emoji typed into a Qt and a GTK dialog, in order | Pass |
+| A keyboard's corrections, and a Korean syllable composed in steps, replace what was typed | Pass |
+| An X11 program gets what the PC's keyboard layout has | Pass |
+| Service: text arrives in order with keys, and only at a host that takes it | Pass |
+| The iPad app and its tests for the simulator, Android with its tests and lint | Built |
+| A phone's or tablet's own keyboard, with autocorrect and dictation, typing into a host | Not run |
 
 ## Recording the stream (DESK-15, 2026-12-21)
 

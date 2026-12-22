@@ -136,6 +136,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn presents_dualsense(&self) -> bool { false }
     /// Viewers may send touch (`InputEvent::Touch`), for a touchscreen on the host.
     fn supports_touch(&self) -> bool { false }
+    /// Types any text (`InputEvent::Text`), not only what its keyboard has.
+    fn supports_text(&self) -> bool { false }
     /// Channel count of the current audio source, bounded by supported layouts.
     fn audio_channels(&self) -> u8 { 2 }
     /// The maximum size of the captured region for a virtual-monitor session.
@@ -642,7 +644,8 @@ impl State {
         if !control { return };
         let Some(event) = event.for_epoch(scoped.then_some(epoch)) else { return };
         let keyboard_or_mouse = matches!(event, InputEvent::Key { .. } | InputEvent::MouseAbs { .. } | InputEvent::MouseMove { .. }
-            | InputEvent::MouseButton { .. } | InputEvent::Scroll { .. });
+            | InputEvent::MouseButton { .. } | InputEvent::Scroll { .. })
+            || matches!(&event, InputEvent::Text(text) if self.platform.supports_text() && streetlight_proto::control::valid_typed_text(text));
         if input_only {
             if keyboard_or_mouse { self.platform.input_only(epoch, event); }
         } else if keyboard_or_mouse
@@ -700,6 +703,7 @@ impl Host for State {
         if virtual_display && self.platform.resizes_displays() { extensions.push(streetlight_proto::control::RESIZE_DISPLAY); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         extensions.push(MULTI_VIEWER);
+        if self.platform.supports_text() { extensions.push(streetlight_proto::control::TEXT_INPUT); }
         if self.platform.shows_recording() { extensions.push(streetlight_proto::control::RECORDING_NOTICE); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }

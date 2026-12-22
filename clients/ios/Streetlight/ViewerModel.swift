@@ -99,6 +99,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var quality = ViewerQuality.balanced
     @Published private(set) var controlArmed = false
     @Published private(set) var heldKeys = Set<UInt16>()
+    /// The on-screen keyboard shows (DESK-11).
+    @Published private(set) var typing = false
     @Published private(set) var inputMode = ViewerInputMode.trackpad
     @Published private(set) var clipboardMessage: String?
     @Published private(set) var clipboardBusy = false
@@ -756,6 +758,7 @@ final class ViewerModel: ObservableObject {
     func pauseControl() {
         guard controlArmed else { return }
         controlArmed = false
+        typing = false
         heldKeys.removeAll()
         if hasGamepad { gamepads.stop() }
         // The worker discards unsent events and releases what was sent.
@@ -772,6 +775,23 @@ final class ViewerModel: ObservableObject {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         let changed = down ? heldKeys.insert(code).inserted : heldKeys.remove(code) != nil
         if changed { current?.peer?.sendInput(.key(code, down)) }
+    }
+
+    var typesText: Bool { hasKeyboardMouse && current?.peer?.supportsText == true }
+
+    /// Shows or hides the on-screen keyboard.
+    func setTyping(_ on: Bool) {
+        let on = on && controlArmed && controlAvailable && typesText
+        if typing != on { typing = on }
+    }
+
+    /// Types what makes `new` of `old`, typed just before. A letter or digit with a held Ctrl or
+    /// Alt goes as a key, so shortcuts work.
+    func type(_ new: String, replacing old: String = "") {
+        guard controlArmed, controlAvailable, typesText else { return }
+        if !heldKeys.isEmpty, new.hasPrefix(old), new.count == old.count + 1,
+           let code = new.last.flatMap(evdevCode(for:)) { return shortcut(code) }
+        current?.peer?.sendInput(.text(old, new))
     }
 
     func shortcut(_ code: UInt16) {
@@ -805,7 +825,7 @@ final class ViewerModel: ObservableObject {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         switch event {
         case .button, .scroll: current?.peer?.sendInput(event)
-        case .key, .position, .touch, .gamepad, .gamepadDisconnected: break
+        case .key, .position, .touch, .gamepad, .gamepadDisconnected, .text: break
         }
     }
 

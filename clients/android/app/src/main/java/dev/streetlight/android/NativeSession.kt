@@ -20,6 +20,7 @@ internal object RustBindings {
     external fun create(): Long
     external fun connect(handle: Long, host: String, name: String, directory: String, caps: String, expected: String?): String
     external fun randomPin(): String
+    external fun retype(old: String, new: String): String
     external fun pair(handle: Long, pin: String): Boolean
     external fun start(handle: Long, request: String, target: String?): String
     external fun privacyScreen(handle: Long, mode: Int)

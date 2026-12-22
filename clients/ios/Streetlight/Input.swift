@@ -134,6 +134,17 @@ let hidToEvdev: [UInt16] = [
     29, 42, 56, 125, 97, 54, 100, 126,
 ]
 
+/// The key of an ASCII letter or digit
+func evdevCode(for character: Character) -> UInt16? {
+    guard let ascii = character.lowercased().first?.asciiValue else { return nil }
+    return switch ascii {
+    case UInt8(ascii: "a")...UInt8(ascii: "z"): hidToEvdev[Int(ascii - UInt8(ascii: "a")) + 4]
+    case UInt8(ascii: "1")...UInt8(ascii: "9"): UInt16(ascii - UInt8(ascii: "1")) + 2
+    case UInt8(ascii: "0"): 11
+    default: nil
+    }
+}
+
 func evdevCode(for key: UIKey) -> UInt16? {
     let usage = Int(key.keyCode.rawValue)
     guard usage < hidToEvdev.count, hidToEvdev[usage] != 0 else { return nil }

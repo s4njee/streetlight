@@ -57,6 +57,8 @@ pub struct Kde {
     pub size: (u32, u32),
     render_node: String,
     can_arrange: bool,
+    /// KWin takes any text (DESK-11)
+    types_text: bool,
     window: Option<Window>,
     /// `settings.embed_cursor`: show the cursor, in the picture or apart from it. Off hides it.
     embed_cursor: AtomicBool,
@@ -305,6 +307,7 @@ fn is_press(event: &InputEvent) -> bool {
     matches!(
         event,
         InputEvent::Key { down: true, .. }
+            | InputEvent::Text(_)
             | InputEvent::MouseButton { down: true, .. }
             | InputEvent::Touch { phase: streetlight_proto::control::TouchPhase::Down, .. }
     )
@@ -447,6 +450,7 @@ impl Kde {
             can_arrange: std::env::var_os("PATH").is_some_and(|path| {
                 std::env::split_paths(&path).any(|dir| dir.join("kscreen-doctor").is_file())
             }),
+            types_text: false,
             window: None,
             embed_cursor: AtomicBool::new(true),
             rc_mode: Mutex::new("VBR".into()),
@@ -466,6 +470,10 @@ impl Kde {
     pub fn configure(mut self, settings: &Settings) -> Self {
         self.apply(settings);
         self.clipboard = DesktopClipboard::probe();
+        self.types_text = match crate::input::text::TextSender::connect() {
+            Ok(_) => true,
+            Err(error) => { tracing::info!("viewers can type only what is on their keyboards: {error:#}"); false }
+        };
         self
     }
 
@@ -1694,6 +1702,10 @@ impl DesktopPlatform for Kde {
 
     fn presents_dualsense(&self) -> bool {
         crate::input::dualsense::available()
+    }
+
+    fn supports_text(&self) -> bool {
+        self.types_text && self.window.is_none()
     }
 
     fn supports_touch(&self) -> bool {

@@ -718,6 +718,13 @@ struct ViewerRoot: View {
     private var keyboardToolbar: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
+                if model.typesText {
+                    Button(model.typing ? "Hide keyboard" : "Keyboard",
+                           systemImage: model.typing ? "keyboard.chevron.compact.down" : "keyboard") { model.setTyping(!model.typing) }
+                        .labelStyle(.iconOnly)
+                        .accessibilityIdentifier("remoteKeyboard")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
                 ForEach([("Esc", UInt16(1)), ("Tab", 15), ("←", 105), ("↑", 103), ("↓", 108), ("→", 106)], id: \.1) { title, code in
                     Button(title) { model.shortcut(code) }
                         .accessibilityLabel(code == 1 ? "Remote Escape" : "Remote \(title)")

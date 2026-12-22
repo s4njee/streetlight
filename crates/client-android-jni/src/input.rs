@@ -37,6 +37,7 @@ impl Held {
             }
             InputEvent::MouseButton { button, down } => update(&mut self.buttons, button, down, 5),
             InputEvent::MouseAbs { .. } | InputEvent::Scroll { .. } => true,
+            InputEvent::Text(ref text) => !text.is_empty() && text.len() <= 64 * 1024,
             InputEvent::Touch { id, phase, x, y } if id < 10 => {
                 let old = self.touches.iter().position(|(other, _, _)| *other == id);
                 match (old, phase) {

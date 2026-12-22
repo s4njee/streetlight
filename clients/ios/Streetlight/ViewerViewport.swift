@@ -52,6 +52,8 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private weak var input: ViewerModel?
     private var forwarding = false
     private var directTouch = false
+    private let keyboard = RemoteKeyboard()
+    private var handingOver = false
     private var cursor = CGPoint(x: 0.5, y: 0.5)
     private var dragPosition = CGPoint.zero
     private var dragHeld = false
@@ -122,6 +124,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         input = model
         let enabled = model.controlArmed && window != nil
         let direct = enabled && model.inputMode == .directTouch
+        defer { showKeyboard(enabled && model.typing) }
         guard enabled != forwarding || direct != directTouch else { return }
         forwarding = enabled
         directTouch = direct
@@ -139,6 +142,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             _ = becomeFirstResponder()
         } else {
             dragHeld = false
+            if keyboard.isFirstResponder { _ = keyboard.resignFirstResponder() }
             if isFirstResponder { _ = resignFirstResponder() }
         }
     }
@@ -147,8 +151,36 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
     override func resignFirstResponder() -> Bool {
         let released = super.resignFirstResponder()
-        if released && forwarding { input?.pauseControl() }
+        if released && forwarding && !handingOver { input?.pauseControl() }
         return released
+    }
+
+    /// The on-screen keyboard belongs to a text view of its own, which has the focus while it shows.
+    private func showKeyboard(_ show: Bool) {
+        guard show != keyboard.isFirstResponder else { return }
+        if show {
+            if keyboard.superview == nil {
+                addSubview(keyboard)
+                keyboard.pressed = { [weak self] presses, down in self?.handle(presses, down: down) ?? presses }
+                keyboard.typed = { [weak self] old, new in self?.input?.type(new, replacing: old) }
+                keyboard.closed = { [weak self] in self?.keyboardClosed() }
+            }
+            handingOver = true
+            let shown = keyboard.becomeFirstResponder()
+            handingOver = false
+            if !shown { keyboardClosed() }
+        } else {
+            _ = keyboard.resignFirstResponder()
+        }
+    }
+
+    private func keyboardClosed() {
+        // Not while SwiftUI is updating this view
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            input?.setTyping(false)
+            if forwarding && window != nil { _ = becomeFirstResponder() }
+        }
     }
 
     override func didMoveToWindow() {
@@ -370,5 +402,71 @@ private final class ViewerTouchSurface: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         touchesEnded(touches, with: event)
+    }
+}
+
+/// Takes what the on-screen keyboard types, corrects, dictates or picks, and passes each change on.
+/// It keeps the last line, so the keyboard can correct a word it has already typed.
+final class RemoteKeyboard: UITextView, UITextViewDelegate {
+    var typed: ((String, String) -> Void)?
+    var pressed: ((Set<UIPress>, Bool) -> Set<UIPress>)?
+    var closed: (() -> Void)?
+    private var sent = ""
+
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: 1, height: 1), textContainer: nil)
+        delegate = self
+        alpha = 0.02
+        tintColor = .clear
+        isScrollEnabled = false
+        isUserInteractionEnabled = false
+        autocapitalizationType = .none
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        accessibilityElementsHidden = true
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override func resignFirstResponder() -> Bool {
+        let released = super.resignFirstResponder()
+        if released {
+            clear()
+            closed?()
+        }
+        return released
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        let now = text ?? ""
+        typed?(sent, now)
+        sent = now
+        // Composing text, as for Japanese, must stay until it is chosen.
+        if markedTextRange == nil, now.hasSuffix("\n") || (now.count > 200 && now.hasSuffix(" ")) { clear() }
+    }
+
+    override func deleteBackward() {
+        if text.isEmpty { typed?("", "\u{8}") } else { super.deleteBackward() }
+    }
+
+    private func clear() {
+        text = ""
+        sent = ""
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = pressed?(presses, true) ?? presses
+        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = pressed?(presses, false) ?? presses
+        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = pressed?(presses, false) ?? presses
+        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
     }
 }

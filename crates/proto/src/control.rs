@@ -48,6 +48,18 @@ pub const MULTI_VIEWER: u16 = 24;
 /// A viewer tells the host when it records the stream (`ClientMsg::Recording`), and the host
 /// shows it on its desktop and to the stream's other viewers (DESK-15).
 pub const RECORDING_NOTICE: u16 = 25;
+/// The host types any text (DESK-11): `InputEvent::Text`, for on-screen keyboards, dictation, emoji
+/// and scripts that aren't on the PC's keyboard.
+pub const TEXT_INPUT: u16 = 26;
+/// The most UTF-8 bytes in one `InputEvent::Text`, which fits a `Scoped` body.
+pub const MAX_TYPED_TEXT: usize = 48;
+
+/// Typed text: not empty, not too long, and no control characters but Backspace, Tab and Enter
+/// (U+0008, U+0009 and U+000A), which are keys.
+pub fn valid_typed_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_TYPED_TEXT
+        && !text.chars().any(|c| c.is_control() && !matches!(c, '\u{8}' | '\t' | '\n'))
+}
 /// The most viewers watching one stream besides the one in control.
 pub const MAX_WATCHERS: usize = 3;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
@@ -772,6 +784,8 @@ pub enum InputEvent {
     PadTouchpad { id: u8, fingers: [Option<(u16, u16)>; 2] },
     /// A wireless controller's charge, 0..=100 (PAD_DUALSENSE).
     PadBattery { id: u8, percent: u8, charging: bool },
+    /// Text to type where the PC's keyboard would (TEXT_INPUT); see `valid_typed_text`.
+    Text(String),
 }
 
 impl InputEvent {

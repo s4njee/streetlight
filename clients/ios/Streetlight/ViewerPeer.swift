@@ -78,6 +78,8 @@ enum ViewerInputEvent: Equatable {
     case touch(UInt8, ViewerTouchPhase, UInt16, UInt16)
     case gamepad(UInt8, ViewerGamepadState)
     case gamepadDisconnected(UInt8)
+    /// What makes the second text of the first, typed just before (DESK-11)
+    case text(String, String)
 }
 
 enum ViewerTouchPhase: UInt8 { case down, move, up }
@@ -232,6 +234,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     var resizesDisplay: Bool { get }
     /// DESK-8, for the next streams; one that can't have it fails to start.
     var supportsPrivacyScreen: Bool { get }
+    /// The host types any text (DESK-11).
+    var supportsText: Bool { get }
     func setPrivacyScreen(_ mode: PrivacyScreen)
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
@@ -280,6 +284,7 @@ extension ViewerPeer {
     }
     var resizesDisplay: Bool { false }
     var supportsPrivacyScreen: Bool { false }
+    var supportsText: Bool { false }
     func setPrivacyScreen(_ mode: PrivacyScreen) {}
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
         throw CoreError("This viewer cannot resize the host's monitor.")
@@ -456,6 +461,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     }
 
     var supportsPrivacyScreen: Bool { sl_supports_privacy_screen(handle) }
+    var supportsText: Bool { sl_supports_text(handle) }
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     /// Whether the host can resize the stream's own monitor.
@@ -573,6 +579,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         case let .gamepad(id, state):
             sl_input_gamepad(handle, id, state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt)
         case let .gamepadDisconnected(id): sl_input_gamepad_disconnected(handle, id)
+        case let .text(old, new): sl_input_text(handle, old, new)
         }
     }
 

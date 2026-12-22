@@ -26,7 +26,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 7;
+const ABI_VERSION: jint = 8;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -278,6 +278,7 @@ impl Session {
         if !state.local_control
             || !Self::grants_control(&state, generation, &client)
             || (matches!(event, InputEvent::Touch { .. }) && !state.touch_supported)
+            || (matches!(event, InputEvent::Text(_)) && !client.supports_text())
             || !state.held.accept(&event)
         {
             return false;
@@ -493,6 +494,20 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_randomPin(
         Ok(env
             .new_string(streetlight_client_core::random_pin())?
             .into_raw())
+    })
+}
+
+/// What to type so that the text `old`, typed just before, becomes `new` (DESK-11)
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_retype(
+    env: JNIEnv,
+    _: JObject,
+    old: JString,
+    new: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let typed = streetlight_client_core::retype(&string(env, &old)?, &string(env, &new)?);
+        Ok(env.new_string(typed)?.into_raw())
     })
 }
 

@@ -804,6 +804,24 @@ pub unsafe extern "C" fn sl_input_key(c: *const Client, evdev_code: u16, down: b
     unsafe { &*c }.send_input(InputEvent::Key { code: evdev_code, down });
 }
 
+/// Whether the host types any text (DESK-11).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_text(c: *const Client) -> bool {
+    unsafe { &*c }.supports_text()
+}
+
+/// Types what makes `new` of `old`, both UTF-8, where `old` was typed just before or is empty.
+/// Enter is `\n` and Backspace U+0008. Nothing for a host without `sl_supports_text`.
+/// # Safety
+/// `c` must be a live client, and `old` and `new` NUL-terminated strings, for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_input_text(c: *const Client, old: *const c_char, new: *const c_char) {
+    let (old, new) = unsafe { (CStr::from_ptr(old), CStr::from_ptr(new)) };
+    unsafe { &*c }.retype(&old.to_string_lossy(), &new.to_string_lossy());
+}
+
 /// # Safety
 /// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
 #[unsafe(no_mangle)]

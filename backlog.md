@@ -273,8 +273,14 @@ dropped viewer's monitors (DESK-1), Plasma neither sleeps nor locks nor turns th
 of someone at the PC. The battery and brightness applet names Streetlight as the reason. The hold ends with the host, even when it is killed. *Left:* sleep that someone asks for, or
 closing a laptop's lid, still happens; a game kept after its viewer left doesn't hold the PC awake.
 
-**DESK-11 · Type any text (M).** Only key positions are sent, so emoji, autocorrect,
-dictation and some languages don't work from phones. Add a text input message.
+**DESK-11 · Type any text (M). Done 2026-12-22.** The on-screen keyboards of the Android, iPhone and
+iPad viewers type any text into a KDE host: accents, other scripts, emoji, dictation, and autocorrect's
+changes to a word already typed. `TextInput` (extension 26) carries it, and KWin types it through its own
+input service, so the PC's keyboard layout doesn't matter. A letter with Ctrl or Alt held still goes as a
+key. `scripts/text-desk.sh` checks it live, in a hidden KWin. *Left:* it needs KWin 6.8 and libei 1.6, and
+without them phones type US keys as before; programs that run through Xwayland get only the characters on
+the PC's layout; so do games in gamescope, from a US keyboard; a Mac host doesn't take text; the Linux and
+Mac viewers still send only keys; the phones are built but not tried with a host.
 
 **DESK-12 · Pen and stylus (M).** Pressure, tilt, hover and eraser for Apple Pencil and
 S Pen, as a virtual drawing tablet.

@@ -142,6 +142,8 @@ bool sl_reconnectable(const SLClient *c);
 char *sl_discover_json(uint32_t timeout_ms);
 
 void sl_input_key(const SLClient *c, uint16_t evdev_code, bool down);
+bool sl_supports_text(const SLClient *c);
+void sl_input_text(const SLClient *c, const char *old_text, const char *new_text);
 void sl_input_mouse_move(const SLClient *c, int32_t dx, int32_t dy);
 void sl_input_mouse_abs(const SLClient *c, uint16_t x, uint16_t y);
 void sl_input_mouse_button(const SLClient *c, uint8_t button, bool down);

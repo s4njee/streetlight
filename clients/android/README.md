@@ -175,10 +175,11 @@ real desktop input backends.
 In the viewer, slide one finger to move the pointer, tap to click, tap with
 two fingers to right-click, hold to drag, and slide with two fingers to
 scroll. Pinch to zoom. Android Back and system navigation stay local.
-Soft-keyboard commits translate basic characters to US key
-positions. Use a physical keyboard for other layouts or characters. The
-Streetlight host interprets those keys using its own layout. To transfer
-Unicode or multiline text, use the session's **Clipboard** panel, then
+The soft keyboard types any text, with its corrections, into a KDE host
+that takes it (KWin 6.8 or newer). For other hosts, it translates basic
+characters to US key positions, which the host interprets using its own
+layout. Use a physical keyboard for other layouts there. To transfer long
+or multiline text, use the session's **Clipboard** panel, then
 paste in the destination app using its normal shortcut. It offers **Send
 tablet clipboard** and **Copy host clipboard** independently, depending on
 the host's paired-device policy. Neither direction is automatic. The

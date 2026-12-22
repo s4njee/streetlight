@@ -4,6 +4,7 @@
 
 pub mod dualsense;
 pub mod ei;
+pub mod text;
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -124,6 +125,8 @@ pub struct Injector {
     ei: Option<GamescopeSink>,
     /// Set once making a DualSense failed, after which viewers' DualSenses become Xbox pads
     no_dualsense: bool,
+    /// Typed text's way into KWin, made for the first of it
+    text: Option<text::TextSender>,
 }
 
 /// What a controller's motors should do now. It replaces the pad's previous command and
@@ -435,7 +438,7 @@ impl Injector {
             kwin_set(&sys, "pointerAccelerationProfileFlat", "b", "true");
             kwin_set(&sys, "pointerAcceleration", "d", "0");
         }
-        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None, no_dualsense: false })
+        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None, no_dualsense: false, text: None })
     }
 
     /// Pick up a new stream target: rescale absolute pointer coordinates into the whole
@@ -457,6 +460,27 @@ impl Injector {
         {
             tracing::warn!("couldn't map touchscreen {sys} to {}", t.name);
         }
+    }
+
+    /// Through KWin, or as a US keyboard's keys when it takes no text
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        if self.text.as_mut().is_some_and(|sender| sender.type_text(text)) { return Ok(()); }
+        // The first text, or KWin has restarted
+        self.text = match text::TextSender::connect() {
+            Ok(sender) => Some(sender),
+            Err(error) => {
+                tracing::warn!("typing only what a US keyboard has: {error:#}");
+                None
+            }
+        };
+        if self.text.as_mut().is_some_and(|sender| sender.type_text(text)) { return Ok(()); }
+        for (code, shift) in text.chars().filter_map(text::us_key) {
+            if shift { self.kbm.emit(&[key(42, 1), syn()])?; }
+            self.kbm.emit(&[key(code, 1), syn()])?;
+            self.kbm.emit(&[key(code, 0), syn()])?;
+            if shift { self.kbm.emit(&[key(42, 0), syn()])?; }
+        }
+        Ok(())
     }
 
     /// The libei sink for the current target, if its app is in gamescope.
@@ -547,6 +571,7 @@ impl Injector {
             InputEvent::PadMotion(m) => if let Some(pad) = self.dualsense(m.id) { pad.motion(&m)? },
             InputEvent::PadTouchpad { id, fingers } => if let Some(pad) = self.dualsense(id) { pad.touchpad(fingers)? },
             InputEvent::PadBattery { id, percent, charging } => if let Some(pad) = self.dualsense(id) { pad.battery(percent, charging)? },
+            InputEvent::Text(ref text) => self.type_text(text)?,
             InputEvent::Scoped { .. } => {},
             InputEvent::GamepadDisconnected { id } => {
                 self.pads.remove(&id);

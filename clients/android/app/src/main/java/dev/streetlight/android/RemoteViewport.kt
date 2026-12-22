@@ -450,11 +450,43 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): BaseInputConnection? {
         if (!onCheckIsTextEditor()) return null
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
+            if (model.typesText) InputType.TYPE_TEXT_FLAG_AUTO_CORRECT else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
         return object : BaseInputConnection(this, true) {
+            /** The word the keyboard is composing, which the host has already */
+            private var composed = ""
+
+            /** False for a shortcut, such as Ctrl and a letter, which goes as keys. */
+            private val asText get() = model.typesText && nextModifiers.isEmpty()
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (!model.typesText) return super.setComposingText(text, newCursorPosition)
+                if (!asText && composed.isEmpty()) {
+                    val done = commitText(text, newCursorPosition)
+                    context.getSystemService(InputMethodManager::class.java).restartInput(this@RemoteViewport)
+                    return done
+                }
+                val word = text?.toString().orEmpty()
+                if (!model.retype(spec.generation, composed, word)) return false
+                composed = word
+                return super.setComposingText(text, newCursorPosition)
+            }
+
+            override fun finishComposingText(): Boolean {
+                composed = ""
+                val done = super.finishComposingText()
+                if (model.typesText) editable?.clear()
+                return done
+            }
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 if (!model.controlling || text == null) return false
+                if (asText || composed.isNotEmpty()) {
+                    val done = model.retype(spec.generation, composed, text.toString())
+                    finishComposingText()
+                    return done
+                }
                 val strokes = RemoteKeys.text(text)
                 if (strokes == null) {
                     Toast.makeText(context, "This host accepts basic text here. Use a physical keyboard for its full layout.",
@@ -470,7 +502,9 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (!model.controlling) return false
                 if (editable?.isNotEmpty() == true) return super.deleteSurroundingText(beforeLength, afterLength)
-                repeat(beforeLength.coerceIn(0, 32)) { shortcut(RemoteKeys.DELETE) }
+                val before = beforeLength.coerceIn(0, 32)
+                if (asText) model.retype(spec.generation, "", "\b".repeat(before))
+                else repeat(before) { shortcut(RemoteKeys.DELETE) }
                 repeat(afterLength.coerceIn(0, 32)) { shortcut(111) }
                 return true
             }

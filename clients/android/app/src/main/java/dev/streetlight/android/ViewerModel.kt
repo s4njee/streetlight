@@ -108,6 +108,7 @@ internal data class HostDisplay(val id: String?, val label: String, val detail: 
 private const val FILE_TRANSFER = 4
 /** H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5) */
 private const val FULL_CHROMA = 8
+private const val TEXT_INPUT = 26
 
 internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     /** [Busy]: another viewer has the desktop, and this device may ask to watch; [Asking]: it asked (DESK-6) */
@@ -230,6 +231,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         private set
     /** The host's monitors go dark, which needs the desktop on a monitor of its own (DESK-8). */
     private var privacySupported = false
+    /** The host types any text (DESK-11), so the keyboard may correct, dictate and offer emoji. */
+    var typesText = false
+        private set
     val canChoosePrivacy get() = privacySupported && resizableMonitor
     var privacy by mutableStateOf(PrivacyScreen.OFF)
         private set
@@ -400,6 +404,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
         filesSupported = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FILE_TRANSFER }
         multiViewer = capabilities.hasExtension(ViewerRoom.CAPABILITY)
+        typesText = capabilities.hasExtension(TEXT_INPUT)
         val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
         // Sharp text needs the host's 4:4:4 encoder, and H.264 to fall back to.
         val fullChroma = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FULL_CHROMA }
@@ -1342,6 +1347,13 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun input(generation: Long, type: String, fields: JSONObject): Boolean =
         controlling && stream?.generation == generation &&
             session?.orderedInput(generation, JSONObject().put(type, fields)) == true
+
+    /** Types what makes [new] of [old], typed just before. */
+    fun retype(generation: Long, old: String, new: String): Boolean {
+        if (!controlling || stream?.generation != generation) return false
+        val typed = runCatching { RustBindings.retype(old, new) }.getOrNull() ?: return false
+        return typed.isEmpty() || session?.orderedInput(generation, JSONObject().put("Text", typed)) == true
+    }
 
     fun chooseDirectTouch(enabled: Boolean) {
         pauseControl()
