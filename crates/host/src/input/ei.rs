@@ -57,6 +57,8 @@ fn button_code(b: MouseButton) -> u32 {
 #[derive(Debug, Default)]
 pub struct Translator {
     finger: Option<u8>,
+    /// The pen is down, as the left button
+    pen: bool,
 }
 
 impl Translator {
@@ -86,6 +88,13 @@ impl Translator {
                 // Other fingers: gamescope has no touch to give them to
                 _ => vec![],
             },
+            // gamescope has no tablet either: the pen is the pointer.
+            InputEvent::Pen(pen) => {
+                let down = pen.near && pen.touching;
+                let button = (down != self.pen).then_some(Ev::Button { code: BTN_LEFT, down });
+                self.pen = down;
+                pen.near.then(|| px(pen.x, pen.y)).into_iter().chain(button).collect()
+            }
             // gamescope takes keys only, on a US layout
             InputEvent::Text(ref text) => text.chars().filter_map(super::text::us_key).flat_map(|(code, shift)| {
                 let key = |code: u16, down| Ev::Key { code: code.into(), down };
@@ -376,6 +385,17 @@ mod tests {
         assert_eq!(t.translate(&touch(4, TouchPhase::Up), SIZE), vec![]);
         assert_eq!(t.translate(&touch(3, TouchPhase::Up), SIZE), vec![left(false)]);
         assert_eq!(t.translate(&touch(4, TouchPhase::Down), SIZE), vec![abs.clone(), left(true)]);
+    }
+
+    #[test]
+    fn a_pen_is_the_pointer() {
+        let mut t = Translator::default();
+        let pen = |touching| InputEvent::Pen(streetlight_proto::control::PenState { near: true, touching, ..Default::default() });
+        let (abs, left) = (Ev::Abs { x: 0.0, y: 0.0 }, |down| Ev::Button { code: BTN_LEFT, down });
+        assert_eq!(t.translate(&pen(false), SIZE), vec![abs.clone()]);
+        assert_eq!(t.translate(&pen(true), SIZE), vec![abs.clone(), left(true)]);
+        assert_eq!(t.translate(&pen(true), SIZE), vec![abs]);
+        assert_eq!(t.translate(&InputEvent::Pen(Default::default()), SIZE), vec![left(false)]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub(crate) struct Held {
     touches: Vec<(u8, u16, u16)>,
     /// Controllers the host has from this viewer, which a release disconnects
     pads: Vec<u8>,
+    /// The host has this viewer's pen near the picture
+    pen: bool,
 }
 
 impl Held {
@@ -37,6 +39,11 @@ impl Held {
             }
             InputEvent::MouseButton { button, down } => update(&mut self.buttons, button, down, 5),
             InputEvent::MouseAbs { .. } | InputEvent::Scroll { .. } => true,
+            InputEvent::Pen(state) => {
+                let changes = state.near || self.pen;
+                self.pen = state.near;
+                changes
+            }
             InputEvent::Text(ref text) => !text.is_empty() && text.len() <= 64 * 1024,
             InputEvent::Touch { id, phase, x, y } if id < 10 => {
                 let old = self.touches.iter().position(|(other, _, _)| *other == id);
@@ -88,6 +95,7 @@ impl Held {
         for id in self.pads.drain(..) {
             send(InputEvent::GamepadDisconnected { id });
         }
+        if std::mem::take(&mut self.pen) { send(InputEvent::Pen(Default::default())); }
     }
 }
 

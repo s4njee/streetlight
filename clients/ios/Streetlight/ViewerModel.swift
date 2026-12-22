@@ -101,6 +101,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var heldKeys = Set<UInt16>()
     /// The on-screen keyboard shows (DESK-11).
     @Published private(set) var typing = false
+    /// The pencil erases (DESK-12).
+    @Published var erasing = false
     @Published private(set) var inputMode = ViewerInputMode.trackpad
     @Published private(set) var clipboardMessage: String?
     @Published private(set) var clipboardBusy = false
@@ -777,6 +779,18 @@ final class ViewerModel: ObservableObject {
         if changed { current?.peer?.sendInput(.key(code, down)) }
     }
 
+    var takesPen: Bool { hasKeyboardMouse && current?.peer?.supportsPen == true }
+
+    /// The pencil at `point` of the picture, or gone without one.
+    func pen(_ pen: ViewerPen, at point: CGPoint?) {
+        guard controlArmed, controlAvailable, takesPen else { return }
+        guard let point else { current?.peer?.sendInput(.pen(ViewerPen())); return }
+        guard let (x, y) = inputPoint(point.x, point.y) else { return }
+        var pen = pen
+        (pen.x, pen.y, pen.near, pen.erasing) = (x, y, true, erasing)
+        current?.peer?.sendInput(.pen(pen))
+    }
+
     var typesText: Bool { hasKeyboardMouse && current?.peer?.supportsText == true }
 
     /// Shows or hides the on-screen keyboard.
@@ -825,7 +839,7 @@ final class ViewerModel: ObservableObject {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         switch event {
         case .button, .scroll: current?.peer?.sendInput(event)
-        case .key, .position, .touch, .gamepad, .gamepadDisconnected, .text: break
+        case .key, .position, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
         }
     }
 

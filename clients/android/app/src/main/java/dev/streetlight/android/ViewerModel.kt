@@ -109,6 +109,7 @@ private const val FILE_TRANSFER = 4
 /** H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5) */
 private const val FULL_CHROMA = 8
 private const val TEXT_INPUT = 26
+private const val PEN_INPUT = 27
 
 internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     /** [Busy]: another viewer has the desktop, and this device may ask to watch; [Asking]: it asked (DESK-6) */
@@ -233,6 +234,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private var privacySupported = false
     /** The host types any text (DESK-11), so the keyboard may correct, dictate and offer emoji. */
     var typesText = false
+        private set
+    /** The host takes a pen as a drawing tablet (DESK-12). */
+    var takesPen = false
         private set
     val canChoosePrivacy get() = privacySupported && resizableMonitor
     var privacy by mutableStateOf(PrivacyScreen.OFF)
@@ -405,6 +409,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         filesSupported = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FILE_TRANSFER }
         multiViewer = capabilities.hasExtension(ViewerRoom.CAPABILITY)
         typesText = capabilities.hasExtension(TEXT_INPUT)
+        takesPen = capabilities.hasExtension(PEN_INPUT)
         val wireNames = (0 until offered.length()).map { offered.getString(it) }.toSet()
         // Sharp text needs the host's 4:4:4 encoder, and H.264 to fall back to.
         val fullChroma = extensions != null && (0 until extensions.length()).any { extensions.optInt(it) == FULL_CHROMA }

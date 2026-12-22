@@ -278,6 +278,7 @@ impl Session {
         if !state.local_control
             || !Self::grants_control(&state, generation, &client)
             || (matches!(event, InputEvent::Touch { .. }) && !state.touch_supported)
+            || (matches!(event, InputEvent::Pen(_)) && !client.supports_pen())
             || (matches!(event, InputEvent::Text(_)) && !client.supports_text())
             || !state.held.accept(&event)
         {

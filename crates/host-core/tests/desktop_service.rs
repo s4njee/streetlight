@@ -38,6 +38,7 @@ struct Fake {
     draws_pointer: AtomicBool,
     touch: AtomicBool,
     text: AtomicBool,
+    pen: AtomicBool,
     /// What the capture really delivers, 0 when the platform doesn't know.
     capture_rate: std::sync::atomic::AtomicU32,
     resizes: AtomicBool,
@@ -123,6 +124,7 @@ impl DesktopPlatform for Fake {
     fn supports_cursor_metadata(&self) -> bool { self.cursor.load(Ordering::Relaxed) }
     fn draws_app_pointer(&self) -> bool { self.draws_pointer.load(Ordering::Relaxed) }
     fn supports_touch(&self) -> bool { self.touch.load(Ordering::Relaxed) }
+    fn supports_pen(&self) -> bool { self.pen.load(Ordering::Relaxed) }
     fn supports_text(&self) -> bool { self.text.load(Ordering::Relaxed) }
     fn source_size(&self, selected: &[&DisplayInfo]) -> Option<(u32, u32)> {
         let [display] = selected else { return None };
@@ -1513,6 +1515,24 @@ fn text_is_typed_in_order_and_only_where_the_host_takes_it() {
     wait("the text and the key after it", || matches!(sent().last(), Some(InputEvent::Key { .. })));
     let typed: String = sent().iter().filter_map(|event| match event { InputEvent::Text(text) => Some(text.as_str()), _ => None }).collect();
     assert_eq!(typed, long + "\u{8}\u{8}he\n");
+}
+
+#[test]
+fn a_pen_reaches_a_host_that_takes_one_and_goes_when_control_pauses() {
+    use streetlight_client_core::PenState;
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    assert!(!connect(service.port(), viewer.path()).supports_pen());
+    fake.pen.store(true, Ordering::Relaxed);
+    let client = connect(service.port(), viewer.path());
+    assert!(client.supports_pen());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let stroke = PenState { x: 7, y: 9, pressure: 30000, tilt_x: -20, tilt_y: 35, near: true, touching: true, ..Default::default() };
+    client.send_input(InputEvent::Pen(stroke));
+    let pens = || fake.input.lock().unwrap().iter().filter_map(|(_, event)| match event { InputEvent::Pen(pen) => Some(*pen), _ => None }).collect::<Vec<_>>();
+    wait("the pen", || pens() == [stroke]);
+    client.set_local_input_enabled(false);
+    wait("the pen to go", || pens() == [stroke, PenState::default()]);
 }
 
 #[test]

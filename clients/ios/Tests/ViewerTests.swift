@@ -250,6 +250,13 @@ final class RemoteKeyboardTests: XCTestCase {
         XCTAssertEqual(typed.last, ["", "\u{8}"], "Backspace reaches text typed earlier")
     }
 
+    func testAPencilsLeanIsATabletsTilt() {
+        XCTAssertTrue(ViewerPen.tilt(altitude: .pi / 2, azimuth: 1) == (0, 0), "upright")
+        XCTAssertTrue(ViewerPen.tilt(altitude: .pi / 4, azimuth: 0) == (45, 0), "its top to the right")
+        XCTAssertTrue(ViewerPen.tilt(altitude: .pi / 4, azimuth: .pi / 2) == (0, 45), "its top towards the viewer")
+        XCTAssertTrue(ViewerPen.tilt(altitude: 0, azimuth: .pi) == (-89, 0), "flat, to the left")
+    }
+
     func testShortcutsHaveKeys() {
         XCTAssertEqual(["a", "C", "z", "1", "0"].map { evdevCode(for: Character($0)) }, [30, 46, 44, 2, 11])
         XCTAssertNil(evdevCode(for: Character("é")))

@@ -725,6 +725,14 @@ struct ViewerRoot: View {
                         .accessibilityIdentifier("remoteKeyboard")
                         .frame(minWidth: 44, minHeight: 44)
                 }
+                if model.takesPen && UIDevice.current.userInterfaceIdiom == .pad {
+                    Button("Eraser", systemImage: "eraser") { model.erasing.toggle() }
+                        .labelStyle(.iconOnly)
+                        .accessibilityIdentifier("pencilEraser")
+                        .accessibilityValue(model.erasing ? "On" : "Off")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(model.erasing ? Palette.amber.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                }
                 ForEach([("Esc", UInt16(1)), ("Tab", 15), ("←", 105), ("↑", 103), ("↓", 108), ("→", 106)], id: \.1) { title, code in
                     Button(title) { model.shortcut(code) }
                         .accessibilityLabel(code == 1 ? "Remote Escape" : "Remote \(title)")

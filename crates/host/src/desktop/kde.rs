@@ -298,7 +298,7 @@ fn admit(target: &OutputTarget, on_screen: &mut bool, event: &InputEvent) -> Adm
         InputEvent::MouseButton { down: true, .. } | InputEvent::Scroll { .. } if !*on_screen => {
             Admit::Drop
         }
-        InputEvent::Touch { .. } | InputEvent::MouseMove { .. } => Admit::Drop,
+        InputEvent::Touch { .. } | InputEvent::Pen(_) | InputEvent::MouseMove { .. } => Admit::Drop,
         _ => Admit::Pass,
     }
 }
@@ -1706,6 +1706,10 @@ impl DesktopPlatform for Kde {
 
     fn supports_text(&self) -> bool {
         self.types_text && self.window.is_none()
+    }
+
+    fn supports_pen(&self) -> bool {
+        self.window.is_none()
     }
 
     fn supports_touch(&self) -> bool {

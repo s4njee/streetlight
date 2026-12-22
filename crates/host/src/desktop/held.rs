@@ -10,6 +10,7 @@ pub struct Held {
     keys: BTreeSet<u16>,
     buttons: Vec<MouseButton>,
     pads: BTreeSet<u8>,
+    pen: bool,
 }
 
 impl Held {
@@ -34,6 +35,7 @@ impl Held {
             InputEvent::Gamepad(state) | InputEvent::PadState { state, .. } => {
                 self.pads.insert(state.id);
             }
+            InputEvent::Pen(pen) => self.pen = pen.near,
             InputEvent::GamepadDisconnected { id } => {
                 self.pads.remove(&id);
             }
@@ -56,7 +58,8 @@ impl Held {
         let pads = std::mem::take(&mut self.pads)
             .into_iter()
             .map(|id| InputEvent::GamepadDisconnected { id });
-        keys.chain(buttons).chain(pads).collect()
+        let pen = std::mem::take(&mut self.pen).then(|| InputEvent::Pen(Default::default()));
+        keys.chain(buttons).chain(pads).chain(pen).collect()
     }
 
     #[cfg(test)]

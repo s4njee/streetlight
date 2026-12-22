@@ -54,6 +54,7 @@ struct Held {
     buttons: Vec<MouseButton>,
     touches: BTreeMap<u8, (u16, u16)>,
     pads: BTreeSet<u8>,
+    pen: bool,
 }
 
 impl Held {
@@ -72,16 +73,18 @@ impl Held {
             InputEvent::Touch { id, phase: TouchPhase::Up, .. } => { self.touches.remove(&id); }
             InputEvent::Gamepad(state) | InputEvent::PadState { state, .. } => { self.pads.insert(state.id); }
             InputEvent::GamepadDisconnected { id } => { self.pads.remove(&id); }
+            InputEvent::Pen(pen) => self.pen = pen.near,
             _ => {}
         }
     }
 
     fn release(&mut self) -> Vec<InputEvent> {
-        let Self { keys, buttons, touches, pads } = std::mem::take(self);
+        let Self { keys, buttons, touches, pads, pen } = std::mem::take(self);
         keys.into_iter().map(|code| InputEvent::Key { code, down: false })
             .chain(buttons.into_iter().map(|button| InputEvent::MouseButton { button, down: false }))
             .chain(touches.into_iter().map(|(id, (x, y))| InputEvent::Touch { id, phase: TouchPhase::Up, x, y }))
             .chain(pads.into_iter().map(|id| InputEvent::GamepadDisconnected { id }))
+            .chain(pen.then(|| InputEvent::Pen(Default::default())))
             .collect()
     }
 }

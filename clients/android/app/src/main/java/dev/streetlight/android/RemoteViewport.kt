@@ -265,7 +265,42 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
         }
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean =
+        (isPen(event) && pen(event)) || super.onHoverEvent(event)
+
+    private fun isPen(event: MotionEvent) = model.controlling && model.takesPen &&
+        event.getToolType(0).let { it == MotionEvent.TOOL_TYPE_STYLUS || it == MotionEvent.TOOL_TYPE_ERASER }
+
+    private fun pen(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val touching = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
+        val near = touching || action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE
+        if (action == MotionEvent.ACTION_DOWN) parent.requestDisallowInterceptTouchEvent(true)
+        if (!near) {
+            // A pen that stays near hovers again at once.
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_HOVER_EXIT)
+                sendPen(PenSample(0f, 0f, 0f, 0f, 0f), near = false, touching = false, event)
+            return true
+        }
+        for (i in 0 until event.historySize) sendPen(PenSample(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalPressure(i),
+            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i), event.getHistoricalOrientation(i)), true, touching, event)
+        sendPen(PenSample(event.x, event.y, event.pressure, event.getAxisValue(MotionEvent.AXIS_TILT), event.orientation), true, touching, event)
+        return true
+    }
+
+    private fun sendPen(sample: PenSample, near: Boolean, touching: Boolean, event: MotionEvent) {
+        val position = if (near) mapped(geometry.clampToPicture(Point(sample.x, sample.y))) ?: return else 0 to 0
+        val (tiltX, tiltY) = sample.tilt()
+        send("Pen", "x" to position.first, "y" to position.second,
+            "pressure" to if (touching) (sample.pressure.coerceIn(0f, 1f) * 65535).toInt() else 0,
+            "tilt_x" to tiltX, "tilt_y" to tiltY, "near" to near, "touching" to touching,
+            "eraser" to (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER),
+            "button" to (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0),
+            "button2" to (event.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY != 0))
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (isPen(event)) return pen(event)
         if (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
             return mouse(event)
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {

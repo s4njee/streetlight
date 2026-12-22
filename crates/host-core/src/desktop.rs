@@ -138,6 +138,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn supports_touch(&self) -> bool { false }
     /// Types any text (`InputEvent::Text`), not only what its keyboard has.
     fn supports_text(&self) -> bool { false }
+    /// Takes a pen as a drawing tablet (`InputEvent::Pen`).
+    fn supports_pen(&self) -> bool { false }
     /// Channel count of the current audio source, bounded by supported layouts.
     fn audio_channels(&self) -> u8 { 2 }
     /// The maximum size of the captured region for a virtual-monitor session.
@@ -650,6 +652,7 @@ impl State {
             if keyboard_or_mouse { self.platform.input_only(epoch, event); }
         } else if keyboard_or_mouse
             || (matches!(event, InputEvent::Touch { .. }) && self.platform.supports_touch())
+            || (matches!(event, InputEvent::Pen(_)) && self.platform.supports_pen())
             || (gamepad && self.platform.accepts_gamepads() && event.is_gamepad()) {
             self.platform.input(epoch, event);
         }
@@ -704,6 +707,7 @@ impl Host for State {
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         extensions.push(MULTI_VIEWER);
         if self.platform.supports_text() { extensions.push(streetlight_proto::control::TEXT_INPUT); }
+        if self.platform.supports_pen() { extensions.push(streetlight_proto::control::PEN_INPUT); }
         if self.platform.shows_recording() { extensions.push(streetlight_proto::control::RECORDING_NOTICE); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }

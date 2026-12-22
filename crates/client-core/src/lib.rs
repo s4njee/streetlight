@@ -33,7 +33,7 @@ pub const POINTER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
 pub use typing::retype;
 pub use clock::{ClockReport, MAX_ONE_WAY_ERROR_US};
 pub use streetlight_proto::control::{
-    AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, DISPLAY_SELECTION,
+    AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, PenState, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, DISPLAY_SELECTION,
     pad_buttons,
 };
 pub use streetlight_proto::control::{ChatAction, ChatReply, ClipboardAction, ClipboardContent,
@@ -1104,6 +1104,7 @@ impl Client {
         if !self.shared.active_session() || !self.shared.local_input.load(Ordering::Acquire)
             || self.permissions().is_some_and(|p| !p.view || !p.control)
             || matches!(ev, InputEvent::Scoped { .. }) { return; }
+        if matches!(ev, InputEvent::Pen(_)) && !self.supports_pen() { return; }
         if let InputEvent::Text(text) = ev {
             if !self.supports_text() { return; }
             for piece in typing::pieces(&text) {
@@ -1118,6 +1119,11 @@ impl Client {
     /// `\n` for Enter and U+0008 for Backspace.
     pub fn supports_text(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::TEXT_INPUT))
+    }
+
+    /// Whether the host takes a pen as a drawing tablet (DESK-12): `InputEvent::Pen`.
+    pub fn supports_pen(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::PEN_INPUT))
     }
 
     /// Types what makes `new` of `old`, typed just before: how a keyboard composes or corrects a word.

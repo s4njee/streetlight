@@ -804,6 +804,26 @@ pub unsafe extern "C" fn sl_input_key(c: *const Client, evdev_code: u16, down: b
     unsafe { &*c }.send_input(InputEvent::Key { code: evdev_code, down });
 }
 
+/// Whether the host takes a pen as a drawing tablet (DESK-12).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_pen(c: *const Client) -> bool {
+    unsafe { &*c }.supports_pen()
+}
+
+/// A pen's position and pressure, 0..=65535, its tilt in degrees (positive when its top leans right,
+/// or towards the viewer), and flags: 1 near, 2 touching, 4 eraser, 8 and 16 its buttons. Without
+/// "near" the pen has gone.
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_input_pen(c: *const Client, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8) {
+    let has = |bit: u8| flags & bit != 0;
+    unsafe { &*c }.send_input(InputEvent::Pen(crate::PenState { x, y, pressure, tilt_x, tilt_y, near: has(1), touching: has(2),
+        eraser: has(4), button: has(8), button2: has(16) }));
+}
+
 /// Whether the host types any text (DESK-11).
 /// # Safety
 /// `c` must remain a live client through this call.

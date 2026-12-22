@@ -60,6 +60,8 @@ pub fn valid_typed_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_TYPED_TEXT
         && !text.chars().any(|c| c.is_control() && !matches!(c, '\u{8}' | '\t' | '\n'))
 }
+/// The host takes a pen as a drawing tablet (DESK-12): `InputEvent::Pen`.
+pub const PEN_INPUT: u16 = 27;
 /// The most viewers watching one stream besides the one in control.
 pub const MAX_WATCHERS: usize = 3;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
@@ -786,6 +788,28 @@ pub enum InputEvent {
     PadBattery { id: u8, percent: u8, charging: bool },
     /// Text to type where the PC's keyboard would (TEXT_INPUT); see `valid_typed_text`.
     Text(String),
+    /// All a pen does now (PEN_INPUT)
+    Pen(PenState),
+}
+
+/// A pen near or on the picture. The default is one that has gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PenState {
+    /// 0..=65535 over the streamed display, as for `MouseAbs`
+    pub x: u16,
+    pub y: u16,
+    /// 0..=65535 of what the pen can feel
+    pub pressure: u16,
+    /// Degrees from upright, -90..=90: positive when its top leans right, or towards the viewer
+    pub tilt_x: i8,
+    pub tilt_y: i8,
+    /// Near enough to point: hovering or touching
+    pub near: bool,
+    pub touching: bool,
+    /// Its eraser end, or a pen set to erase
+    pub eraser: bool,
+    pub button: bool,
+    pub button2: bool,
 }
 
 impl InputEvent {

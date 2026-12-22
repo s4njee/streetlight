@@ -4,6 +4,7 @@
 
 pub mod dualsense;
 pub mod ei;
+pub mod pen;
 pub mod text;
 
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use anyhow::Result;
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent as Ev, InputId, KeyCode, RelativeAxisCode, UinputAbsSetup};
 use evdev::{EventSummary, FFEffectCode, FFEffectData, FFEffectKind, UInputCode};
-use streetlight_proto::control::{GamepadState, InputEvent, MouseButton, PadKind, TouchPhase, pad_buttons as pb};
+use streetlight_proto::control::{GamepadState, InputEvent, MouseButton, PadKind, PenState, TouchPhase, pad_buttons as pb};
 
 use crate::capture::layout::AbsMap;
 
@@ -127,6 +128,8 @@ pub struct Injector {
     no_dualsense: bool,
     /// Typed text's way into KWin, made for the first of it
     text: Option<text::TextSender>,
+    /// A drawing tablet, made for the first pen
+    pen: Option<pen::Pen>,
 }
 
 /// What a controller's motors should do now. It replaces the pad's previous command and
@@ -421,16 +424,7 @@ impl Injector {
         // event, otherwise KWin can discard it while adding the new devices.
         for dev in [&mut kbm, &mut abs_dev, &mut touch] {
             if let Some(sys) = sysname(dev) {
-                let ready = (0..20).any(|_| {
-                    let ready = std::process::Command::new("busctl")
-                        .args(["--user", "--timeout=1", "get-property", "org.kde.KWin",
-                            &format!("/org/kde/KWin/InputDevice/{sys}"), "org.kde.KWin.InputDevice", "enabled"])
-                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                        .status().is_ok_and(|s| s.success());
-                    if !ready { std::thread::sleep(std::time::Duration::from_millis(25)); }
-                    ready
-                });
-                if !ready { tracing::warn!("compositor did not discover input device {sys}"); }
+                if !kwin_found(&sys) { tracing::warn!("compositor did not discover input device {sys}"); }
             }
         }
         // Relative motion must reach games 1:1; only our virtual mouse is changed.
@@ -438,7 +432,7 @@ impl Injector {
             kwin_set(&sys, "pointerAccelerationProfileFlat", "b", "true");
             kwin_set(&sys, "pointerAcceleration", "d", "0");
         }
-        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None, no_dualsense: false, text: None })
+        Ok(Self { kbm, abs: abs_dev, touch, pads: HashMap::new(), touch_slots: [false; 10], target, applied_generation: u64::MAX, map: None, last_abs: (u16::MAX, u16::MAX), ei: None, no_dualsense: false, text: None, pen: None })
     }
 
     /// Pick up a new stream target: rescale absolute pointer coordinates into the whole
@@ -460,6 +454,30 @@ impl Injector {
         {
             tracing::warn!("couldn't map touchscreen {sys} to {}", t.name);
         }
+        self.map_pen(&t.name);
+    }
+
+    /// Pins the pen to the streamed output, as the touchscreen is.
+    fn map_pen(&mut self, output: &str) {
+        if let Some(sys) = self.pen.as_mut().and_then(|pen| sysname(&mut pen.dev))
+            && !kwin_set(&sys, "outputName", "s", output)
+        {
+            tracing::warn!("couldn't map the pen {sys} to {output}");
+        }
+    }
+
+    fn pen(&mut self, state: PenState) -> Result<()> {
+        if self.pen.is_none() {
+            if !state.near { return Ok(()); }
+            let mut pen = pen::Pen::new()?;
+            if let Some(sys) = sysname(&mut pen.dev) && !kwin_found(&sys) {
+                tracing::warn!("compositor did not discover the pen {sys}");
+            }
+            self.pen = Some(pen);
+            let output = self.target.lock().unwrap().name.clone();
+            if !output.is_empty() { self.map_pen(&output); }
+        }
+        self.pen.as_mut().map_or(Ok(()), |pen| pen.set(state))
     }
 
     /// Through KWin, or as a US keyboard's keys when it takes no text
@@ -531,7 +549,7 @@ impl Injector {
             }
             return Ok(());
         }
-        if matches!(ev, InputEvent::MouseAbs { .. } | InputEvent::Touch { .. }) {
+        if matches!(ev, InputEvent::MouseAbs { .. } | InputEvent::Touch { .. } | InputEvent::Pen(_)) {
             self.sync_target();
         }
         match *ev {
@@ -571,6 +589,7 @@ impl Injector {
             InputEvent::PadMotion(m) => if let Some(pad) = self.dualsense(m.id) { pad.motion(&m)? },
             InputEvent::PadTouchpad { id, fingers } => if let Some(pad) = self.dualsense(id) { pad.touchpad(fingers)? },
             InputEvent::PadBattery { id, percent, charging } => if let Some(pad) = self.dualsense(id) { pad.battery(percent, charging)? },
+            InputEvent::Pen(state) => self.pen(state)?,
             InputEvent::Text(ref text) => self.type_text(text)?,
             InputEvent::Scoped { .. } => {},
             InputEvent::GamepadDisconnected { id } => {
@@ -739,6 +758,19 @@ fn new_pad(id: u8) -> Result<VirtualDevice> {
 fn sysname(dev: &mut VirtualDevice) -> Option<String> {
     let p = dev.enumerate_dev_nodes_blocking().ok()?.find_map(|p| p.ok())?;
     p.file_name()?.to_str().map(String::from)
+}
+
+/// Waits up to half a second for KWin to take a new device.
+fn kwin_found(sys: &str) -> bool {
+    (0..20).any(|_| {
+        let ready = std::process::Command::new("busctl")
+            .args(["--user", "--timeout=1", "get-property", "org.kde.KWin",
+                &format!("/org/kde/KWin/InputDevice/{sys}"), "org.kde.KWin.InputDevice", "enabled"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().is_ok_and(|s| s.success());
+        if !ready { std::thread::sleep(std::time::Duration::from_millis(25)); }
+        ready
+    })
 }
 
 /// Set an org.kde.KWin.InputDevice property (KDE-only; harmless no-op elsewhere).

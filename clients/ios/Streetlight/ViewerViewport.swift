@@ -57,6 +57,8 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var cursor = CGPoint(x: 0.5, y: 0.5)
     private var dragPosition = CGPoint.zero
     private var dragHeld = false
+    private lazy var pencil = PencilRecognizer(target: nil, action: nil)
+    private lazy var pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(hoverPencil(_:)))
     private lazy var motion = UIPanGestureRecognizer(target: self, action: #selector(movePointer(_:)))
     private lazy var primary = UITapGestureRecognizer(target: self, action: #selector(click(_:)))
     private lazy var secondary = UITapGestureRecognizer(target: self, action: #selector(click(_:)))
@@ -104,6 +106,16 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         pointerSecondary.allowedTouchTypes = [pointer]
         pointerSecondary.buttonMaskRequired = .secondary
         physicalPointer.allowedTouchTypes = [pointer]
+        let pen = NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        for recognizer in [pencil, pencilHover] {
+            recognizer.allowedTouchTypes = [pen]
+            recognizer.isEnabled = false
+            addGestureRecognizer(recognizer)
+        }
+        pencil.moved = { [weak self] touch in self?.draw(touch) }
+        let taps = UIPencilInteraction()
+        taps.delegate = self
+        addInteraction(taps)
         for recognizer in remoteGestures {
             recognizer.delegate = self
             recognizer.isEnabled = false
@@ -135,6 +147,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         pinchGestureRecognizer?.isEnabled = !enabled
         for gesture in [motion, primary, secondary, wheel, drag] { gesture.isEnabled = enabled && !direct && model.trackpadAvailable }
         for gesture in [physicalPointer, pointerPrimary, pointerSecondary] { gesture.isEnabled = enabled && model.trackpadAvailable }
+        for gesture in [pencil, pencilHover] { gesture.isEnabled = enabled && model.takesPen }
         touchscreen.isUserInteractionEnabled = direct
         if !direct { touchscreen.clear() }
         if enabled {
@@ -230,6 +243,32 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let local = video.convert(point, from: self)
         guard video.bounds.contains(local), video.bounds.width > 0, video.bounds.height > 0 else { return nil }
         return CGPoint(x: local.x / video.bounds.width, y: local.y / video.bounds.height)
+    }
+
+    /// The pencil on the picture, or lifted from it. One that stays near hovers again at once.
+    private func draw(_ touch: UITouch?) {
+        guard let touch else { input?.pen(ViewerPen(), at: nil); return }
+        guard video.bounds.width > 0, video.bounds.height > 0 else { return }
+        let local = touch.preciseLocation(in: video)
+        var pen = ViewerPen(touching: true)
+        if touch.maximumPossibleForce > 0 {
+            pen.pressure = UInt16((min(1, max(0, touch.force / touch.maximumPossibleForce)) * 65535).rounded())
+        }
+        (pen.tiltX, pen.tiltY) = ViewerPen.tilt(altitude: touch.altitudeAngle, azimuth: touch.azimuthAngle(in: video))
+        // A stroke past the edge goes on along it.
+        input?.pen(pen, at: CGPoint(x: min(1, max(0, local.x / video.bounds.width)), y: min(1, max(0, local.y / video.bounds.height))))
+    }
+
+    @objc private func hoverPencil(_ gesture: UIHoverGestureRecognizer) {
+        guard gesture.state == .began || gesture.state == .changed, let point = sourcePoint(gesture.location(in: self)) else {
+            input?.pen(ViewerPen(), at: nil)
+            return
+        }
+        var pen = ViewerPen()
+        if #available(iOS 16.4, *) {
+            (pen.tiltX, pen.tiltY) = ViewerPen.tilt(altitude: gesture.altitudeAngle, azimuth: gesture.azimuthAngle(in: video))
+        }
+        input?.pen(pen, at: point)
     }
 
     @objc private func movePointer(_ gesture: UIPanGestureRecognizer) {
@@ -405,6 +444,37 @@ private final class ViewerTouchSurface: UIView {
     }
 }
 
+/// Gives every reading of a pencil on the picture, and nil when it lifts.
+private final class PencilRecognizer: UIGestureRecognizer {
+    var moved: ((UITouch?) -> Void)?
+    private var tracked: UITouch?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard tracked == nil, let touch = touches.first else { return }
+        tracked = touch
+        state = .began
+        moved?(touch)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let tracked, touches.contains(tracked) else { return }
+        for touch in event.coalescedTouches(for: tracked) ?? [tracked] { moved?(touch) }
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { lift(touches, .ended) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lift(touches, .cancelled) }
+
+    private func lift(_ touches: Set<UITouch>, _ end: UIGestureRecognizer.State) {
+        guard let tracked, touches.contains(tracked) else { return }
+        self.tracked = nil
+        moved?(nil)
+        state = end
+    }
+
+    override func reset() { tracked = nil }
+}
+
 /// Takes what the on-screen keyboard types, corrects, dictates or picks, and passes each change on.
 /// It keeps the last line, so the keyboard can correct a word it has already typed.
 final class RemoteKeyboard: UITextView, UITextViewDelegate {
@@ -468,5 +538,12 @@ final class RemoteKeyboard: UITextView, UITextViewDelegate {
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let remaining = pressed?(presses, false) ?? presses
         if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
+    }
+}
+
+extension ViewerViewport: UIPencilInteractionDelegate {
+    /// A double tap on the pencil turns the eraser on or off.
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        if forwarding { input?.erasing.toggle() }
     }
 }

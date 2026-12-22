@@ -698,6 +698,22 @@ scripts/text-desk.sh                 # half a minute, all in a hidden KWin
 | The iPad app and its tests for the simulator, Android with its tests and lint | Built |
 | A phone's or tablet's own keyboard, with autocorrect and dictation, typing into a host | Not run |
 
+## Pen and stylus (DESK-12, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host --lib input
+cargo test -p streetlight-host --lib kwin_takes_it_for_a_drawing_tablet -- --ignored   # in a Plasma session
+cargo test -p streetlight-host-core --features desktop --test desktop_service pen
+```
+
+| Check | Result |
+|---|---|
+| KWin lists the host's device as a drawing tablet | Pass, on the host PC's own session. The test draws nothing, as strokes would land on the real desktop |
+| Service: the pen reaches a host that takes one, and lifts when control pauses | Pass |
+| The pencil's angles become tilt (iPad unit test) | Pass |
+| The iPad app for the simulator, Android with its tests and lint | Built |
+| A real pencil or S Pen drawing in a drawing program | Not run |
+
 ## Recording the stream (DESK-15, 2026-12-21)
 
 ```bash

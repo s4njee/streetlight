@@ -282,8 +282,12 @@ without them phones type US keys as before; programs that run through Xwayland g
 the PC's layout; so do games in gamescope, from a US keyboard; a Mac host doesn't take text; the Linux and
 Mac viewers still send only keys; the phones are built but not tried with a host.
 
-**DESK-12 · Pen and stylus (M).** Pressure, tilt, hover and eraser for Apple Pencil and
-S Pen, as a virtual drawing tablet.
+**DESK-12 · Pen and stylus (M). Done 2026-12-22.** While a viewer controls a KDE host, an Apple Pencil on
+the iPad or a stylus such as the S Pen on Android draws as a pen: pressure, tilt, hover, the eraser and a
+stylus's buttons. `PenInput` (extension 27) carries it, and the host gives the PC a drawing tablet, made at
+the first stroke. The iPad's pencil has no eraser end, so a double tap or the Eraser button switches it. In
+gamescope a pen is a mouse. *Left:* no real pen and no drawing program has been tried; it isn't offered
+while a stream shows all displays at once; the Linux and Mac viewers send no pen.
 
 **DESK-13 · Locked and signed-out computers (XL).** Streaming covers only a signed-in,
 unlocked session. This is the biggest gap for unattended use and needs a security design

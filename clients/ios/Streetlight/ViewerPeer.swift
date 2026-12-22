@@ -80,6 +80,23 @@ enum ViewerInputEvent: Equatable {
     case gamepadDisconnected(UInt8)
     /// What makes the second text of the first, typed just before (DESK-11)
     case text(String, String)
+    case pen(ViewerPen)
+}
+
+/// A pencil near or on the picture (DESK-12); the default is one that has gone.
+struct ViewerPen: Equatable {
+    var x: UInt16 = 0, y: UInt16 = 0
+    var pressure: UInt16 = 0
+    /// Degrees its top leans to the right, and towards the viewer
+    var tiltX: Int8 = 0, tiltY: Int8 = 0
+    var near = false, touching = false, erasing = false
+
+    /// From the pencil's angle above the screen, and the direction its top points, clockwise from right
+    static func tilt(altitude: Double, azimuth: Double) -> (Int8, Int8) {
+        let lean = 1 / tan(min(max(altitude, 0.01), .pi / 2))
+        func degrees(_ part: Double) -> Int8 { Int8((atan(part * lean) * 180 / .pi).rounded()) }
+        return (degrees(cos(azimuth)), degrees(sin(azimuth)))
+    }
 }
 
 enum ViewerTouchPhase: UInt8 { case down, move, up }
@@ -236,6 +253,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     var supportsPrivacyScreen: Bool { get }
     /// The host types any text (DESK-11).
     var supportsText: Bool { get }
+    /// The host takes a pen as a drawing tablet (DESK-12).
+    var supportsPen: Bool { get }
     func setPrivacyScreen(_ mode: PrivacyScreen)
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
@@ -285,6 +304,7 @@ extension ViewerPeer {
     var resizesDisplay: Bool { false }
     var supportsPrivacyScreen: Bool { false }
     var supportsText: Bool { false }
+    var supportsPen: Bool { false }
     func setPrivacyScreen(_ mode: PrivacyScreen) {}
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
         throw CoreError("This viewer cannot resize the host's monitor.")
@@ -462,6 +482,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
 
     var supportsPrivacyScreen: Bool { sl_supports_privacy_screen(handle) }
     var supportsText: Bool { sl_supports_text(handle) }
+    var supportsPen: Bool { sl_supports_pen(handle) }
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     /// Whether the host can resize the stream's own monitor.
@@ -580,6 +601,9 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
             sl_input_gamepad(handle, id, state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt)
         case let .gamepadDisconnected(id): sl_input_gamepad_disconnected(handle, id)
         case let .text(old, new): sl_input_text(handle, old, new)
+        case let .pen(pen):
+            sl_input_pen(handle, pen.x, pen.y, pen.pressure, pen.tiltX, pen.tiltY,
+                         (pen.near ? 1 : 0) | (pen.touching ? 2 : 0) | (pen.erasing ? 4 : 0))
         }
     }
 
