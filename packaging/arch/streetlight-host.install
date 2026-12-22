@@ -1,0 +1,17 @@
+post_install() {
+  cat <<'MSG'
+==> Streetlight host, once per PC:
+    Allow virtual keyboards, mice and controllers now, without restarting:
+      sudo modprobe -a uinput uhid
+    Open the firewall to your local network, with the one you use:
+      sudo ufw allow Streetlight
+      sudo firewall-cmd --permanent --add-service=streetlight && sudo firewall-cmd --reload
+    Start the host with your desktop, as yourself:
+      systemctl --user enable --now streetlight-host
+    Approve devices at http://127.0.0.1:47990
+MSG
+}
+
+post_upgrade() {
+  echo "==> A running Streetlight host keeps its old version until: systemctl --user restart streetlight-host"
+}

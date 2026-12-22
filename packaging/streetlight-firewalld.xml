@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Streetlight</short>
+  <description>Streetlight desktop and game streaming host: control, video and sound, and discovery on the local network.</description>
+  <port protocol="udp" port="47800"/>
+  <port protocol="udp" port="47801"/>
+  <include service="mdns"/>
+</service>

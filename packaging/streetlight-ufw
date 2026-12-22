@@ -1,0 +1,4 @@
+[Streetlight]
+title=Streetlight host
+description=Desktop and game streaming: control, video and sound, and discovery on the local network
+ports=47800,47801,5353/udp

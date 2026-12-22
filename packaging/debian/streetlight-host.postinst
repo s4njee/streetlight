@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if [ -d /run/systemd/system ]; then
+        udevadm control --reload || true
+        modprobe -a uinput uhid || true
+        udevadm trigger --subsystem-match=misc || true
+    fi
+    if [ -z "$2" ]; then
+        cat <<'MSG'
+Streetlight host, once per PC:
+  Open the firewall to your local network, if you use one:
+    sudo ufw allow Streetlight
+  Start the host with your desktop, as yourself:
+    systemctl --user enable --now streetlight-host
+  Approve devices at http://127.0.0.1:47990
+MSG
+    fi
+fi

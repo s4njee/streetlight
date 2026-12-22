@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Build the Arch packages from this checkout's HEAD in a clean container, then install them in a
+# second one that has nothing but their declared dependencies. Touches neither this PC's packages
+# nor its Streetlight. Needs Docker. Packages land in target/arch (or the folder given).
+#   JOBS=8 scripts/arch-package.sh [folder]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+OUT=$(realpath -m "${1:-target/arch}")
+IMAGE=${IMAGE:-archlinux:latest}
+JOBS=${JOBS:-$(nproc)}
+[ -z "$(git status --porcelain)" ] || echo "note: uncommitted changes are not in the package"
+W=$(mktemp -d "${TMPDIR:-/tmp}/streetlight-arch.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+git clone -q --bare . "$W/streetlight.git"
+git --git-dir="$W/streetlight.git" update-ref refs/heads/package "$(git rev-parse HEAD)"
+git --git-dir="$W/streetlight.git" symbolic-ref HEAD refs/heads/package
+git archive HEAD packaging/arch | tar x -C "$W"
+mkdir -p "$OUT" "$W/out"
+chmod -R a+rX "$W"; chmod a+rwx "$W/out"
+
+cat > "$W/build.sh" <<'SH'
+set -euo pipefail
+pacman -Syu --noconfirm --needed base-devel git namcap > /tmp/pacman.log 2>&1 || { tail -20 /tmp/pacman.log; exit 1; }
+useradd -m build
+echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
+# The PKGBUILD's own GitHub address, answered by this checkout
+git config --system url."file:///src/streetlight.git".insteadOf https://github.com/s4njee/streetlight.git
+git config --system --add safe.directory '*'
+install -d -o build /work
+cp /src/packaging/arch/* /work/ && chown build /work/*
+cd /work
+sudo -u build env CARGO_BUILD_JOBS="$JOBS" MAKEFLAGS="-j$JOBS" PKGDEST=/out \
+  makepkg --syncdeps --noconfirm --noprogressbar
+sudo -u build makepkg --printsrcinfo > /out/SRCINFO
+namcap PKGBUILD /out/*.pkg.tar.zst | tee /out/namcap.txt
+SH
+
+cat > "$W/install.sh" <<'SH'
+set -euo pipefail
+pacman -Syu --noconfirm > /tmp/pacman.log 2>&1
+for package in host client; do
+  file=$(ls /out/streetlight-$package-git-[0-9]*.pkg.tar.zst)
+  pacman -U --noconfirm "$file" > /tmp/pacman.log 2>&1 || { tail -20 /tmp/pacman.log; exit 1; }
+  if ldd /usr/bin/streetlight-$package | grep 'not found'; then exit 1; fi
+done
+pacman -Qkk streetlight-host-git streetlight-client-git
+for tool in kscreen-doctor busctl pw-dump xdg-open pactl; do command -v $tool > /dev/null || { echo "missing: $tool"; exit 1; }; done
+streetlight-host help 2>&1 | grep -q 'streetlight-host \[serve\]'
+streetlight-client --help 2>&1 | grep -qi usage
+systemd-analyze verify --user /usr/lib/systemd/user/streetlight-{host,client}.service
+udevadm verify /usr/lib/udev/rules.d/60-streetlight-uinput.rules
+pacman -S --noconfirm desktop-file-utils firewalld ufw > /tmp/pacman.log 2>&1
+desktop-file-validate /usr/share/applications/dev.streetlight.Client.desktop
+firewall-offline-cmd --info-service=streetlight
+ufw app info Streetlight
+SH
+
+docker run --rm -e JOBS="$JOBS" --cpus "$JOBS" -v "$W:/src:ro" -v "$W/out:/out" "$IMAGE" bash /src/build.sh
+docker run --rm -v "$W:/src:ro" -v "$W/out:/out" "$IMAGE" bash /src/install.sh
+cp "$W"/out/* "$OUT/"
+echo "PASS: Arch packages built and installed in clean containers: $OUT"

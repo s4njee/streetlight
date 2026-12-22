@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 install -Dm755 target/release/streetlight-client "$HOME/.local/bin/streetlight-client"
+icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+for size in 48 64 128 256 512; do
+    install -Dm644 "packaging/icons/$size.png" "$icons/${size}x$size/apps/dev.streetlight.Client.png"
+done
 python3 - <<'PY'
 import os, pathlib
 home = pathlib.Path.home()

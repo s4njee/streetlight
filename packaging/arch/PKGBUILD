@@ -1,0 +1,95 @@
+# Streetlight from the current master: the KDE host and the Linux viewer, as two packages.
+#   cd packaging/arch && makepkg -si                       both
+#   sudo pacman -U streetlight-client-git-*.pkg.tar.zst    one of the two, after `makepkg -s`
+pkgbase=streetlight-git
+pkgname=(streetlight-host-git streetlight-client-git)
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Low-latency desktop and game streaming"
+arch=(x86_64)
+url="https://github.com/s4njee/streetlight"
+license=('MIT OR Apache-2.0')
+# Opus is built from the crate's own copy, with CMake; bindgen needs clang.
+makedepends=(git cargo clang cmake pkgconf
+  ffmpeg libva mesa libglvnd libpipewire
+  gtk4 webkitgtk-6.0 graphene glib2 wayland alsa-lib systemd-libs)
+# `!lto`: makepkg's -flto turns ring's C and assembly into objects Rust's linker can't read.
+# Cargo.toml has the Rust side of LTO.
+options=(!lto)
+source=("streetlight::git+$url.git")
+sha256sums=(SKIP)
+
+pkgver() {
+  cd streetlight
+  local version
+  version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd streetlight
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd streetlight
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+}
+
+check() {
+  cd streetlight
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen -p streetlight-proto -p streetlight-file-io -p streetlight-host-core -p streetlight-client-core
+}
+
+package_streetlight-host-git() {
+  pkgdesc="Shares a KDE Plasma desktop, games and apps with Streetlight viewers"
+  # kscreen-doctor is libkscreen's, busctl systemd's, pw-dump pipewire's
+  depends=(glibc libgcc ffmpeg libva mesa libglvnd libpipewire pipewire
+    kwin libkscreen systemd xdg-utils)
+  optdepends=('wl-clipboard: share the clipboard with viewers'
+    'gamescope: run games away from the desktop'
+    'steam: stream the Steam library')
+  provides=(streetlight-host)
+  conflicts=(streetlight-host)
+  install=streetlight-host.install
+
+  cd streetlight
+  install -Dm755 target/release/streetlight-host -t "$pkgdir/usr/bin"
+  install -Dm644 packaging/60-streetlight-uinput.rules -t "$pkgdir/usr/lib/udev/rules.d"
+  install -Dm644 packaging/streetlight-modules.conf "$pkgdir/usr/lib/modules-load.d/streetlight.conf"
+  install -Dm644 packaging/streetlight-firewalld.xml "$pkgdir/usr/lib/firewalld/services/streetlight.xml"
+  install -Dm644 packaging/streetlight-ufw "$pkgdir/etc/ufw/applications.d/streetlight"
+  install -Dm644 packaging/streetlight-host.service -t "$pkgdir/usr/lib/systemd/user"
+  sed -i -e 's|%h/.cargo/bin/|/usr/bin/|' -e '1,2d' "$pkgdir/usr/lib/systemd/user/streetlight-host.service"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 docs/APPS.md docs/GAMESCOPE.md -t "$pkgdir/usr/share/doc/$pkgname"
+}
+
+package_streetlight-client-git() {
+  pkgdesc="Shows a Streetlight host's desktop, games and apps"
+  # libva is loaded when it decodes; pactl (libpulse) reads the speakers' layout
+  depends=(glibc libgcc ffmpeg libva gtk4 webkitgtk-6.0 graphene glib2 wayland alsa-lib
+    systemd-libs libpulse hicolor-icon-theme)
+  optdepends=('pipewire-alsa: sound through PipeWire'
+    'pulseaudio-alsa: sound through PulseAudio'
+    'libva-intel-driver: hardware decoding on older Intel GPUs'
+    'intel-media-driver: hardware decoding on Intel GPUs')
+  provides=(streetlight-client)
+  conflicts=(streetlight-client)
+
+  cd streetlight
+  install -Dm755 target/release/streetlight-client -t "$pkgdir/usr/bin"
+  # Named after the window's application ID, so the desktop gives the window its icon
+  install -Dm644 packaging/streetlight-client.desktop "$pkgdir/usr/share/applications/dev.streetlight.Client.desktop"
+  local size
+  for size in 48 64 128 256 512; do
+    install -Dm644 "packaging/icons/$size.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/dev.streetlight.Client.png"
+  done
+  install -Dm644 packaging/streetlight-client.service -t "$pkgdir/usr/lib/systemd/user"
+  sed -i 's|%h/.local/bin/|/usr/bin/|' "$pkgdir/usr/lib/systemd/user/streetlight-client.service"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname"
+}
