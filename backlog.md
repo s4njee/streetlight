@@ -259,9 +259,14 @@ hidden KWin. *Left:* blocking the keyboard needs the user in the `input` group
 keyboard, are not tried on real ones; no real monitor has gone dark yet; the Mac, iPad and Android
 viewers are built but not tried with a host.
 
-**DESK-9 · Private audio (S).** The host captures its normal output, so sound also plays in
-the room. Offer a virtual output for the length of the stream.
-*Done when:* the old default output always comes back, even after a crash.
+**DESK-9 · Private audio (S). Done 2026-12-22.** **Play sound on the viewer only, not at this PC** on
+the host's page, off at first, makes a silent output the PC's default for the length of a stream. A
+privacy screen does this anyway. The host writes down the output it replaced, so after a crash the
+next start gives it back. `scripts/surround-sink.sh` and `scripts/privacy-desk.sh` check it on a
+sealed PipeWire. *Left:* a program told to use one particular output still plays there; if the silent
+output can't be made, the stream goes on without sound and the PC keeps playing; after a crash the
+sound goes to the silent output's replacement that PipeWire picks until the host starts again; not yet
+heard on a real PC.
 
 **DESK-10 · Keep the host awake (S).** I found no sleep or screen-lock inhibition. Hold it
 only while streaming.

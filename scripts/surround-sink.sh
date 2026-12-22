@@ -105,6 +105,36 @@ pw-metadata -n default 0 default.configured.audio.sink '{"name":"pc-hdmi"}' Spa:
 run 6 FL,FR,FC,LFE,RL,RR
 [[ "$(metadata default.configured.audio.sink)" == '{"name":"pc-hdmi"}' ]] || fail "the PC's choice was not given back"
 
+echo "stereo, private (DESK-9): the viewer hears it, the PC doesn't:"
+"$PROBE" 2 4 private > "$WORK/private.log" 2>&1 & probe=$!
+await "private capture started" grep -q READY "$WORK/private.log"
+await "the private sink is the default" default_is streetlight-surround
+pw-record -a --target pc-hdmi -P '{ stream.capture.sink = true }' --format f32 --channels 2 "$WORK/private.raw" \
+    > /dev/null 2>&1 & recorder=$!
+sleep 0.3
+tone 2 | pw-cat -p -a --format f32 --rate 48000 --channels 2 --channel-map FL,FR -
+kill "$recorder"; wait "$recorder" 2>/dev/null || true
+wait "$probe" || fail "private probe: $(cat "$WORK/private.log")"
+python3 - "$WORK/private.raw" $(sed -n 's/^PEAKS //p' "$WORK/private.log") <<'PY' || fail "private sound: $(cat "$WORK/private.log")"
+import struct, sys
+pc = open(sys.argv[1], "rb").read()
+pc_peak = max((abs(v) for (v,) in struct.iter_unpack("<f", pc[: len(pc) // 4 * 4])), default=0)
+print(f"  stream channels {sys.argv[2:]}, the PC's own sink {pc_peak:.3f} over {len(pc) // 8} frames")
+assert float(sys.argv[3]) > 0.3 and pc_peak == 0
+PY
+await "the PC's sink is the default again" default_is pc-hdmi
+await "the private sink is gone" no_sink
+
+echo "a host killed while it kept the sound private:"
+"$PROBE" 2 20 private > "$WORK/killed.log" 2>&1 & probe=$!
+await "private capture started" grep -q READY "$WORK/killed.log"
+await "the private sink is the default" default_is streetlight-surround
+kill -KILL "$probe"; wait "$probe" 2>/dev/null || true
+await "the sink went with it, and the PC plays again" default_is pc-hdmi
+[[ "$(metadata default.configured.audio.sink)" == *streetlight-surround* ]] || fail "the kill left nothing to give back"
+"$PROBE" 2 1 recover > "$WORK/recover.log" 2>&1 || fail "recover: $(cat "$WORK/recover.log")"
+[[ "$(metadata default.configured.audio.sink)" == '{"name":"pc-hdmi"}' ]] || fail "the next host did not give the PC's choice back"
+
 echo "stereo:"
 "$PROBE" 2 1 > "$WORK/probe2.log" 2>&1 & probe=$!
 await "stereo capture started" grep -q READY "$WORK/probe2.log"
@@ -137,4 +167,4 @@ PY
 done
 echo "  ALSA channels 0-7 play on: ${landed[*]}"
 [[ "${landed[*]}" == "FL FR RL RR FC LFE SL SR" ]] || fail "the viewer's ALSA order changed"
-echo "PASS: 7.1 and 5.1 sinks made, played, captured and taken away; stereo left alone; ALSA's order as expected"
+echo "PASS: 7.1 and 5.1 sinks made, played, captured and taken away; private sound kept from the PC, and its default given back after a crash; stereo left alone; ALSA's order as expected"

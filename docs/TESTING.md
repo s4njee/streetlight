@@ -640,18 +640,34 @@ scripts/privacy-desk.sh              # about a minute, all in a hidden KWin
 ```
 
 `scripts/privacy-desk.sh` runs the host, the viewer and a KWin of two outputs on a D-Bus of their own. The outputs
-stand in for the PC's monitors, so the real ones stayed on and the real session was never locked.
+stand in for the PC's monitors, so the real ones stayed on and the real session was never locked. Its sound has a sealed
+PipeWire with a null sink for the PC's speakers.
 
 | Check | Result |
 |---|---|
 | A device without the right is refused, and the monitors stay on | Pass |
 | Both monitors go dark during the stream, the viewer gets its picture, and they come back after | Pass |
 | The host killed (SIGKILL) during a stream: the monitors come back, and are on after it starts again | Pass |
+| The PC's sound leaves its speakers with the monitors, though the viewer takes no sound; it comes back after the stream, and after a killed host starts again (DESK-9) | Pass |
 | The PC's shortcut, called through KDE's shortcut service: the monitors come back with the PC locked, the viewer is told why, and can't start another at once | Pass |
 | The way out on grabbed keyboards: either side's Ctrl, Alt and Shift, across two keyboards, and only all four keys together | Pass (unit test) |
 | Service: a viewer that asked for the privacy screen gets it with every stream, or no stream; not on one of the PC's monitors | Pass |
 | Mac (`build.sh --checks`), the iPad app and its tests for the simulator, Android with its tests and lint | Built |
 | Real monitors, a real keyboard grabbed and Ctrl+Alt+Shift+Esc typed on it; the Mac, iPad and Android viewers with a host | Not run |
+
+## Private sound (DESK-9, 2026-12-22)
+
+```bash
+cargo build --release -p streetlight-host --example surround_probe
+scripts/surround-sink.sh              # sealed PipeWire and WirePlumber, as for surround sound
+```
+
+| Check | Result |
+|---|---|
+| A private stereo stream: a tone reaches the stream at 0.500, and the PC's sink stays at 0.000 for 113,664 frames; the default comes back after | Pass |
+| The host killed during a private stream: the next start gives the default back | Pass |
+| A stream that isn't private: the PC's sink still plays, and a stereo one makes no sink | Pass |
+| Listening at a real PC | Not run |
 
 ## Recording the stream (DESK-15, 2026-12-21)
 

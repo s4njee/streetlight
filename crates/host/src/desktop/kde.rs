@@ -236,6 +236,11 @@ fn surround_sink() -> bool {
     stored_settings().is_none_or(|settings| settings.surround_sink)
 }
 
+/// Whether the desktop's sound plays on the viewer only (DESK-9). A privacy screen has it anyway.
+fn private_audio() -> bool {
+    stored_settings().is_some_and(|settings| settings.private_audio)
+}
+
 fn configured_apps(compositor: Compositor) -> Vec<App> {
     stored_settings()
         .into_iter()
@@ -758,12 +763,15 @@ impl Kde {
                 .context("capture or encoding did not start")?,
         );
 
-        let audio = if format.audio {
+        // The sound of a private stream leaves the PC's speakers even when the viewer takes none.
+        let private = private_audio() || format.curtain.is_some();
+        let audio = if format.audio || private {
+            let wanted = format.audio;
             let pcm_service = Arc::downgrade(&service);
-            let layout = streetlight_proto::audio::Layout::from_channels(format.audio_channels)
+            let layout = streetlight_proto::audio::Layout::from_channels(if wanted { format.audio_channels } else { 2 })
                 .context("invalid negotiated PipeWire layout")?;
-            match AudioCapture::start_pcm_surround(layout, surround_sink(), move |samples, _| {
-                if let Some(s) = pcm_service.upgrade() {
+            match AudioCapture::start_pcm_surround(layout, surround_sink(), private, move |samples, _| {
+                if wanted && let Some(s) = pcm_service.upgrade() {
                     s.pcm(epoch, samples);
                 }
             }) {

@@ -28,6 +28,8 @@ A viewer can ask a KDE host to keep the desktop from showing at the PC (DESK-8).
 
 **Blocking the PC's keyboard and mouse** is a second choice (`--privacy block`). The host has to read those devices to hold them, and Linux doesn't let an ordinary user do that. To allow it, add yourself to the `input` group with `sudo usermod -aG input "$USER"` and sign in again. Every program you run can then read what is typed on the PC, passwords too, so do this only if you need it. Without it, a viewer that asks for the block is told why it can't have it, and nothing goes dark. The PC's power button is never blocked.
 
+**Sound.** A privacy screen also keeps the desktop's sound off the PC's speakers. To have that with every stream, turn on **Play sound on the viewer only, not at this PC** on the host's page (DESK-9). A silent output is the PC's default until the stream ends, then the old one comes back; if the host was killed, it comes back when the host starts again. A program set to play on one particular output still plays there.
+
 ## Compatibility
 
 The QUIC handshake negotiates `streetlight/4` for capability and permission messages or falls back to `streetlight/3`. The v3 message discriminants and media packets are unchanged. Host capabilities describe codecs, mirroring, virtual displays, inputs, and audio. A separate grant describes what the viewer may actually use for this session. Unknown optional extension numbers are ignored. The desktop connection setup uses available display modes and a common codec when the saved preference cannot work.

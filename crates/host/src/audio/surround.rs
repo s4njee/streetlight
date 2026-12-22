@@ -3,8 +3,12 @@
 //! default while the stream lasts, so games open surround streams on it; its other end plays
 //! into the PC's sink, downmixed, so the PC keeps its sound. The host captures the new sink.
 //!
-//! The module lives in the capture thread's PipeWire context, so it goes when the capture does,
-//! even when the host dies. The PC's own default comes back when the capture stops.
+//! For private sound (DESK-9) the sink plays nowhere instead: a null sink, in stereo too.
+//!
+//! Either lives in the capture thread's PipeWire context, so it goes when the capture does, even
+//! when the host dies. The PC's own default comes back when the capture stops. A note of it on disk
+//! lets the next host give it back when this one died ([`recover`]): WirePlumber remembers the
+//! choice, and would go back to our sink with the next stream.
 
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -22,8 +26,15 @@ pub(super) const NODE: &str = "streetlight-surround";
 const CONFIGURED: &str = "default.configured.audio.sink";
 const JSON: &str = "Spa:String:JSON";
 
+/// What makes the sink.
+enum Maker {
+    Loopback(NonNull<pw::sys::pw_impl_module>),
+    /// Goes when its proxy does
+    Null(#[allow(dead_code)] pw::node::Node),
+}
+
 pub(super) struct VirtualSink {
-    module: NonNull<pw::sys::pw_impl_module>,
+    maker: Option<Maker>,
     metadata: pw::metadata::Metadata,
     /// The PC's configured default before, to give back
     previous: Option<String>,
@@ -84,14 +95,49 @@ fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) {
 }
 
 impl VirtualSink {
-    /// Makes the sink, playing into `output` (the PC's sink now), and makes it the default.
+    /// Makes the sink, playing into `output` (the PC's sink now) or nowhere, and makes it the default.
     pub(super) fn start(
         mainloop: &pw::main_loop::MainLoopRc,
         context: &pw::context::ContextRc,
         core: &pw::core::CoreRc,
         layout: Layout,
-        output: &str,
+        output: Option<&str>,
     ) -> Result<Self> {
+        let (metadata, previous) = configured(mainloop, core)?;
+        let previous = restorable(previous);
+        let maker = match output {
+            Some(output) => {
+                let name = CString::new("libpipewire-module-loopback")?;
+                let args = CString::new(module_args(layout, output))?;
+                // SAFETY: the context outlives the module, which `Drop` destroys first.
+                let module = unsafe {
+                    pw::sys::pw_context_load_module(context.as_raw_ptr(), name.as_ptr(), args.as_ptr(), std::ptr::null_mut())
+                };
+                Maker::Loopback(NonNull::new(module).context("PipeWire did not load its loopback module")?)
+            }
+            None => Maker::Null(core.create_object("adapter", &pw::properties::properties! {
+                "factory.name" => "support.null-audio-sink",
+                "node.name" => NODE,
+                "node.description" => "Streetlight (sound on the viewer only)",
+                "media.class" => "Audio/Sink",
+                "audio.rate" => "48000",
+                "audio.position" => positions(layout),
+                "object.linger" => "false",
+            }).context("PipeWire did not make a sink")?),
+        };
+        // Before the default changes: a host that dies right after can still give it back.
+        if let Err(error) = note(previous.as_deref()) {
+            tracing::warn!("a crash could leave the PC's default sound output changed: {error:#}");
+        }
+        metadata.set_property(pw::core::PW_ID_CORE, CONFIGURED, Some(JSON), Some(&format!("{{\"name\":\"{NODE}\"}}")));
+        roundtrip(mainloop, core);
+        tracing::info!("{} sink for the stream, played into {}", layout.channels(), output.unwrap_or("nothing at the PC"));
+        Ok(Self { maker: Some(maker), metadata, previous, mainloop: mainloop.clone(), core: core.clone() })
+    }
+}
+
+/// The PC's default-device metadata, and the default chosen in it.
+fn configured(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<(pw::metadata::Metadata, Option<String>)> {
         let registry = core.get_registry_rc()?;
         let found = Rc::new(RefCell::new(None::<pw::metadata::Metadata>));
         let weak = registry.downgrade();
@@ -123,20 +169,38 @@ impl VirtualSink {
             .register();
         roundtrip(mainloop, core);
         drop(listener);
-        let previous = restorable(previous.take());
+        let previous = previous.take();
+        Ok((metadata, previous))
+}
 
-        let name = CString::new("libpipewire-module-loopback")?;
-        let args = CString::new(module_args(layout, output))?;
-        // SAFETY: the context outlives the module, which `Drop` destroys first.
-        let module = unsafe {
-            pw::sys::pw_context_load_module(context.as_raw_ptr(), name.as_ptr(), args.as_ptr(), std::ptr::null_mut())
-        };
-        let module = NonNull::new(module).context("PipeWire did not load its loopback module")?;
-        metadata.set_property(pw::core::PW_ID_CORE, CONFIGURED, Some(JSON), Some(&format!("{{\"name\":\"{NODE}\"}}")));
-        roundtrip(mainloop, core);
-        tracing::info!("{} sink for the stream, played into {output}", layout.channels());
-        Ok(Self { module, metadata, previous, mainloop: mainloop.clone(), core: core.clone() })
+fn note_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("default-sink.json")
+}
+
+/// Writes down the default to give back (null when none was chosen).
+fn note(previous: Option<&str>) -> Result<()> {
+    let path = note_path();
+    std::fs::create_dir_all(path.parent().context("no folder")?)?;
+    Ok(std::fs::write(path, serde_json::to_vec(&previous)?)?)
+}
+
+/// Gives the PC its default sink back when a host died before it could. For a host's start, before
+/// any stream. A default chosen since then stays.
+pub(super) fn recover() -> Result<()> {
+    let path = note_path();
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(()) };
+    let previous = restorable(serde_json::from_slice(&bytes).unwrap_or_default());
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+    let (metadata, now) = configured(&mainloop, &core)?;
+    if now.is_some() && restorable(now).is_none() {
+        metadata.set_property(pw::core::PW_ID_CORE, CONFIGURED, previous.as_ref().map(|_| JSON), previous.as_deref());
+        roundtrip(&mainloop, &core);
+        tracing::info!("gave the PC its default sound output back after a host that did not stop");
     }
+    Ok(std::fs::remove_file(path)?)
 }
 
 impl Drop for VirtualSink {
@@ -144,8 +208,12 @@ impl Drop for VirtualSink {
         let previous = self.previous.as_deref();
         self.metadata.set_property(pw::core::PW_ID_CORE, CONFIGURED, previous.map(|_| JSON), previous);
         roundtrip(&self.mainloop, &self.core);
-        // SAFETY: loaded in `start` and destroyed only here.
-        unsafe { pw::sys::pw_impl_module_destroy(self.module.as_ptr()) };
+        match self.maker.take() {
+            // SAFETY: loaded in `start` and destroyed only here.
+            Some(Maker::Loopback(module)) => unsafe { pw::sys::pw_impl_module_destroy(module.as_ptr()) },
+            null => drop(null),
+        }
+        let _ = std::fs::remove_file(note_path());
         roundtrip(&self.mainloop, &self.core);
     }
 }

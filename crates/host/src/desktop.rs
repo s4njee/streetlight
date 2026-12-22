@@ -37,6 +37,8 @@ impl Host {
         let kde = Arc::new(Kde::probe(&settings.render_node).map(|kde| kde.configure(&settings))?);
         let config = config(&settings, &kde)?;
         let service = Arc::new(Service::open(config, kde.clone())?);
+        // With the ports ours, no other host of this user is streaming.
+        crate::audio::AudioCapture::recover_default();
         kde.attach(&service);
         tracing::info!(control = service.port(), media = service.media_port(), output = kde.output(), "desktop service ready");
         let opened = restart_settings(&settings);

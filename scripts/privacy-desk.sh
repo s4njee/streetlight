@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The privacy screen (DESK-8) and the PC's way out of it, against `streetlight-host serve`. All of
-# it runs in a hidden KWin of two outputs with a D-Bus of its own, which stand in for the PC and its
-# monitors, so the real ones never go dark and the real session is never locked. The host listens in
-# a private network namespace, beside an installed one. Takes about a minute. Needs kwin_wayland,
-# kscreen-doctor, a GPU, and release builds of the host and the viewer.
+# The privacy screen (DESK-8), its private sound (DESK-9) and the PC's way out of it, against
+# `streetlight-host serve`. All of it runs in a hidden KWin of two outputs with a D-Bus, a PipeWire
+# and a stand-in sound output of its own, so the real monitors never go dark, the real session is
+# never locked and the real sound output never changes. The host listens in a private network
+# namespace, beside an installed one. Takes about a minute. Needs kwin_wayland, kscreen-doctor,
+# PipeWire's tools, WirePlumber, a GPU, and release builds of the host and the viewer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -z ${SL_PRIVACY_STAGE:-} ]]; then
@@ -12,13 +13,40 @@ if [[ -z ${SL_PRIVACY_STAGE:-} ]]; then
     trap 'rm -rf "$N"' EXIT
     mkdir -m700 "$N/run" "$N/config"
     echo "Artifacts: $S"
-    export SL_PRIVACY_STAGE=inside SL_S="$S" SL_PIPEWIRE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$N/run" XDG_CONFIG_HOME="$N/config" QT_QPA_PLATFORM=wayland \
-        KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 PIPEWIRE_RUNTIME_DIR="$SL_PIPEWIRE" \
-        timeout 150 unshare -rn dbus-run-session -- kwin_wayland --virtual --socket sl-privacy --output-count 2 --width 1280 --height 720 \
-        --no-kactivities --exit-with-session "$PWD/scripts/privacy-desk.sh" > "$S/kwin.log" 2>&1 || true
+    export SL_PRIVACY_STAGE=sealed SL_S="$S"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$N/run" PIPEWIRE_RUNTIME_DIR="$N/run" \
+        XDG_CONFIG_HOME="$N/config" XDG_STATE_HOME="$N/state" timeout 150 unshare -rnm "$0" > "$S/kwin.log" 2>&1 || true
     cat "$S/result.log" 2>/dev/null || tail -20 "$S/kwin.log"
     grep -qx PASS "$S/result.log"
+    exit
+fi
+if [[ $SL_PRIVACY_STAGE == sealed ]]; then
+    # A PipeWire without the sound card, as in surround-sink.sh, with a null sink for the PC's output
+    mount -t tmpfs none /dev/snd
+    mkdir -p "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d"
+    cat > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/sealed.conf" <<'CONF'
+wireplumber.profiles = {
+  sealed = {
+    inherits = [ main, mixin.stateless ]
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+  }
+}
+CONF
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+    pipewire > "$SL_S/pipewire.log" 2>&1 & PW=$!
+    trap 'kill $PW $WP 2>/dev/null || true' EXIT
+    WP=
+    for _ in {1..50}; do [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break; sleep .1; done
+    wireplumber -p sealed > "$SL_S/wireplumber.log" 2>&1 & WP=$!
+    pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = pc-speakers
+        media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' > /dev/null
+    for _ in {1..50}; do pw-metadata -n default 0 default.audio.sink 2>/dev/null | grep -q pc-speakers && break; sleep .1; done
+    pw-metadata -n default 0 default.configured.audio.sink '{"name":"pc-speakers"}' Spa:String:JSON > /dev/null
+    env -u DBUS_SESSION_BUS_ADDRESS SL_PRIVACY_STAGE=inside QT_QPA_PLATFORM=wayland KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 \
+        dbus-run-session -- kwin_wayland --virtual --socket sl-privacy --output-count 2 --width 1280 --height 720 \
+        --no-kactivities --exit-with-session "$PWD/scripts/privacy-desk.sh"
     exit
 fi
 
@@ -36,6 +64,9 @@ own() {
 import json, sys
 print(sum(o.get("enabled", True) and "streetlight" not in o["name"] for o in json.load(sys.stdin)["outputs"]))'
 }
+# Where the desktop's sound goes, and the output chosen in the PC's settings
+sound() { pw-metadata -n default 0 default.audio.sink 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p'; }
+chosen() { pw-metadata -n default 0 default.configured.audio.sink 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p'; }
 settle() { local n; for _ in {1..60}; do n=$(own); [[ $n == "$1" ]] && break; sleep .1; done; echo "$n"; }
 host() {
     rm -f "$XDG_RUNTIME_DIR/streetlight/token"
@@ -79,9 +110,11 @@ PY
 viewer blank --privacy blank --seconds 5
 streaming blank
 check "$(settle 0)" 0 "the PC's monitors go dark during the stream"
+check "$(sound)" streetlight-surround "and its speakers go quiet, though the viewer takes no sound"
 finished || true
 check "$(said blank '^stream: 1280x720')" yes "the viewer gets its picture"
 check "$(settle 2)" 2 "they come back when the stream ends"
+check "$(sound)" pc-speakers "and so does the sound"
 
 viewer crash --privacy blank --seconds 20
 streaming crash
@@ -91,6 +124,7 @@ check "$(settle 2)" 2 "they come back when the host is killed"
 kill "$VP" 2>/dev/null || true; finished || true
 host
 check "$(settle 2)" 2 "and are on after it starts again"
+check "$(chosen)" pc-speakers "with the PC's sound output given back"
 
 viewer escape --privacy blank --seconds 20
 streaming escape

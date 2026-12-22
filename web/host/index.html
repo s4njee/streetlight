@@ -112,6 +112,7 @@
       <select id="rc_mode"><option>VBR</option><option>CBR</option><option>QVBR</option></select>
       <label for="adaptive_bitrate">Adapt bitrate to network</label><input id="adaptive_bitrate" type="checkbox" style="justify-self:start">
       <label for="embed_cursor">Draw cursor in video</label><input id="embed_cursor" type="checkbox" style="justify-self:start">
+      <label for="private_audio">Play sound on the viewer only, not at this PC</label><input id="private_audio" type="checkbox" style="justify-self:start">
       <label for="game_keepalive_secs">Keep a game running after its viewer leaves (seconds, 0 to quit at once)</label><input id="game_keepalive_secs" type="number" min="0" max="86400" step="30">
       <span></span><div class="row"><button class="primary">Save</button><span id="savemsg" class="muted"></span></div>
     </form>
@@ -451,6 +452,7 @@ async function loadSettings() {
   settings = await api("/api/settings");
   savedCommands = commands();
   for (const k of ["host_name", "render_node", "max_bitrate_kbps", "rc_mode", "game_keepalive_secs"]) $(k).value = settings[k];
+  $("private_audio").checked = settings.private_audio;
   $("embed_cursor").checked = settings.embed_cursor;
   $("adaptive_bitrate").checked = settings.adaptive_bitrate;
   renderApps();
@@ -475,6 +477,7 @@ $("settings").onsubmit = e => {
   settings.max_bitrate_kbps = +$("max_bitrate_kbps").value;
   settings.rc_mode = $("rc_mode").value;
   settings.game_keepalive_secs = Math.max(0, Math.min(86400, Math.round(+$("game_keepalive_secs").value || 0)));
+  settings.private_audio = $("private_audio").checked;
   settings.embed_cursor = $("embed_cursor").checked;
   settings.adaptive_bitrate = $("adaptive_bitrate").checked;
   saveSettings();
