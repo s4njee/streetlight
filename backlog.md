@@ -273,8 +273,18 @@ first. Currently outside plan-desktop.md.
 **DESK-14 · Phone as trackpad and keyboard (S).** Input-only sessions exist in the shared
 core. Add KDE support and a mobile screen. Useful for a TV PC.
 
-**DESK-15 · Session recording (M).** Save the received video on the viewer, with a visible
-indicator. Off by default.
+**DESK-15 · Session recording (M). Done 2026-12-21.** The Linux, Mac, iPad and Android viewers have
+a Record button (on Linux also Ctrl+Alt+Shift+R and `--record file.mkv`). The shared core saves the
+stream it receives, without re-encoding, into a Matroska file: H.264 (4:4:4 too), HEVC or AV1, with
+the Opus sound in stereo, 5.1 or 7.1. It starts at a keyframe, waits for the next one after a loss,
+and starts a new file when the stream changes size. A file cut off by a crash still plays. While it
+records, a red mark with the time shows over the stream. A KDE host shows a notification naming the
+viewer for as long as it records, the room's viewer list says "recording", and the host page shows it
+too. Files go to Videos on Linux, Movies on the Mac, the app's folder in Files on the iPad, and
+Movies/Streetlight on Android. `scripts/record-desk.sh` checks it live. *Left:* the browser viewer
+doesn't record; nothing stops a viewer that doesn't say it records, as the stream is already on
+its screen; sound is timed by its packets, so it can drift from the picture by up to 150 ms; the
+Mac, iPad and Android viewers are not tried with a host.
 
 ---
 

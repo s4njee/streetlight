@@ -83,6 +83,10 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn source_size(&self, _selected: &[&DisplayInfo]) -> Option<(u32, u32)> { None }
     fn supports_wake_relay(&self) -> bool { false }
     fn supports_curtain(&self) -> bool { false }
+    /// Whether [`Self::recording`] shows the host's user that a viewer records (DESK-15).
+    fn shows_recording(&self) -> bool { false }
+    /// Viewer `viewer` started or stopped saving the stream: say so on the host's desktop.
+    fn recording(&self, _viewer: &str, _on: bool) {}
     fn supports_input_only(&self) -> bool { false }
     fn start_input_only(&self, _epoch: u64, _fingerprint: &str) -> Result<(), String> { Err("input-only sessions are not supported".into()) }
     fn input_only(&self, _epoch: u64, _event: InputEvent) {}
@@ -323,6 +327,8 @@ pub struct Status {
     pub client: Option<String>,
     /// Viewers watching the stream the viewer in control has (DESK-6)
     pub watchers: Vec<String>,
+    /// Viewers saving the stream (DESK-15)
+    pub recording: Vec<String>,
     /// The streaming viewer's certificate fingerprint, as hex.
     pub client_fingerprint: Option<String>,
     pub format: Option<StreamFormat>,
@@ -450,6 +456,8 @@ struct State {
     session: Mutex<Option<Session>>,
     /// Connections that are sent the room as it changes (DESK-6)
     followers: Mutex<BTreeSet<u64>>,
+    /// Connections saving the stream, and their viewers' names (DESK-15)
+    recording: Mutex<BTreeMap<u64, String>>,
     /// A dropped viewer's file transfers, kept for its next stream (DESK-4).
     kept_files: Arc<Mutex<Option<KeptFiles>>>,
     lifecycle: Mutex<()>,
@@ -692,6 +700,7 @@ impl Host for State {
         if virtual_display && self.platform.resizes_displays() { extensions.push(streetlight_proto::control::RESIZE_DISPLAY); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         extensions.push(MULTI_VIEWER);
+        if self.platform.shows_recording() { extensions.push(streetlight_proto::control::RECORDING_NOTICE); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
     }
@@ -884,11 +893,13 @@ impl Host for State {
     }
     fn disconnected(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
+        self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Disconnected);
     }
     fn lost(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
+        self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Lost);
     }
@@ -1001,7 +1012,12 @@ impl Host for State {
     fn follow_viewers(&self, owner: u64) { self.followers.lock().unwrap().insert(owner); }
 
     fn viewer_room(&self, owner: u64) -> ViewerRoom {
-        self.session.lock().unwrap().as_ref().filter(|s| s.video.is_some()).map(|s| Self::room(s, owner)).unwrap_or_default()
+        let recording = self.recording.lock().unwrap().clone();
+        self.session.lock().unwrap().as_ref().filter(|s| s.video.is_some()).map(|s| Self::room(s, owner, &recording)).unwrap_or_default()
+    }
+
+    fn recording(&self, owner: u64, viewer: &str, on: bool) {
+        self.recorded(owner, on.then(|| viewer.to_owned()));
     }
 
     fn viewer_stream(&self, owner: u64) -> Option<StreamInfo> {
@@ -1440,10 +1456,30 @@ impl State {
             .with_clipboard(offered, self.platform.clipboard_available()).with_chat(offered, true).with_files(offered, self.config.files)
     }
 
+    /// Notes whether connection `owner` saves the stream, as `viewer`, and says so on the
+    /// host's desktop and in the room (DESK-15).
+    fn recorded(&self, owner: u64, viewer: Option<String>) {
+        let mut recording = self.recording.lock().unwrap();
+        let before = match &viewer {
+            Some(name) => recording.insert(owner, name.clone()),
+            None => recording.remove(&owner),
+        };
+        drop(recording);
+        match (before, viewer) {
+            (None, Some(name)) => self.platform.recording(&name, true),
+            (Some(name), None) => self.platform.recording(&name, false),
+            _ => return,
+        }
+        self.pairing.notify();
+    }
+
     /// The room as connection `owner` sees it.
-    fn room(s: &Session, owner: u64) -> ViewerRoom {
-        let mut viewers = vec![RoomViewer { id: s.owner, name: s.client.clone(), control: true, you: s.owner == owner }];
-        viewers.extend(s.watchers.iter().map(|w| RoomViewer { id: w.owner, name: w.client.clone(), control: false, you: w.owner == owner }));
+    fn room(s: &Session, owner: u64, recording: &BTreeMap<u64, String>) -> ViewerRoom {
+        let viewer = |id: u64, name: &str, control: bool| RoomViewer {
+            id, name: name.to_owned(), control, you: id == owner, recording: recording.contains_key(&id),
+        };
+        let mut viewers = vec![viewer(s.owner, &s.client, true)];
+        viewers.extend(s.watchers.iter().map(|w| viewer(w.owner, &w.client, false)));
         let asking = if s.owner == owner {
             s.asks.iter().map(|a| ViewerAsk { id: a.owner, name: a.client.clone(), control: a.control }).collect()
         } else { Vec::new() };
@@ -1625,7 +1661,7 @@ impl Service {
         let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
-            session: Mutex::new(None), followers: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
+            session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });
@@ -1685,6 +1721,7 @@ impl Service {
             pending: state.pairing.pending(),
             client: session.as_ref().map(|s| s.client.clone()),
             watchers: session.as_ref().map(|s| s.watchers.iter().map(|w| w.client.clone()).collect()).unwrap_or_default(),
+            recording: state.recording.lock().unwrap().values().cloned().collect(),
             client_fingerprint: session.as_ref().map(|s| s.fingerprint.clone()),
             format: session.as_ref().and_then(|s| s.video.as_ref()).map(|video| {
                 let mut format = video.format.clone();

@@ -21,6 +21,7 @@ targets:
       - path: ../apple/FileJobs.swift
       - path: ../apple/FullChroma.swift
       - path: ../apple/ViewerRoom.swift
+      - path: ../apple/Recording.swift
       - path: ../../web/client/index.html
         buildPhase: resources
     dependencies:
@@ -59,6 +60,9 @@ targets:
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSLocalNetworkUsageDescription: Streetlight finds and connects to desktops on your local network.
         NSBonjourServices: [_streetlight._udp]
+        # Recordings (DESK-15) go in the app's Documents, which the Files app shows.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad

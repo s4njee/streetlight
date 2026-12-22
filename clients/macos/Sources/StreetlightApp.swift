@@ -171,6 +171,11 @@ struct ViewerWindow: View {
                 Button { model.muted.toggle() } label: {
                     Label(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "speaker.slash" : "speaker.wave.2")
                 }.buttonStyle(ChromeButton()).disabled(model.media?.audioWarning != nil)
+                Button { model.toggleRecording() } label: {
+                    Label(model.recording == nil ? "Record" : "Stop recording", systemImage: model.recording == nil ? "record.circle" : "stop.circle")
+                        .labelStyle(.iconOnly)
+                }.buttonStyle(ChromeButton(prominent: model.recording != nil))
+                    .help(model.recording == nil ? "Save the stream in Movies" : "Stop recording")
                 Button { sessionPanel.toggle() } label: { Label("Clipboard, files and chat", systemImage: "text.bubble").labelStyle(.iconOnly) }
                     .buttonStyle(ChromeButton()).help("Clipboard, files and chat")
                     .popover(isPresented: $sessionPanel, arrowEdge: .bottom) { ViewerSessionPanel(model: model) }
@@ -276,6 +281,13 @@ struct ViewerWindow: View {
                          onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil,
                          tile: model.spread.flatMap { spread in spread.tiles.first.map { ($0, spread.screens[0]) } }) { model.focused = $0 }
                 .background(Color.black)
+                .overlay(alignment: .topLeading) { if let recording = model.recording { RecordingMark(status: recording) } }
+                .overlay(alignment: .bottom) {
+                    if model.recording == nil, let note = model.recordingNote {
+                        Text(note).font(.system(size: 12)).padding(8)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6)).padding(12)
+                    }
+                }
                 .overlay(alignment: .top) {
                     // Someone asks the viewer in control: answer here without opening the list.
                     if let room = model.room, room.inControl, !room.asking.isEmpty {

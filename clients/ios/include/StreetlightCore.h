@@ -61,6 +61,15 @@ char *sl_resize_display(const SLClient *c, uint32_t width, uint32_t height, char
  * stream goes on under new keys, configure runs again on a worker thread and sl_session_epoch and
  * sl_stream_size change. */
 bool sl_supports_viewers(const SLClient *c);
+/* Saving the stream on this device (DESK-15): Matroska from the next keyframe, the next file
+ * "name (2).mkv" when the stream changes size; it stops with the stream. Status JSON is
+ * {"seconds", "bytes", "files", "error"}; sl_record_status is NULL when nothing records, and
+ * sl_record_stop returns the last. The host shows that this viewer records when
+ * sl_supports_recording_notice. */
+bool sl_supports_recording_notice(const SLClient *c);
+bool sl_record_start(const SLClient *c, const char *path, char **err);
+char *sl_record_stop(const SLClient *c);
+char *sl_record_status(const SLClient *c);
 char *sl_follow_viewers(const SLClient *c, char **err);
 char *sl_viewers_json(const SLClient *c);
 char *sl_watch(const SLClient *c, const char *request_json, bool full_chroma, sl_configure_cb configure,

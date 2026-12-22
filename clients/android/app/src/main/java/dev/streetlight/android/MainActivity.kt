@@ -42,6 +42,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.viewinterop.AndroidView
@@ -90,6 +91,7 @@ private val Rule = Color(0xFF33383E)
 private val TextPrimary = Color(0xFFE8EAED)
 private val Muted = Color(0xFFB6BBC1)
 private val Amber = Color(0xFFF59E0B)
+private val RecordRed = Color(0xFFC62828)
 private val Colors = darkColorScheme(primary = Amber, background = Canvas, surface = Panel,
     onPrimary = Canvas, onBackground = TextPrimary, onSurface = TextPrimary, onSurfaceVariant = Muted)
 
@@ -204,6 +206,17 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                 else -> "Waiting for a picture…"
                             }, color = Muted)
                         }
+                    }
+                    model.recording?.let { now ->
+                        // While it records, a red mark stays over the picture (DESK-15).
+                        Text(now.mark, color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                                .background(RecordRed, RoundedCornerShape(5.dp)).padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
+                    model.recordingNote?.let { note ->
+                        Text(note, color = Color.White, style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
+                                .background(Color(0xCC000000), RoundedCornerShape(6.dp)).padding(8.dp))
                     }
                     if (fullscreen) {
                         Surface(Modifier.align(Alignment.TopEnd), color = Chrome) {
@@ -453,7 +466,8 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(viewer.name + if (viewer.you) " (you)" else "")
-                        Text(if (viewer.control) "in control" else "watching", color = Muted, style = MaterialTheme.typography.bodySmall)
+                        Text((if (viewer.control) "in control" else "watching") + if (viewer.recording) " · recording" else "",
+                            color = Muted, style = MaterialTheme.typography.bodySmall)
                     }
                     if (room.inControl && !viewer.control) TextButton(onClick = { model.giveControl(viewer) }) { Text("Give control") }
                 }
@@ -505,6 +519,9 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             }
             if (model.apps.isNotEmpty()) {
                 TextButton(onClick = { model.pauseControl(); launcher = true }) { Text("Apps") }
+            }
+            TextButton(onClick = { model.pauseControl(); model.toggleRecording() }) {
+                Text(if (model.recording == null) "Record" else "Stop ●", color = if (model.recording == null) Color.Unspecified else RecordRed)
             }
             if (room != null) {
                 TextButton(onClick = { model.pauseControl(); viewers = true }) {

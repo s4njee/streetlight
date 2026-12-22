@@ -549,6 +549,46 @@ pub unsafe extern "C" fn sl_layout_request(layout_json: *const c_char, request_j
     }
 }
 
+/// Whether the host shows that this viewer records (DESK-15).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_recording_notice(c: *const Client) -> bool {
+    unsafe { &*c }.supports_recording_notice()
+}
+
+/// Saves the stream from its next keyframe into `path`, a Matroska file that must not be there
+/// yet (DESK-15). When the stream changes size, the next file goes on beside it: "name (2).mkv".
+/// It stops with the stream, or with `sl_record_stop`. False with `err` set when it can't start.
+/// # Safety
+/// `c` must remain a live client through this call; `path` valid NUL-terminated bytes; `err` null
+/// or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_record_start(c: *const Client, path: *const c_char, err: *mut *mut c_char) -> bool {
+    match unsafe { &*c }.start_recording(std::path::PathBuf::from(cstr(path))) {
+        Ok(()) => true,
+        Err(e) => { set_err(err, format!("{e:#}")); false }
+    }
+}
+
+/// Finishes the recording and returns how it ended, as {"seconds", "bytes", "files", "error"};
+/// NULL when there was none.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_record_stop(c: *const Client) -> *mut c_char {
+    unsafe { &*c }.stop_recording().map_or(ptr::null_mut(), |done| out_string(serde_json::to_string(&done).expect("serializable status")))
+}
+
+/// The recording as it goes, as `sl_record_stop` gives it; NULL when there is none, as after the
+/// stream ended.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_record_status(c: *const Client) -> *mut c_char {
+    unsafe { &*c }.recording().map_or(ptr::null_mut(), |now| out_string(serde_json::to_string(&now).expect("serializable status")))
+}
+
 /// Whether more than one viewer can see this host's stream (DESK-6).
 /// # Safety
 /// `c` must remain a live client through this call.

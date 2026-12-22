@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
-use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace, Tile};
+use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace, RecordingStatus, Tile};
 use anyhow::Context;
 
 use crate::decode::Picture;
@@ -207,6 +207,11 @@ pub struct StreamView {
     settling: Cell<Option<((u32, u32), std::time::Instant)>>,
     resizing: Cell<bool>,
     client: RefCell<Option<Arc<Client>>>,
+    /// The red mark while the stream is saved, and where the files went after (DESK-15)
+    rec: gtk4::Label,
+    /// The recording as last seen, while one runs
+    recording: RefCell<Option<RecordingStatus>>,
+    rec_timer: RefCell<Option<glib::SourceId>>,
     color: RefCell<gdk::ColorState>,
     pressed: RefCell<HashSet<u32>>,
     input_enabled: Cell<bool>,
@@ -250,6 +255,9 @@ impl StreamView {
             .tooltip_text("Viewer options (Ctrl+Alt+Shift+V)").halign(gtk4::Align::End)
             .valign(gtk4::Align::Start).margin_end(8).margin_top(8).visible(false).build();
         root.add_overlay(&controls);
+        let rec = gtk4::Label::builder().halign(gtk4::Align::Start).valign(gtk4::Align::Start)
+            .margin_start(8).margin_top(8).can_target(false).visible(false).build();
+        root.add_overlay(&rec);
         let v = Rc::new(Self {
             root, offload, pixels, controls, pixel_mode: Cell::new(false),
             pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
@@ -261,6 +269,7 @@ impl StreamView {
             settling: Cell::new(None),
             resizing: Cell::new(false),
             client: RefCell::new(None),
+            rec, recording: RefCell::new(None), rec_timer: RefCell::new(None),
             color: RefCell::new(gdk::ColorState::srgb()),
             pressed: RefCell::new(HashSet::new()),
             input_enabled: Cell::new(true),
@@ -377,6 +386,84 @@ impl StreamView {
 
     pub fn streaming(&self) -> bool {
         self.client.borrow().is_some()
+    }
+
+    /// Whether the stream is being saved (DESK-15).
+    pub fn is_recording(&self) -> bool { self.recording.borrow().is_some() }
+
+    /// Starts saving the stream, or stops.
+    pub fn toggle_recording(self: &Rc<Self>) {
+        if self.is_recording() { self.stop_recording(); return; }
+        if let Err(error) = self.start_recording(None) { self.show_rec(&format!("Can't record: {error:#}"), false, 6); }
+    }
+
+    /// Saves the stream into `path`, or a new file in the Videos folder, with a red mark showing
+    /// how long, until [`Self::stop_recording`] or the stream ends. Returns the file.
+    pub fn start_recording(self: &Rc<Self>, path: Option<std::path::PathBuf>) -> anyhow::Result<std::path::PathBuf> {
+        let client = self.client.borrow().clone().context("there's no stream to record")?;
+        let path = match path { Some(path) => path, None => recording_path(client.host_name())? };
+        client.start_recording(path.clone())?;
+        println!("recording: {}", path.display());
+        *self.recording.borrow_mut() = Some(RecordingStatus::default());
+        self.show_rec("● REC 0:00", true, 0);
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+            let Some(view) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let now = view.client.borrow().as_ref().and_then(|c| c.recording());
+            match now {
+                Some(status) if status.error.is_none() => {
+                    let seconds = status.seconds as u64;
+                    view.show_rec(&format!("● REC {}:{:02}", seconds / 60, seconds % 60), true, 0);
+                    *view.recording.borrow_mut() = Some(status);
+                    glib::ControlFlow::Continue
+                }
+                // Stopped with the stream, or by an error: the files so far are kept.
+                _ => {
+                    view.rec_timer.take();
+                    let last = view.client.borrow().as_ref().and_then(|c| c.stop_recording()).or_else(|| view.recording.take());
+                    view.recording.take();
+                    view.recorded(last);
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+        if let Some(old) = self.rec_timer.replace(Some(timer)) { old.remove(); }
+        Ok(path)
+    }
+
+    /// Stops saving the stream, and says where the files went.
+    pub fn stop_recording(&self) -> Option<RecordingStatus> {
+        if let Some(timer) = self.rec_timer.take() { timer.remove(); }
+        let last = self.recording.take()?;
+        let done = self.client.borrow().as_ref().and_then(|c| c.stop_recording()).unwrap_or(last);
+        self.recorded(Some(done.clone()));
+        Some(done)
+    }
+
+    fn recorded(&self, done: Option<RecordingStatus>) {
+        let Some(done) = done else { self.rec.set_visible(false); return };
+        println!("recorded: {}", serde_json::to_string(&done).unwrap_or_default());
+        let saved = match done.files.as_slice() {
+            [] => "Nothing was recorded: no keyframe came".to_owned(),
+            [one] => format!("Saved {}", one.display()),
+            files => format!("Saved {} files, the first {}", files.len(), files[0].display()),
+        };
+        let text = match &done.error { Some(error) => format!("Recording stopped: {error}. {saved}"), None => saved };
+        self.show_rec(&text, false, 6);
+    }
+
+    /// The mark in the corner: red while recording, or a note for `seconds`.
+    fn show_rec(&self, text: &str, live: bool, seconds: u32) {
+        let text = glib::markup_escape_text(text);
+        let colour = if live { "#c62828" } else { "#202124" };
+        self.rec.set_markup(&format!("<span background=\"{colour}\" foreground=\"white\" weight=\"bold\"> {text} </span>"));
+        self.rec.set_visible(true);
+        if seconds > 0 {
+            let label = self.rec.downgrade();
+            glib::timeout_add_seconds_local_once(seconds, move || {
+                if let Some(label) = label.upgrade() && !label.label().contains("REC") { label.set_visible(false); }
+            });
+        }
     }
 
     /// Main thread: show the newest decoded frame in each of `views`: the stream's window, and with
@@ -542,7 +629,7 @@ impl StreamView {
             "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen (F11)", "Refresh picture",
             "Economy · up to 4 Mbps", "Balanced · up to 10 Mbps", "Sharp · up to 20 Mbps",
             "Send Escape", "Send Alt–Tab", "Send Super–Space", "Clipboard and chat (Ctrl+Alt+Shift+C)",
-            "Return / disconnect",
+            "Record, or stop (Ctrl+Alt+Shift+R)", "Return / disconnect",
         ];
         for (i, label) in options.into_iter().enumerate() {
             let button = gtk4::Button::with_label(label);
@@ -564,6 +651,7 @@ impl StreamView {
                         for &code in codes.iter().rev() { view.send(InputEvent::Key { code, down: false }); }
                     }
                     10 => { view.open_panel(); return; }
+                    11 => view.toggle_recording(),
                     _ => if let Some(cb) = view.on_escape.borrow().as_ref() { cb(); },
                 }
                 if view.streaming() { view.root.grab_focus(); }
@@ -806,6 +894,9 @@ impl StreamView {
             if state.contains(combo) && keyval.to_lower() == gdk::Key::c {
                 v.open_panel(); return glib::Propagation::Stop;
             }
+            if state.contains(combo) && keyval.to_lower() == gdk::Key::r {
+                v.toggle_recording(); return glib::Propagation::Stop;
+            }
             if state.contains(combo) && keyval.to_lower() == gdk::Key::m {
                 v.release_all_keys(); v.toggle_pointer_lock(); return glib::Propagation::Stop;
             }
@@ -952,3 +1043,13 @@ mod tests {
         assert_eq!((r.x, r.y, r.w, r.h), (0.0, 90.0, 960.0, 540.0));
     }
 }
+
+/// A new file for a recording of `host`: "Streetlight <host> <date and time>.mkv" in the Videos
+/// folder, or the home folder (DESK-15).
+pub fn recording_path(host: &str) -> anyhow::Result<std::path::PathBuf> {
+    let folder = glib::user_special_dir(glib::UserDirectory::Videos).filter(|d| d.is_dir()).unwrap_or_else(glib::home_dir);
+    let when = glib::DateTime::now_local().and_then(|t| t.format("%Y-%m-%d %H.%M.%S")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let host: String = host.chars().map(|c| if c == '/' || c.is_control() { '-' } else { c }).collect();
+    Ok(folder.join(format!("Streetlight {host} {when}.mkv")))
+}
+

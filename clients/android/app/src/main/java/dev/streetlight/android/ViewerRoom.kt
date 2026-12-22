@@ -7,8 +7,8 @@ import org.json.JSONObject
  * watching in the order they came. Asks show only to the viewer in control.
  */
 internal data class ViewerRoom(val viewers: List<Viewer>, val asking: List<Ask>, val waiting: Boolean) {
-    /** [you]: this device */
-    data class Viewer(val id: Long, val name: String, val control: Boolean, val you: Boolean)
+    /** [you]: this device; [recording]: it saves the stream (DESK-15) */
+    data class Viewer(val id: Long, val name: String, val control: Boolean, val you: Boolean, val recording: Boolean = false)
     /** [control]: it asks for control; otherwise to watch */
     data class Ask(val id: Long, val name: String, val control: Boolean)
 
@@ -26,7 +26,7 @@ internal data class ViewerRoom(val viewers: List<Viewer>, val asking: List<Ask>,
             val asking = json.optJSONArray("asking")
             return ViewerRoom(
                 (0 until (viewers?.length() ?: 0)).map { viewers!!.getJSONObject(it) }.map {
-                    Viewer(it.getLong("id"), it.getString("name"), it.optBoolean("control"), it.optBoolean("you"))
+                    Viewer(it.getLong("id"), it.getString("name"), it.optBoolean("control"), it.optBoolean("you"), it.optBoolean("recording"))
                 },
                 (0 until (asking?.length() ?: 0)).map { asking!!.getJSONObject(it) }.map {
                     Ask(it.getLong("id"), it.getString("name"), it.optBoolean("control"))

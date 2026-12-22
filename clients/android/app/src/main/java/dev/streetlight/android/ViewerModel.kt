@@ -212,6 +212,12 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private var appSessions = false
     /** Others can watch the desktop, and control moves between viewers (DESK-6). */
     private var multiViewer = false
+    /** The stream being saved on this device, and what the last recording saved (DESK-15) */
+    var recording by mutableStateOf<RecordingStatus?>(null)
+        private set
+    var recordingNote by mutableStateOf<String?>(null)
+        private set
+    private var recordingJob: Job? = null
     /** Who else is in the stream, and who asks */
     var room by mutableStateOf<ViewerRoom?>(null)
         private set
@@ -570,6 +576,64 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun answerViewer(ask: ViewerRoom.Ask, allow: Boolean) { session?.let { peer -> roomAction(peer) { it.answerViewer(ask.id, allow) } } }
     fun giveControl(viewer: ViewerRoom.Viewer) { session?.let { peer -> roomAction(peer) { it.giveControl(viewer.id) } } }
     fun askControl() { session?.let { peer -> roomAction(peer) { it.askControl() } } }
+
+    /** Starts saving the stream, or stops and moves the files to Movies/Streetlight (DESK-15). */
+    fun toggleRecording() {
+        val peer = session ?: return
+        if (phase != Phase.Viewing) return
+        if (recording != null) {
+            val last = recording
+            viewModelScope.launch {
+                val done = try { peer.recordStop() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+                endRecording(done ?: last)
+            }
+            return
+        }
+        val app = getApplication<Application>()
+        val path = File(RecordingStatus.workFolder(app), RecordingStatus.fileName(hostName ?: "desktop")).path
+        viewModelScope.launch {
+            try {
+                peer.recordStart(path)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                recordingNote = failure.message
+                return@launch
+            }
+            if (session !== peer) return@launch
+            recording = RecordingStatus.STARTING
+            val notice = runCatching { peer.recordingNotice() }.getOrDefault(false)
+            recordingNote = if (notice) "Recording. The host shows that this device records." else "Recording."
+            recordingJob = launch {
+                while (recording != null) {
+                    delay(500)
+                    val now = try { peer.recordStatus() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+                    if (recording == null || session !== peer) break
+                    if (now != null && now.error == null) { recording = now; continue }
+                    // Stopped with the stream, or by an error: the files so far stay.
+                    val done = try { peer.recordStop() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+                    endRecording(done ?: now ?: recording)
+                }
+            }
+        }
+    }
+
+    private fun endRecording(done: RecordingStatus?) {
+        val job = recordingJob
+        recordingJob = null
+        val wasRecording = recording != null
+        recording = null
+        if (wasRecording && done != null) {
+            val app = getApplication<Application>()
+            viewModelScope.launch {
+                val note = withContext(Dispatchers.IO) { RecordingStatus.publish(app, done) }
+                recordingNote = note
+                delay(8000)
+                if (recordingNote == note) recordingNote = null
+            }
+        }
+        job?.cancel()
+    }
 
     private fun roomAction(peer: NativeSession, act: suspend (NativeSession) -> ViewerRoom) {
         viewModelScope.launch {
@@ -1045,6 +1109,11 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         lastDiagnostic = snapshot(outcome ?: message?.let { DiagnosticOutcome.from(phase, it) } ?: DiagnosticOutcome.ENDED)
         pauseControl()
         files.streamEnded(keep = false)
+        // Ending the session finishes the recording's file; it moves once the session closed.
+        val unsaved = recording
+        recordingJob?.cancel()
+        recordingJob = null
+        recording = null
         session = null
         observedPeer = null
         surfaceVersion++
@@ -1071,6 +1140,12 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 if (graceful && oldStream != null) peer.stop(oldStream.generation)
             } finally {
                 try { peer.close() } finally {
+                    if (unsaved != null) {
+                        val app = getApplication<Application>()
+                        viewModelScope.launch {
+                            recordingNote = withContext(Dispatchers.IO) { RecordingStatus.publish(app, unsaved) }
+                        }
+                    }
                     hostName = null
                     hostFingerprint = null
                     selectedDisplay = null

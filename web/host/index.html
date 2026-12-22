@@ -332,7 +332,7 @@ async function refresh() {
   $("state").innerHTML = "";
   const dot = document.createElement("span"); dot.className = "dot" + (st.streaming ? " on" : "");
   isSharing = s.sharing !== false;
-  $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
+  $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}${st.recording?.length ? ` · ⏺ ${st.recording.join(", ")} recording` : ""}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
   $("sharing").textContent = isSharing ? "Pause sharing" : "Resume sharing";
   $("disconnect").hidden = !st.streaming;
   const kept = st.kept_game;

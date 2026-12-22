@@ -380,6 +380,21 @@ one processor core** over 30 minutes.
 **What we give up.** There are four display paths to maintain. They behave differently and have to be tested
 separately. An iPad test says nothing about the Pi.
 
+### Recording
+
+A viewer records what it already receives. The core copies each complete frame and sound packet, before decoding,
+to a writer thread that puts them in a Matroska file. Nothing is encoded again, so recording costs almost nothing and
+keeps the host's quality, Sharp text included. The writer turns the host's frames into what Matroska expects: H.264
+and HEVC get their parameter sets moved into the track's header, and AV1 loses its frame separators. Video is timed
+by the host's capture clock, and sound by counting its 5 ms packets.
+
+A file starts at a keyframe, and after a loss the writer waits for the next one rather than save a broken picture. A
+new size or codec starts the next file. Each cluster of frames is written with its size left open and patched when it
+closes, so a file cut off by a crash or a full disk still plays up to that point.
+
+The viewer tells the host it records, and a KDE host shows a desktop notification for as long as it does. This is a
+courtesy, not a lock: the picture is already on the viewer's screen, and a viewer that doesn't say so can't be stopped.
+
 ## Security
 
 ### What is protected

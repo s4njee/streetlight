@@ -487,6 +487,23 @@ struct ViewerChecks {
         print("Sharp text: this Mac decodes H.264 4:4:4, and the stream's layer takes it.")
     }
 
+    /// Saving the stream (DESK-15): the core's status, its file's name, and what it says.
+    private static func recordingChecks() {
+        let json = #"{"seconds":65.4,"bytes":1048576,"files":["/Users/me/Movies/Streetlight desk 2026-12-21 18.30.12.mkv","/Users/me/Movies/Streetlight desk 2026-12-21 18.30.12 (2).mkv"],"error":null}"#
+        let status = try! JSONDecoder().decode(RecordingStatus.self, from: Data(json.utf8))
+        precondition(status.mark == "● REC 1:05", status.mark)
+        precondition(status.saved == "Saved 2 files, the first Streetlight desk 2026-12-21 18.30.12.mkv.", status.saved)
+        let full = RecordingStatus(seconds: 3, bytes: 10, files: ["/a/b.mkv"], error: "No space left on device")
+        precondition(full.saved == "Recording stopped: No space left on device. Saved b.mkv.", full.saved)
+        precondition(RecordingStatus.starting.saved == "Nothing was recorded: no keyframe came.")
+        let date = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 18, minute: 30, second: 12))!
+        precondition(RecordingStatus.fileName(host: "freya/den: PC", at: date) == "Streetlight freya-den- PC 2026-12-21 18.30.12.mkv")
+        let room = #"{"viewers":[{"id":1,"name":"Desk","control":true,"you":false,"recording":true},{"id":2,"name":"Lap","control":false,"you":true}],"asking":[],"waiting":false}"#
+        let decoded = try! JSONDecoder().decode(ViewerRoom.self, from: Data(room.utf8))
+        precondition(decoded.viewers.map(\.recording) == [true, nil], "a host before DESK-15 says nothing")
+        print("Recording checks passed: the core's status, the file's name, and what the viewer says.")
+    }
+
     /// A monitor for each of this Mac's screens (DESK-7): a Retina laptop and a 1080p screen to
     /// its right whose top is higher, in AppKit's coordinates from the laptop's bottom left.
     private static func screenChecks() {
@@ -526,6 +543,7 @@ struct ViewerChecks {
         precondition(drag.0 == 65535 && drag.1 == 65535)
         controllerChecks()
         screenChecks()
+        recordingChecks()
 
         let actual = VideoGeometry.actual(in: bounds, width: 1920, height: 1080,
                                           backingScale: 2, pan: CGPoint(x: 500, y: -450))!

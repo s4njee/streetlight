@@ -81,6 +81,8 @@ struct Args {
     monitors: bool,
     /// For checks without a window: these monitors, and each one's colour as decoded
     layout: Option<core::DisplayLayout>,
+    /// Save the stream into this file from its start (DESK-15)
+    record: Option<std::path::PathBuf>,
     overrides: settings::Overrides,
 }
 
@@ -136,11 +138,12 @@ fn parse() -> Args {
             "--allow-asks" => a.allow_asks = true,
             "--ask-control-at" => a.ask_control_at = it.next().and_then(|s| s.parse().ok()),
             "--monitors" => a.monitors = true,
+            "--record" => a.record = it.next().map(std::path::PathBuf::from),
             "--layout" => a.layout = Some(it.next().as_deref().and_then(parse_layout).unwrap_or_else(|| {
                 eprintln!("--layout expects WxH+X+Y[@scale],… in this computer's desktop coordinates"); std::process::exit(2)
             })),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--monitors | --layout WxH+X+Y[@scale],…]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -301,6 +304,10 @@ fn dump(args: Args) -> Result<()> {
     };
     println!("stream: {}x{}@{} {:?} {:?}", info.width, info.height, info.fps, info.codec, info.color);
     if args.allow_asks && !args.watch { client.follow_viewers()?; }
+    if let Some(path) = &args.record {
+        client.start_recording(path.clone())?;
+        println!("recording: {}", path.display());
+    }
     let mut room = None;
     // Without a window there's no keyboard or mouse, but controllers still go to the host.
     let pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -340,6 +347,7 @@ fn dump(args: Args) -> Result<()> {
         }
     }
     pads.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(done) = client.stop_recording() { println!("recorded: {}", serde_json::to_string(&done)?); }
     client.stop();
     let stats = client.stats();
     if args.decode_only && (stats.frames_decoded == 0 || stats.decode_errors > 0) { bail!("decode check failed: {} frames, {} errors", stats.frames_decoded, stats.decode_errors); }
@@ -433,18 +441,21 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
         monitors::spread(monitors::Setup { window: window.upcast_ref(), view: &view, views: &views, monitors: &list, tiles: &tiles, client: &client,
             size: (sess.info.width, sess.info.height), color: sess.info.color, input: !args.no_input })
     });
+    if let Some(path) = args.record.clone() { view.start_recording(Some(path))?; }
     let sess = Rc::new(RefCell::new(Some(sess)));
     let spread = Rc::new(RefCell::new(spread));
     {
         let (app, client, sess, spread) = (app.clone(), client.clone(), sess.clone(), spread.clone());
+        let weak = Rc::downgrade(&view);
         *view.on_escape.borrow_mut() = Some(Box::new(move || {
+            if let Some(view) = weak.upgrade() { view.stop_recording(); }
             spread.borrow_mut().take();
             sess.borrow_mut().take();
             client.stop();
             app.quit();
         }));
     }
-    let (c, app2) = (client.clone(), app.clone());
+    let (c, app2, timed_view) = (client.clone(), app.clone(), Rc::downgrade(&view));
     let mut seconds = 0u64;
     let duration = args.timed.then_some(args.seconds);
     glib::timeout_add_seconds_local(1, move || {
@@ -452,7 +463,12 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
         if args.report_json { println!("{}", serde_json::to_string(&c.stats()).unwrap()); }
         else { print_stats(&c); }
         if args.latency && seconds.is_multiple_of(5) { println!("LATENCY {}", serde_json::to_string(&c.latency_report()).unwrap()); }
-        if duration.is_some_and(|limit| seconds >= limit) { c.stop(); app2.quit(); return glib::ControlFlow::Break; }
+        if duration.is_some_and(|limit| seconds >= limit) {
+            if let Some(view) = timed_view.upgrade() { view.stop_recording(); }
+            c.stop();
+            app2.quit();
+            return glib::ControlFlow::Break;
+        }
         if let Some(r) = c.stopped_reason() {
             println!("stream ended: {r}");
             app2.quit();

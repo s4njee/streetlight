@@ -630,6 +630,31 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Recording the stream (DESK-15, 2026-12-21)
+
+```bash
+cargo test -p streetlight-client-core record
+cargo test -p streetlight-proto a_recording_notice
+cargo test -p streetlight-host-core --features desktop --test desktop_service a_viewer_that_records
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/record-desk.sh               # a scratch host; mpv scrolls a test picture on its monitor
+```
+
+| Check | Result |
+|---|---|
+| Writer: H.264 and HEVC parameter sets, 4:4:4 read from the SPS, AV1's config; 5.1 and 7.1 sound mapped in Vorbis order; times through the host clock's wrap | Pass |
+| Writer: a Matroska file with clusters at keyframes and cues; a new size starts "name (2).mkv" | Pass |
+| Service: a viewer that records is listed on the host, which is told once; it's cleared when it stops or leaves | Pass |
+| Live, HEVC 1280 × 720 for 10 s: ffprobe reads 10.0 s with Opus stereo, ffmpeg decodes every frame, the viewer counted the same time | Pass |
+| Live, Sharp text: H.264 4:4:4 (yuv444p) for 9.9 s, every frame decodes | Pass |
+| Live, a resize to 1024 × 768 midway: two files, one of each size, every frame of both decodes | Pass |
+| Live, the windowed viewer with `--record` in a hidden KWin: it records from the start, 10.6 s, every frame decodes | Pass |
+| Live: the host logs each start and stop, its status lists the viewer, and asks for a notification for each (seen on a private bus, as D-Bus refuses the test's namespace) | Pass |
+| A resize recorded each frame twice (ffmpeg: "Duplicate POC"), and two frames in one millisecond broke the time order; both found by the script and fixed | Pass |
+| Android: built, its tests built, lint with no new findings | Built |
+| Mac and iPad | Not built: the MacBook was unreachable |
+| The notification on the real desktop, and the Mac, iPad and Android viewers with a host | Not run |
+
 ## A monitor for each of the viewer's screens (DESK-7, 2026-12-21)
 
 ```bash

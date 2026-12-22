@@ -102,6 +102,10 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var inputMode = ViewerInputMode.trackpad
     @Published private(set) var clipboardMessage: String?
     @Published private(set) var clipboardBusy = false
+    /// The stream being saved on this device, and what the last recording saved (DESK-15)
+    @Published private(set) var recording: RecordingStatus?
+    @Published private(set) var recordingNote: String?
+    private var recordingTimer: Timer?
     /// Who else is in the stream, and who asks (DESK-6)
     @Published private(set) var room: ViewerRoom?
     @Published private(set) var roomMessage: String?
@@ -480,6 +484,48 @@ final class ViewerModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Starts saving the stream into this app's folder in Files, or stops (DESK-15).
+    func toggleRecording() {
+        guard phase == .viewing, let peer = current?.peer else { return }
+        if recording != nil {
+            recordingTimer?.invalidate()
+            chatWork.async { [weak self] in
+                let done = peer.stopRecording()
+                DispatchQueue.main.async { self?.finishRecording(done ?? self?.recording) }
+            }
+            return
+        }
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = folder.appendingPathComponent(RecordingStatus.fileName(host: host.isEmpty ? "desktop" : host))
+        do {
+            try peer.startRecording(url)
+            recording = .starting
+            recordingNote = nil
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pollRecording() } }
+            RunLoop.main.add(timer, forMode: .common)
+            recordingTimer = timer
+        } catch { recordingNote = error.localizedDescription }
+    }
+
+    private func pollRecording() {
+        guard recording != nil, let peer = current?.peer else { finishRecording(recording); return }
+        if let now = peer.recordingStatus, now.error == nil { recording = now; return }
+        // Stopped with the stream, or by an error: the files so far stay.
+        finishRecording(peer.stopRecording() ?? recording)
+    }
+
+    private func finishRecording(_ done: RecordingStatus?) {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        if recording != nil, let note = done?.saved {
+            recordingNote = note + " It's in the Files app, under Streetlight."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                if self?.recordingNote?.hasPrefix(note) == true { self?.recordingNote = nil }
+            }
+        }
+        recording = nil
     }
 
     func answer(_ ask: ViewerRoom.Ask, allow: Bool) { roomAction { try $0.answer(ask.id, allow: allow) } }
@@ -1012,6 +1058,7 @@ final class ViewerModel: ObservableObject {
         recovery = nil
         fingerprint = nil
         files.streamEnded(keep: false)
+        finishRecording(recording) // Stopping the stream finishes its file.
         tearDown(graceful: phase == .viewing && message == nil)
         displayTarget = nil
         codec = .h264

@@ -226,6 +226,9 @@ fn panel_features(client: &Client) -> Value {
         "file": crate::files::status(),
         // Who else watches, and who asks (DESK-6)
         "viewers": client.viewers().map(|room| room_json(&room, client)),
+        // Saving the stream, and whether the host is told (DESK-15)
+        "recording": client.recording().is_some(),
+        "recording_notice": client.supports_recording_notice(),
     })
 }
 
@@ -378,6 +381,18 @@ fn handle(msg: Value) {
                 };
                 room.map(|room| room_json(&room, &client)).map_err(err)
             });
+        }
+        // Start or stop saving the stream (DESK-15)
+        "record" => {
+            let Some(view) = UI.with(|u| u.borrow().as_ref().filter(|u| u.session.is_some()).map(|u| u.view.clone())) else {
+                return resolve(id, Err("there's no stream to record".into()));
+            };
+            if view.is_recording() {
+                let done = view.stop_recording();
+                resolve(id, Ok(json!({ "recording": false, "done": done })));
+            } else {
+                resolve(id, view.start_recording(None).map(|path| json!({ "recording": true, "path": path })).map_err(err));
+            }
         }
         "stop" => {
             end_stream(None);

@@ -45,6 +45,9 @@ pub const RESIZE_DISPLAY: u16 = 23;
 /// agrees. A viewer gets `HostMsg::Viewers` and pushed `HostMsg::StreamStarted` only after it
 /// sends `ClientMsg::FollowViewers` or `ClientMsg::Watch`, as older viewers can't read them.
 pub const MULTI_VIEWER: u16 = 24;
+/// A viewer tells the host when it records the stream (`ClientMsg::Recording`), and the host
+/// shows it on its desktop and to the stream's other viewers (DESK-15).
+pub const RECORDING_NOTICE: u16 = 25;
 /// The most viewers watching one stream besides the one in control.
 pub const MAX_WATCHERS: usize = 3;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
@@ -262,6 +265,8 @@ pub enum ClientMsg {
     /// `MULTI_VIEWER`, from the viewer in control: give control to a watcher. Answered with
     /// `HostMsg::Viewers`.
     GiveControl { id: u64 },
+    /// `RECORDING_NOTICE`: this viewer starts or stops saving the stream. Not answered.
+    Recording(bool),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +305,8 @@ pub struct RoomViewer {
     pub control: bool,
     /// This is the viewer the message went to
     pub you: bool,
+    /// It is saving the stream (DESK-15)
+    pub recording: bool,
 }
 
 /// A viewer asking the one in control to watch, or for control.
@@ -893,8 +900,8 @@ mod desktop_tests {
         assert_eq!(encode(&ClientMsg::GiveControl { id: 2 })[4], 28);
         assert_eq!(encode(&HostMsg::AppSession(None))[4], 18);
         let room = ViewerRoom {
-            viewers: vec![RoomViewer { id: 1, name: "Desk".into(), control: true, you: false },
-                RoomViewer { id: 4, name: "iPad".into(), control: false, you: true }],
+            viewers: vec![RoomViewer { id: 1, name: "Desk".into(), control: true, you: false, recording: true },
+                RoomViewer { id: 4, name: "iPad".into(), control: false, you: true, recording: false }],
             asking: vec![ViewerAsk { id: 7, name: "Phone".into(), control: false }],
             waiting: true,
         };
@@ -904,6 +911,14 @@ mod desktop_tests {
         assert_eq!(back, room);
         assert_eq!(back.controller().map(|v| v.id), Some(1));
         assert!(!back.in_control());
+    }
+
+    /// DESK-15's notice comes after every older message, and says nothing back.
+    #[test]
+    fn a_recording_notice_comes_last() {
+        assert_eq!(encode(&ClientMsg::Recording(true))[4], 29);
+        let Ok(ClientMsg::Recording(on)) = decode::<ClientMsg>(&encode(&ClientMsg::Recording(false))[4..]) else { panic!("not a notice") };
+        assert!(!on);
     }
 
     #[test]

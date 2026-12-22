@@ -218,6 +218,8 @@ pub trait Host: Send + Sync + Sized + 'static {
 
     /// DESK-6: send connection `owner` the room as it changes.
     fn follow_viewers(&self, _owner: u64) {}
+    /// DESK-15: connection `owner`, the viewer `viewer`, starts or stops saving the stream.
+    fn recording(&self, _owner: u64, _viewer: &str, _on: bool) {}
     /// The room as connection `owner` sees it.
     fn viewer_room(&self, _owner: u64) -> ViewerRoom { ViewerRoom::default() }
     /// The stream connection `owner` views, under its own keys.
@@ -587,6 +589,10 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             }
             ClientMsg::FollowViewers | ClientMsg::Watch { .. } | ClientMsg::AskControl | ClientMsg::AnswerViewer { .. }
                 | ClientMsg::GiveControl { .. } if !multi_viewer => HostMsg::Error("this host takes one viewer at a time".into()),
+            ClientMsg::Recording(on) => {
+                state.recording(id, &name, on);
+                continue;
+            }
             ClientMsg::FollowViewers => {
                 following = true;
                 state.follow_viewers(id);

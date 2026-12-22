@@ -49,6 +49,8 @@ pub fn hardware_encode_profiles(render_node: &str) -> Result<Vec<VideoProfile>> 
 
 /// One mirrored KDE output.
 pub struct Kde {
+    /// Viewers recording, shown on the desktop (DESK-15)
+    notices: super::notice::Notices,
     output: String,
     /// The output's size in pixels.
     pub size: (u32, u32),
@@ -428,6 +430,7 @@ impl Kde {
             "no GPU render node at {render_node}"
         );
         Ok(Self {
+            notices: Default::default(),
             output,
             size: (size.0 & !1, size.1 & !1),
             render_node: render_node.into(),
@@ -1470,6 +1473,10 @@ impl DesktopPlatform for Kde {
     fn supports_curtain(&self) -> bool {
         self.can_arrange && self.window.is_none()
     }
+
+    fn shows_recording(&self) -> bool { true }
+
+    fn recording(&self, viewer: &str, on: bool) { self.notices.recording(viewer, on); }
 
     fn supports_apps(&self) -> bool {
         self.window.is_none()

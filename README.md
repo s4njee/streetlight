@@ -90,6 +90,7 @@ Streetlight does it the other way round:
 | Sharp text (H.264 4:4:4), from a KDE host‖ | ✅ | ✅ | ✅ | ✅ |
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
 | A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
+| Record the stream, with a red mark; a KDE host shows it§§ | ✅ | ✅ | ✅ | ✅ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
@@ -106,7 +107,10 @@ agrees when one asks for control or gives it away. When it leaves, the stream go
 viewer does this too. Only the Linux viewer is tested live.<br>
 ‡‡ The host makes monitors arranged like the viewer's screens and sends them as one stream, so they share a frame
 rate and bitrate. H.264 takes up to 4096 × 2304 in all, so two screens usually need HEVC. Only the Linux viewer is
-tested live.
+tested live.<br>
+§§ Saved as it arrives, without re-encoding, in a Matroska file: in Videos on Linux, Movies on the Mac, the app's
+folder in Files on the iPad, and Movies/Streetlight on Android. A new file starts when the stream changes size. A KDE
+host shows a notification naming the viewer while it records. Only the Linux viewer is tested live.
 
 A Windows viewer is [planned](backlog-windows.md).
 
@@ -224,6 +228,7 @@ streetlight-client 192.168.1.20 --display all          # every monitor in one pi
 streetlight-client 192.168.1.20 --monitors             # a new monitor for each of your screens, a window on each
 streetlight-client 192.168.1.20 --mirror --windowed    # the host's own monitor, in a window
 streetlight-client 192.168.1.20 --codec auto           # the best codec that both sides support
+streetlight-client 192.168.1.20 --record desk.mkv      # save the stream as it plays
 ```
 
 | Keys | |
@@ -232,6 +237,7 @@ streetlight-client 192.168.1.20 --codec auto           # the best codec that bot
 | **Ctrl+Alt+Shift+M** | Lock the mouse to the stream, for games, or let go of a lock a game took |
 | **Ctrl+Alt+Shift+V** | The stream menu |
 | **Ctrl+Alt+Shift+C** | Clipboard and chat, over the stream |
+| **Ctrl+Alt+Shift+R** | Record the stream into Videos, or stop |
 | **Ctrl+Alt+Shift+Q** | Leave |
 
 The phone, tablet and Mac viewers start **view-only**. Choose **Take control** to use the host.

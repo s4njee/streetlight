@@ -339,6 +339,21 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     static func edit(_ fingerprint: String, name: String, address: String) -> Bool { sl_edit_host(dataDirectory, fingerprint, name, address) }
     static func pin() -> String? { take(sl_random_pin()) }
 
+    /// Whether the host shows that this Mac records (DESK-15).
+    var supportsRecordingNotice: Bool { sl_supports_recording_notice(handle) }
+
+    /// Saves the stream into `url` from its next keyframe (DESK-15).
+    func startRecording(_ url: URL) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        guard sl_record_start(handle, url.path, &err) else { throw ViewerError(Self.take(err) ?? "Could not start recording.") }
+    }
+
+    /// Finishes the recording; nil when there was none.
+    func stopRecording() -> RecordingStatus? { try? Self.decode(RecordingStatus.self, Self.take(sl_record_stop(handle))) }
+
+    /// The recording as it goes; nil when there is none, as after the stream ended.
+    func recordingStatus() -> RecordingStatus? { try? Self.decode(RecordingStatus.self, Self.take(sl_record_status(handle))) }
+
     /// The stream of `layout`'s monitors, as `request` asks, and each one's tile of the frame (DESK-7).
     static func layoutRequest(_ layout: MonitorLayout, _ request: StreamRequest) throws -> (StreamRequest, [ScreenTile]) {
         struct Reply: Decodable {

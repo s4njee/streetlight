@@ -7,6 +7,7 @@
 mod curtain;
 mod held;
 mod kde;
+mod notice;
 pub(crate) mod steam;
 mod window;
 

@@ -243,6 +243,11 @@ protocol ViewerPeer: AnyObject, Sendable {
     func askControl() throws -> ViewerRoom
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom
     func giveControl(to id: UInt64) throws -> ViewerRoom
+    /// DESK-15: save the stream on this device, and whether the host shows it.
+    var supportsRecordingNotice: Bool { get }
+    func startRecording(_ url: URL) throws
+    func stopRecording() -> RecordingStatus?
+    var recordingStatus: RecordingStatus? { get }
     /// The watched stream's epoch and size now: it can go on under new keys without a call.
     func followStream() -> (epoch: UInt64, width: Int, height: Int)?
 }
@@ -256,6 +261,10 @@ extension ViewerPeer {
     func askControl() throws -> ViewerRoom { throw CoreError("This viewer cannot ask for control.") }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { throw CoreError("This viewer cannot answer.") }
     func giveControl(to id: UInt64) throws -> ViewerRoom { throw CoreError("This viewer cannot give control.") }
+    var supportsRecordingNotice: Bool { false }
+    func startRecording(_ url: URL) throws { throw CoreError("This viewer cannot record.") }
+    func stopRecording() -> RecordingStatus? { nil }
+    var recordingStatus: RecordingStatus? { nil }
     func followStream() -> (epoch: UInt64, width: Int, height: Int)? { nil }
     func copyClipboard(epoch: UInt64) throws -> ClipContent? {
         throw CoreError("This viewer cannot copy pictures or formatted text.")
@@ -485,6 +494,17 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
     func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
+    var supportsRecordingNotice: Bool { sl_supports_recording_notice(handle) }
+    func startRecording(_ url: URL) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_record_start(handle, url.path, &error) else { throw CoreError(CoreClient.take(error) ?? "Could not start recording.") }
+    }
+    func stopRecording() -> RecordingStatus? {
+        CoreClient.take(sl_record_stop(handle)).flatMap { try? decodeViewer(RecordingStatus.self, $0) }
+    }
+    var recordingStatus: RecordingStatus? {
+        CoreClient.take(sl_record_status(handle)).flatMap { try? decodeViewer(RecordingStatus.self, $0) }
+    }
     func followStream() -> (epoch: UInt64, width: Int, height: Int)? {
         guard let media else { return nil }
         var width: UInt32 = 0, height: UInt32 = 0

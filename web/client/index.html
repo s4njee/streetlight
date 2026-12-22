@@ -386,7 +386,7 @@ function showViewers(v, run = viewersBox?.run, say = viewersBox?.say) {
     return b;
   };
   const rows = room.viewers.map(x => h("div", { class: "row" },
-    h("span", {}, x.name + (x.you ? " (you)" : "")), h("span", { class: "muted" }, x.control ? "in control" : "watching"),
+    h("span", {}, x.name + (x.you ? " (you)" : "")), h("span", { class: "muted" }, (x.control ? "in control" : "watching") + (x.recording ? " · recording" : "")),
     h("div", { class: "spacer" }),
     mine && !x.control ? act("Give control", "giveControl", { id: x.id }, `${x.name} has control now.`) : null));
   const asks = room.asking.map(a => h("div", { class: "row" },
@@ -501,12 +501,22 @@ sl.on("streamPanel", f => {
     }) }, "Send my clipboard to the host");
     clipboard.push(put);
   }
+  // Saving the stream on this computer (DESK-15)
+  const recordText = on => on ? "Stop recording" : "Record";
+  const record = h("button", { class: "btn", onclick: () => run(record, async () => {
+    const r = await sl.call("record");
+    record.textContent = recordText(r.recording);
+    say(r.recording ? `Recording to ${r.path}.` : r.done?.files?.length ? `Saved ${r.done.files.join(", ")}.` : "Nothing was recorded.");
+  }) }, recordText(f.recording));
+  const recording = [h("h2", {}, "Recording"), h("div", { class: "row" }, record,
+    h("span", { class: "muted" }, f.recording_notice ? "Saved in Videos. The host shows that you record." : "Saved in Videos."))];
   $panel.replaceChildren(
     h("div", { class: "row" }, h("h2", {}, "Clipboard"), h("div", { class: "spacer" }),
       h("button", { class: "btn", onclick: closePanel }, "Close")),
     clipboard.length ? h("div", { class: "row" }, ...clipboard)
       : h("p", { class: "muted" }, "This device can't use the host's clipboard."),
     ...filesPanel(f, run, say),
+    ...(f.recording === undefined ? [] : recording),
     ...(f.chat ? chatPanel(id, say) : [h("h2", {}, "Chat"), h("p", { class: "muted" }, "Chat isn't available for this device on this host.")]),
     status);
   // Below the panel's heading and its Close button

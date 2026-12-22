@@ -55,6 +55,8 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use streetlight_proto::control::CONTROL_PORT;
 mod routes;
+mod record;
+pub use record::RecordingStatus;
 
 /// The most pixels across and down that H.264 hardware commonly encodes and decodes.
 pub const H264_MAX_SIZE: (u32, u32) = (4096, 2304);
@@ -104,6 +106,32 @@ impl MediaSink for Box<dyn MediaSink> {
     fn video_with_context(&mut self, frame: VideoFrame, context: VideoContext) { (**self).video_with_context(frame, context) }
     fn audio(&mut self, opus_packet: &[u8]) { (**self).audio(opus_packet) }
     fn audio_lost(&mut self) { (**self).audio_lost() }
+}
+
+/// The platform's sink inside the media thread, with the frames and sound also saved while
+/// recording (DESK-15).
+struct RecordingSink {
+    inner: Box<dyn MediaSink>,
+    shared: Arc<Shared>,
+    info: StreamInfo,
+}
+
+impl MediaSink for RecordingSink {
+    fn video(&mut self, frame: VideoFrame) { self.video_with_context(frame, VideoContext::default()) }
+    fn video_with_context(&mut self, frame: VideoFrame, context: VideoContext) {
+        if let Some(recording) = self.shared.recording.lock().unwrap().as_mut() {
+            recording.video(&self.info, &frame, &context);
+        }
+        self.inner.video_with_context(frame, context)
+    }
+    fn audio(&mut self, opus_packet: &[u8]) {
+        if let Some(recording) = self.shared.recording.lock().unwrap().as_mut() { recording.audio(opus_packet, now_us()); }
+        self.inner.audio(opus_packet)
+    }
+    fn audio_lost(&mut self) {
+        if let Some(recording) = self.shared.recording.lock().unwrap().as_mut() { recording.audio_lost(); }
+        self.inner.audio_lost()
+    }
 }
 
 pub trait MediaSink: Send + 'static {
@@ -213,6 +241,8 @@ enum Cmd {
     /// `ClientMsg::ResizePlayVideo` or `ResizeDisplay`, answered with the stream as it goes on.
     Resize { msg: ClientMsg, reply: oneshot::Sender<Result<StreamInfo>> },
     StartInputOnly { reply: oneshot::Sender<Result<u64>> },
+    /// `ClientMsg::Recording`: tell the host (DESK-15)
+    Recording(bool),
     /// `ClientMsg::Watch`, answered once the viewer in control does (DESK-6).
     Watch { request: StreamRequest, full_chroma: bool, reply: oneshot::Sender<Result<StreamInfo>> },
     /// A message the host answers with the room (DESK-6).
@@ -261,6 +291,8 @@ struct Shared {
     probes: AtomicU32,
     /// The viewers of the stream, as the host last told it (DESK-6)
     room: Mutex<Option<ViewerRoom>>,
+    /// Saving the stream as it arrives (DESK-15)
+    recording: Mutex<Option<record::Recording>>,
     /// The size of the stream being received; it changes when a watched stream goes on at another
     size: Mutex<(u32, u32)>,
 }
@@ -338,6 +370,8 @@ fn begin_media(host: SocketAddr, forwarded: Option<SocketAddr>, sealed: bool, in
     shared.cursor_epoch.store(epoch, Ordering::Relaxed);
     shared.adopt_early_bitmap(epoch);
     sink.configure(info)?;
+    // A recording goes on into a new file when the stream changes.
+    if let Some(recording) = shared.recording.lock().unwrap().as_mut() { recording.configure(info); }
     *shared.size.lock().unwrap() = (info.width, info.height);
     MediaReceiver::start(address, info, sealed, sink, cmd, shared)
 }
@@ -459,6 +493,7 @@ impl Client {
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
             size: Mutex::new((0, 0)),
+            recording: Mutex::new(None),
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -868,6 +903,40 @@ impl Client {
     }
 
     /// Whether more than one viewer can see this host's stream (DESK-6, `MULTI_VIEWER`).
+    /// The host's name, as it gave it.
+    pub fn host_name(&self) -> &str { &self.host_name }
+
+    /// Whether the host shows that this viewer records the stream (DESK-15).
+    pub fn supports_recording_notice(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::RECORDING_NOTICE))
+    }
+
+    /// Saves the stream from its next keyframe into `path`, a Matroska file that must not be there
+    /// yet, and tells the host. When the stream changes size the next file goes on beside it:
+    /// "name (2).mkv". Stops with the stream, or with [`Self::stop_recording`].
+    pub fn start_recording(&self, path: PathBuf) -> Result<()> {
+        let mut recording = self.shared.recording.lock().unwrap();
+        anyhow::ensure!(recording.is_none(), "already recording");
+        anyhow::ensure!(self.shared.streaming.load(Ordering::Acquire), "there's no stream to record");
+        *recording = Some(record::Recording::start(path)?);
+        drop(recording);
+        if self.supports_recording_notice() { let _ = self.cmd.send(Cmd::Recording(true)); }
+        self.request_idr();
+        Ok(())
+    }
+
+    /// Finishes the recording, if there is one, and says how it ended: its files, length and size.
+    pub fn stop_recording(&self) -> Option<RecordingStatus> {
+        let recording = self.shared.recording.lock().unwrap().take()?;
+        if self.supports_recording_notice() { let _ = self.cmd.send(Cmd::Recording(false)); }
+        Some(recording.finish())
+    }
+
+    /// The recording as it goes, if there is one.
+    pub fn recording(&self) -> Option<RecordingStatus> {
+        self.shared.recording.lock().unwrap().as_ref().map(record::Recording::status)
+    }
+
     pub fn supports_viewers(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::MULTI_VIEWER))
     }
@@ -989,6 +1058,7 @@ impl Client {
     }
 
     pub fn stop(&self) {
+        self.stop_recording();
         self.shared.streaming.store(false, Ordering::Release);
         self.shared.input_only.store(false, Ordering::Release);
         self.stop_media();
@@ -1530,6 +1600,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared
             shared.stats.lock().unwrap().idr_requests += 1;
         },
         Cmd::SetBitrate(kbps) => net::send_msg(tx, &ClientMsg::SetBitrate { kbps }).await?,
+        Cmd::Recording(on) => net::send_msg(tx, &ClientMsg::Recording(on)).await?,
         Cmd::VideoQuality { epoch, kbps, fps, play } => {
             let msg = if play { ClientMsg::SetPlayVideoQuality { epoch, bitrate_kbps: kbps, fps } }
                 else { ClientMsg::SetVideoQuality { epoch, bitrate_kbps: kbps, fps } };
@@ -1651,7 +1722,7 @@ impl MediaReceiver {
         host: SocketAddr,
         info: &StreamInfo,
         sealed: bool,
-        mut sink: Box<dyn MediaSink>,
+        sink: Box<dyn MediaSink>,
         cmd: mpsc::UnboundedSender<Cmd>,
         shared: Arc<Shared>,
     ) -> Result<Self> {
@@ -1669,6 +1740,7 @@ impl MediaReceiver {
         sock.set_read_timeout(Some(Duration::from_millis(1)))?;
         let stop = Arc::new(AtomicBool::new(false));
         let (key, token) = (info.key, info.token);
+        let mut sink = RecordingSink { inner: sink, shared: shared.clone(), info: info.clone() };
         let stop2 = stop.clone();
         let thread = thread::Builder::new()
             .name("sl-media".into())
@@ -1858,7 +1930,7 @@ impl MediaReceiver {
                         win_captures = 0;
                     }
                 }
-                sink
+                sink.inner
             })?;
         Ok(Self {
             stop,
@@ -1929,6 +2001,7 @@ mod media_tests {
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
             size: Mutex::new((0, 0)),
+            recording: Mutex::new(None),
         })
     }
 

@@ -45,6 +45,10 @@ internal object RustBindings {
     external fun askControl(handle: Long): String
     external fun answerViewer(handle: Long, id: Long, allow: Boolean): String
     external fun giveControl(handle: Long, id: Long): String
+    external fun recordStart(handle: Long, path: String): Boolean
+    external fun recordStop(handle: Long): String?
+    external fun recordStatus(handle: Long): String?
+    external fun recordingNotice(handle: Long): Boolean
     external fun close(handle: Long)
     external fun setBitrate(handle: Long, generation: Long, kbps: Int): Boolean
     external fun padFeedback(handle: Long, generation: Long): String
@@ -112,6 +116,13 @@ internal class NativeSession {
     suspend fun answerViewer(id: Long, allow: Boolean): ViewerRoom =
         operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.answerViewer(it, id, allow)) }
     suspend fun giveControl(id: Long): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.giveControl(it, id)) }
+
+    /** Saves the stream into [path] from its next keyframe (DESK-15); the host shows it when [recordingNotice]. */
+    suspend fun recordStart(path: String): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.recordStart(it, path) }
+    suspend fun recordStop(): RecordingStatus? = operation(cancelSessionOnCancellation = false) { RustBindings.recordStop(it)?.let(RecordingStatus::parse) }
+    /** The recording as it goes; null when there is none, as after the stream ended */
+    suspend fun recordStatus(): RecordingStatus? = operation(cancelSessionOnCancellation = false) { RustBindings.recordStatus(it)?.let(RecordingStatus::parse) }
+    suspend fun recordingNotice(): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.recordingNotice(it) }
 
     suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
     suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }

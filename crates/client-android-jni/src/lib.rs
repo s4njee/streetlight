@@ -26,7 +26,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 5;
+const ABI_VERSION: jint = 6;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -585,6 +585,40 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_answerViewer(
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_giveControl(env: JNIEnv, _: JObject, handle: jlong, id: jlong) -> jstring {
     call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(|client| client.give_control(id as u64))?; output(env, value) })
+}
+
+/// Saves the stream into `path` from its next keyframe (DESK-15).
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_recordStart(env: JNIEnv, _: JObject, handle: jlong, path: JString) -> jboolean {
+    call(env, 0, |env| {
+        let path = string(env, &path)?;
+        lookup(handle)?.peer()?.start_recording(path.into())?;
+        Ok(1)
+    })
+}
+
+/// Finishes the recording: its status as JSON, or null when there was none.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_recordStop(env: JNIEnv, _: JObject, handle: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| Ok(match lookup(handle)?.peer()?.stop_recording() {
+        Some(done) => env.new_string(serde_json::to_string(&done)?)?.into_raw(),
+        None => std::ptr::null_mut(),
+    }))
+}
+
+/// The recording as it goes, or null when there is none.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_recordStatus(env: JNIEnv, _: JObject, handle: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| Ok(match lookup(handle)?.peer()?.recording() {
+        Some(now) => env.new_string(serde_json::to_string(&now)?)?.into_raw(),
+        None => std::ptr::null_mut(),
+    }))
+}
+
+/// Whether the host shows that this device records.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_recordingNotice(env: JNIEnv, _: JObject, handle: jlong) -> jboolean {
+    call(env, 0, |_| Ok(u8::from(lookup(handle)?.peer()?.supports_recording_notice())))
 }
 
 #[unsafe(no_mangle)]

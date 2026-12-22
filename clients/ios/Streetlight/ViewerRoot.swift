@@ -302,6 +302,13 @@ struct ViewerRoot: View {
                             // A file or folder dropped here from another app goes to the desktop (DESK-4).
                             .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
+                    if model.phase == .viewing, let recording = model.recording {
+                        RecordingMark(status: recording).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if model.phase == .viewing, let note = model.recordingNote {
+                        Text(note).font(.footnote).padding(10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    }
                     if model.phase == .viewing, let room = model.room, room.inControl, !room.asking.isEmpty {
                         // Someone asks the viewer in control: answer here without opening the list.
                         VStack(alignment: .leading, spacing: 8) {
@@ -365,6 +372,14 @@ struct ViewerRoot: View {
                     .accessibilityIdentifier("audioToggle")
                 }
                 auxiliaryActions
+                Button(model.recording == nil ? "Record" : "Stop recording", systemImage: model.recording == nil ? "record.circle" : "stop.circle") {
+                    model.pauseControl()
+                    model.toggleRecording()
+                }
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+                .foregroundStyle(model.recording == nil ? Color.primary : Color.red)
+                .accessibilityIdentifier("record")
                 if model.room != nil {
                     Button("Viewers", systemImage: (model.room?.viewers.count ?? 0) > 1 ? "person.2.fill" : "person.2") {
                         model.pauseControl()

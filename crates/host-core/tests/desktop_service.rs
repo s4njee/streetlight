@@ -43,6 +43,8 @@ struct Fake {
     /// A size the platform can't give a monitor
     refused_width: std::sync::atomic::AtomicU32,
     resized: Mutex<Vec<(u64, u64, StreamFormat)>>,
+    /// Viewers said to start or stop recording (DESK-15)
+    notices: Mutex<Vec<(String, bool)>>,
 }
 
 impl DesktopPlatform for Fake {
@@ -52,6 +54,8 @@ impl DesktopPlatform for Fake {
         Ok(())
     }
     fn stop(&self, epoch: u64) { self.stopped.lock().unwrap().push(epoch); }
+    fn shows_recording(&self) -> bool { true }
+    fn recording(&self, viewer: &str, on: bool) { self.notices.lock().unwrap().push((viewer.to_owned(), on)); }
     fn stop_lost(&self, epoch: u64) { self.lost.lock().unwrap().push(epoch); }
     fn supports_apps(&self) -> bool { self.has_apps.load(Ordering::Relaxed) }
     fn supports_wake_relay(&self) -> bool {
@@ -1469,6 +1473,39 @@ fn a_transfer_goes_on_through_a_resize() {
     client.disconnect();
 }
 
+/// DESK-15: a viewer that records is shown on the host and to the room until it stops or leaves.
+#[test]
+fn a_viewer_that_records_is_shown_on_the_host_until_it_stops_or_leaves() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |_| {});
+    let folder = tempfile::tempdir().unwrap();
+    let client = connect(service.port(), viewer.path());
+    assert!(client.supports_recording_notice());
+    assert!(client.start_recording(folder.path().join("before.mkv")).is_err(), "nothing to record yet");
+    client.start(small_request(), Count(Default::default())).unwrap();
+    client.follow_viewers().unwrap();
+    client.start_recording(folder.path().join("desk.mkv")).unwrap();
+    assert!(client.start_recording(folder.path().join("again.mkv")).is_err());
+    wait("the host to show it", || fake.notices.lock().unwrap().len() == 1);
+    let name = fake.notices.lock().unwrap()[0].0.clone();
+    assert!(fake.notices.lock().unwrap()[0].1);
+    wait("the room to show it", || client.viewers().is_some_and(|room| room.viewers[0].recording));
+    assert_eq!(service.status().recording, std::slice::from_ref(&name));
+    assert!(client.recording().is_some());
+    let done = client.stop_recording().unwrap();
+    assert!(done.files.is_empty(), "no keyframe came: {done:?}");
+    wait("the host to hear it stopped", || fake.notices.lock().unwrap().len() == 2);
+    assert_eq!(fake.notices.lock().unwrap()[1], (name.clone(), false));
+    wait("the room to show it stopped", || client.viewers().is_some_and(|room| !room.viewers[0].recording));
+    // A viewer that leaves while recording stops being shown as recording.
+    client.start_recording(folder.path().join("desk 2.mkv")).unwrap();
+    wait("the second recording", || fake.notices.lock().unwrap().len() == 3);
+    drop(client);
+    wait("its leaving to end it", || fake.notices.lock().unwrap().len() == 4);
+    assert_eq!(fake.notices.lock().unwrap()[3], (name, false));
+    assert!(service.status().recording.is_empty());
+}
+
 /// DESK-6: a second viewer asks to watch, the viewer in control allows it, both get the one
 /// stream under their own keys, a resize carries the watcher along, control moves when asked and
 /// given, and when the viewer in control leaves the stream goes on for the other.
@@ -1559,6 +1596,7 @@ fn a_second_viewer_watches_asks_for_control_and_keeps_the_stream() {
     assert!(!typed(&a, 33));
     assert!(b.give_control(id_a).unwrap().viewers.iter().any(|v| v.id == id_a && v.control));
     assert_eq!(service.status().client_fingerprint.as_deref(), Some(first.as_str()));
+    wait("the first's control right again", || a.permissions().is_some_and(|p| p.control));
     assert!(typed(&a, 34));
 
     // The viewer in control leaves: the stream goes on for the other, now in control.

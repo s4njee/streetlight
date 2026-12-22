@@ -9,6 +9,8 @@ struct ViewerRoom: Decodable, Equatable {
         let control: Bool
         /// This device
         let you: Bool
+        /// It saves the stream (DESK-15); missing from hosts before it
+        var recording: Bool? = nil
     }
     struct Ask: Decodable, Equatable, Identifiable {
         let id: UInt64
@@ -48,7 +50,7 @@ struct ViewersList: View {
             ForEach(room.viewers) { viewer in
                 HStack(spacing: 8) {
                     Text(viewer.name + (viewer.you ? " (you)" : "")).lineLimit(1)
-                    Text(viewer.control ? "in control" : "watching").foregroundStyle(.secondary)
+                    Text((viewer.control ? "in control" : "watching") + (viewer.recording == true ? " · recording" : "")).foregroundStyle(.secondary)
                     Spacer(minLength: 12)
                     if room.inControl && !viewer.control {
                         Button("Give control") { give(viewer) }.accessibilityIdentifier("give-control-\(viewer.id)")
