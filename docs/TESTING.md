@@ -669,6 +669,17 @@ scripts/surround-sink.sh              # sealed PipeWire and WirePlumber, as for 
 | A stream that isn't private: the PC's sink still plays, and a stereo one makes no sink | Pass |
 | Listening at a real PC | Not run |
 
+## Keeping the PC awake (DESK-10, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host --lib plasma_lists_the_hold -- --ignored   # in a Plasma session
+```
+
+| Check | Result |
+|---|---|
+| Plasma lists both holds, on sleep and on the screen, with Streetlight's reason while they last, and neither after | Pass, on the host PC's own session |
+| A PC left alone past its sleep and lock times during a stream | Not run |
+
 ## Recording the stream (DESK-15, 2026-12-21)
 
 ```bash

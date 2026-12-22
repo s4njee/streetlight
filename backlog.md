@@ -268,8 +268,10 @@ output can't be made, the stream goes on without sound and the PC keeps playing;
 sound goes to the silent output's replacement that PipeWire picks until the host starts again; not yet
 heard on a real PC.
 
-**DESK-10 · Keep the host awake (S).** I found no sleep or screen-lock inhibition. Hold it
-only while streaming.
+**DESK-10 · Keep the host awake (S). Done 2026-12-22.** While a KDE host streams, and while it keeps a
+dropped viewer's monitors (DESK-1), Plasma neither sleeps nor locks nor turns the screens off for want
+of someone at the PC. The battery and brightness applet names Streetlight as the reason. The hold ends with the host, even when it is killed. *Left:* sleep that someone asks for, or
+closing a laptop's lid, still happens; a game kept after its viewer left doesn't hold the PC awake.
 
 **DESK-11 · Type any text (M).** Only key positions are sent, so emoji, autocorrect,
 dictation and some languages don't work from phones. Add a text input message.

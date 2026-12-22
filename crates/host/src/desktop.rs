@@ -4,6 +4,7 @@
 //! input, from xv's Linux backend. The service runs sessions, pairing and permissions as it does
 //! for the Mac host. `streetlight-host serve` runs this; `serve --portal` still runs the older
 //! session code in `server.rs`.
+mod awake;
 mod curtain;
 mod held;
 mod kde;

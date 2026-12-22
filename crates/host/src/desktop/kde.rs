@@ -24,6 +24,7 @@ use streetlight_proto::control::{
 use streetlight_proto::display_layout::{DisplayLayout, MAX_LAYOUT_EDGE, VirtualMonitor};
 use streetlight_proto::video_caps::VideoProfile;
 
+use super::awake::Awake;
 use super::curtain::{self, Curtain};
 use super::window::Window;
 use super::held::Held;
@@ -93,6 +94,8 @@ struct KeptDesk {
     // The curtain gives the PC's monitors back before its own monitors go.
     curtain: Option<Arc<Curtain>>,
     outputs: VirtualMonitors,
+    /// The PC stays awake for the viewer to come back (DESK-10)
+    _awake: Awake,
     generation: u64,
 }
 
@@ -152,6 +155,8 @@ struct Session {
     _placement: Option<Placement>,
     curtain: Option<Arc<Curtain>>,
     virtual_outputs: VirtualMonitors,
+    /// The PC stays awake while this lives (DESK-10)
+    _awake: Awake,
     /// For a desktop stream on monitors of its own: what to keep if its connection drops
     desk: Option<DeskPlace>,
     game: Option<Arc<Mutex<Game>>>,
@@ -496,6 +501,7 @@ impl Kde {
             target: session.target.clone(),
             curtain: session.curtain.take(),
             outputs: std::mem::take(&mut session.virtual_outputs),
+            _awake: Awake::hold(),
             generation,
         };
         let old = self.kept_desk.lock().unwrap().replace(desk);
@@ -947,6 +953,7 @@ impl Kde {
             target,
             curtain,
             virtual_outputs,
+            _awake: Awake::hold(),
             desk: desk_place,
             game,
             game_app,
@@ -1010,6 +1017,7 @@ impl Kde {
             target: session.target.clone(),
             curtain: session.curtain.take(),
             outputs: std::mem::take(&mut session.virtual_outputs),
+            _awake: Awake::hold(),
             generation: 0,
         };
         drop(session);
