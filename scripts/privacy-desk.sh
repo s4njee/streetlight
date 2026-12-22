@@ -104,8 +104,12 @@ url = "http://127.0.0.1:47990/api/"
 status = json.load(urllib.request.urlopen(urllib.request.Request(url + "status", headers=head)))
 device = (status.get("clients") or status.get("devices"))[0]
 urllib.request.urlopen(urllib.request.Request(url + "clients/" + device["fingerprint"], method="PUT", headers=head,
-    data=json.dumps({**device["permissions"], "curtain": True}).encode()))
+    data=json.dumps({**device["permissions"], "curtain": True, "apps": True}).encode()))
 PY
+
+viewer missing --app no-such-app --seconds 2
+finished || true
+check "$(said missing 'not installed')" yes "while unlocked, an app start gets as far as looking for the app"
 
 viewer blank --privacy blank --seconds 5
 streaming blank
@@ -134,6 +138,9 @@ check "$(settle 2)" 2 "the PC's shortcut brings them back"
 check "$(busctl --user call org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver GetActive)" "b true" "with the PC locked"
 finished || true
 check "$(said escape 'ended at the PC')" yes "the viewer is told why its stream ended"
+viewer behind --app no-such-app --seconds 2
+finished || true
+check "$(said behind 'the PC is locked')" yes "no app starts behind the lock (DESK-13)"
 viewer again --privacy blank --seconds 2
 finished || true
 check "$(said again 'someone at the PC ended')" yes "it can't start another at once"

@@ -650,6 +650,7 @@ PipeWire with a null sink for the PC's speakers.
 | The host killed (SIGKILL) during a stream: the monitors come back, and are on after it starts again | Pass |
 | The PC's sound leaves its speakers with the monitors, though the viewer takes no sound; it comes back after the stream, and after a killed host starts again (DESK-9) | Pass |
 | The PC's shortcut, called through KDE's shortcut service: the monitors come back with the PC locked, the viewer is told why, and can't start another at once | Pass |
+| Behind that lock, starting an app is refused because the PC is locked (DESK-13) | Pass |
 | The way out on grabbed keyboards: either side's Ctrl, Alt and Shift, across two keyboards, and only all four keys together | Pass (unit test) |
 | Service: a viewer that asked for the privacy screen gets it with every stream, or no stream; not on one of the PC's monitors | Pass |
 | Mac (`build.sh --checks`), the iPad app and its tests for the simulator, Android with its tests and lint | Built |

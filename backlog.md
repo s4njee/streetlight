@@ -291,7 +291,9 @@ while a stream shows all displays at once; the Linux and Mac viewers send no pen
 
 **DESK-13 · Locked and signed-out computers (XL).** Streaming covers only a signed-in,
 unlocked session. This is the biggest gap for unattended use and needs a security design
-first. Currently outside plan-desktop.md.
+first. Currently outside plan-desktop.md. *Done first (2026-12-22):* while the PC is locked, a KDE host
+starts and quits no apps for viewers, and refuses the clipboard and new files. A game already on screen
+and a file transfer already approved go on. If the host can't tell, it treats the PC as locked.
 
 **DESK-14 · Phone as trackpad and keyboard (S). Done 2026-12-22.** A saved computer has **Trackpad** in
 the Android app, and **Use as trackpad and keyboard** in the iPhone and iPad app (hold the computer, or swipe

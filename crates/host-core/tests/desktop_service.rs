@@ -13,6 +13,7 @@ use streetlight_proto::control::{AppDetails, ChatAction, ChatReply, ClipboardAct
 struct Fake {
     sound_channels: std::sync::atomic::AtomicU8,
     has_apps: AtomicBool,
+    locked: AtomicBool,
     launched: Mutex<Vec<String>>,
     kept: Mutex<Option<String>>,
     started: Mutex<Vec<(u64, StreamFormat)>>,
@@ -50,6 +51,7 @@ struct Fake {
 }
 
 impl DesktopPlatform for Fake {
+    fn locked(&self) -> bool { self.locked.load(Ordering::Relaxed) }
     fn audio_channels(&self) -> u8 { self.sound_channels.load(Ordering::Relaxed).max(2) }
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
         self.started.lock().unwrap().push((epoch, format.clone()));
@@ -408,6 +410,13 @@ fn app_grant_gates_catalog_and_direct_launch() {
     assert_eq!(client.app_artwork("desktop").unwrap(), None);
     let kept = client.app_session().unwrap().unwrap();
     assert_eq!((kept.id.as_str(), kept.name.as_str(), kept.live, kept.keep_seconds), ("steam:123", "Installed Game", false, Some(60)));
+    // Behind the lock screen, no game starts, resumes or quits (DESK-13).
+    fake.locked.store(true, Ordering::Relaxed);
+    let locked = client.start(request.clone(), Count(Arc::default())).unwrap_err();
+    assert!(locked.to_string().contains("the PC is locked"), "{locked}");
+    assert!(client.quit_app("steam:123").unwrap().is_some());
+    assert!(fake.kept.lock().unwrap().is_some() && fake.started.lock().unwrap().is_empty());
+    fake.locked.store(false, Ordering::Relaxed);
     // Resuming asks the platform for the game at the size it was started at.
     let resumed = client.start(request.clone(), Count(Arc::default())).unwrap();
     assert_eq!((resumed.width, resumed.height), (800, 448));
@@ -541,6 +550,11 @@ fn rich_clipboard_preserves_legacy_text_and_checks_session_and_grants() {
     assert!(!client.supports_rich_clipboard());
     let text = "line 1\nGrüße 🌍";
     client.clipboard(ClipboardAction::Write(text.into())).unwrap();
+    assert_eq!(client.clipboard(ClipboardAction::Read).unwrap().as_deref(), Some(text));
+    fake.locked.store(true, Ordering::Relaxed);
+    assert!(client.clipboard(ClipboardAction::Read).is_err(), "nothing is read behind the lock screen");
+    assert!(client.clipboard(ClipboardAction::Write("behind the lock".into())).is_err());
+    fake.locked.store(false, Ordering::Relaxed);
     assert_eq!(client.clipboard(ClipboardAction::Read).unwrap().as_deref(), Some(text));
     assert!(client.clipboard_content_at(old_epoch, ClipboardAction::ReadRich { known: None }).is_err());
     client.stop();
@@ -1332,6 +1346,10 @@ fn dragging_claims_only_the_sessions_current_file_and_uses_normal_download() {
     assert!(viewer.claim_dragged_file_at(epoch).is_err());
     assert!(viewer.claim_dragged_file_at(active).unwrap().is_none());
     *fake.dragged.lock().unwrap() = Some((active, source.clone()));
+    fake.locked.store(true, Ordering::Relaxed);
+    assert!(viewer.claim_dragged_file_at(active).is_err(), "no new file crosses the lock screen");
+    assert!(fake.dragged.lock().unwrap().is_some());
+    fake.locked.store(false, Ordering::Relaxed);
     let offer = viewer.claim_dragged_file_at(active).unwrap().unwrap();
     let steps = AtomicU64::new(0);
     let destination = drop_dir.path().join("sample copy.bin");

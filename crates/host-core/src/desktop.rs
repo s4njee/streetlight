@@ -49,6 +49,9 @@ pub enum SessionEnd {
 /// lock: never call [`Service::halt`] or drop the service from inside a callback. `input` and
 /// `clipboard` run with no service lock held.
 pub trait DesktopPlatform: Send + Sync + 'static {
+    /// The desktop is behind its lock screen, or might be. Viewers then start and quit no apps, and
+    /// reach neither the clipboard nor new files (DESK-13). Asked at each of those.
+    fn locked(&self) -> bool { false }
     /// Begin capturing for `epoch` in `format`. Encoded video goes to [`Service::video`] and
     /// 48 kHz PCM in `format.audio_channels` (when `format.audio`) to [`Service::pcm`],
     /// both with this epoch.
@@ -793,7 +796,7 @@ impl Host for State {
 
     fn quit_app(&self, fingerprint: &str, id: &str) -> Option<streetlight_proto::control::AppSession> {
         if !Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint) { return None; }
-        if self.platform.quit_app(id) { tracing::info!(app = id, "game quit by a viewer"); }
+        if !self.platform.locked() && self.platform.quit_app(id) { tracing::info!(app = id, "game quit by a viewer"); }
         self.app_session(fingerprint)
     }
 
@@ -817,6 +820,7 @@ impl Host for State {
         if let Some(error) = request.action.validation_error() {
             return error;
         }
+        if self.platform.locked() { return ClipboardReply::Denied; }
         // Native adapters may dispatch to a UI thread and recheck the grant there
         // (`sl_host_clipboard_allowed`), so no lock is held across this call.
         let writing = request.action.is_write();
@@ -859,6 +863,10 @@ impl Host for State {
             .filter(|s| !drag || (s.access.control && self.control_enabled.load(Ordering::Acquire)))
             .map(|s| s.files.clone());
         let Some(room) = room else { return transfer::Reply::Failed(FileFailure::Denied); };
+        // A transfer that someone approved before the lock goes on.
+        if matches!(request.action, transfer::Action::ClaimDrag | transfer::Action::Offer(_)) && self.platform.locked() {
+            return transfer::Reply::Failed(FileFailure::Denied);
+        }
         if drag {
             if !self.platform.supports_dragged_file() {
                 return transfer::Reply::Failed(FileFailure::Denied);
@@ -1300,6 +1308,7 @@ impl State {
         ensure!(curtain.is_none() || self.curtain_allowed(fingerprint), "this device is not allowed to use the privacy screen; allow it for the device on the host's page");
         let app = if let Some(id) = req.app.as_deref().filter(|&id| id != "desktop") {
             ensure!(Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint), "this device is not allowed to launch apps");
+            ensure!(!self.platform.locked(), "the PC is locked; unlock it before starting an app");
             Some(self.platform.app_details().into_iter().find(|app| app.id == id)
                 .with_context(|| format!("app {id:?} is not installed or available"))?)
         } else { None };

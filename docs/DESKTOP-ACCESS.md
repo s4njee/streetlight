@@ -20,6 +20,8 @@ The Linux host management page is loopback-only and token protected. It uses the
 
 On the Mac, sharing starts off. Closing **Share this Mac**, choosing **Stop sharing**, or losing the active unlocked desktop shuts down the host. **Open Streetlight at sign-in** is opt-in and does not start sharing. On Linux, the host runs only after someone explicitly starts the process or enables its user service. **Pause sharing** disconnects viewers and rejects capture and pairing while keeping the local management page available. Stop the host process to release its listeners.
 
+**While a KDE PC is locked,** no viewer can start or quit apps, use the clipboard or begin a file transfer, whatever its grants. A viewer still sees the lock screen. A game already on screen and a transfer already approved go on.
+
 ## Privacy screen
 
 A viewer can ask a KDE host to keep the desktop from showing at the PC (DESK-8). The stream gets a monitor of its own, and the PC's monitors turn off until it ends. Choose it in the viewer: **Privacy screen** in the Linux viewer's settings, in the Mac viewer under **Create a KDE virtual display**, or in the picture menu on the iPad and Android; or `--privacy blank` on the Linux command line. First allow **Privacy screen** for that device on the host's page: it is off for every new device. A stream that can't have the privacy screen doesn't start.

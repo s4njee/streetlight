@@ -274,6 +274,19 @@ fn locked() -> bool {
     screen_saver("GetActive").is_ok_and(|reply| reply["data"][0].as_bool() == Some(true))
 }
 
+/// Whether the desktop is behind its lock, or might be: only a session without a lock screen
+/// counts as open when it doesn't answer.
+pub(super) fn behind_lock() -> bool {
+    might_be_locked(&screen_saver("GetActive"))
+}
+
+fn might_be_locked(reply: &Result<Value>) -> bool {
+    match reply {
+        Ok(reply) => reply["data"][0].as_bool() != Some(false),
+        Err(error) => !error.to_string().contains("not provided by any .service files"),
+    }
+}
+
 /// Locks the session, and waits for the lock to show.
 fn lock_session() -> Result<()> {
     screen_saver("Lock")?;
@@ -521,6 +534,16 @@ mod tests {
         chord.key("event2", KeyCode::KEY_ESC, false);
         chord.key("event1", KeyCode::KEY_LEFTALT, false);
         assert!(!chord.key("event1", KeyCode::KEY_ESC, true), "Alt was let go");
+    }
+
+    #[test]
+    fn only_a_session_that_says_so_or_has_no_lock_screen_counts_as_open() {
+        assert!(!might_be_locked(&Ok(serde_json::json!({"type": "b", "data": [false]}))));
+        assert!(might_be_locked(&Ok(serde_json::json!({"type": "b", "data": [true]}))));
+        assert!(might_be_locked(&Ok(serde_json::json!({}))));
+        assert!(might_be_locked(&Err(anyhow::anyhow!("\"busctl\": Call failed: Connection timed out"))));
+        assert!(!might_be_locked(&Err(anyhow::anyhow!(
+            "\"busctl\": Call failed: The name org.freedesktop.ScreenSaver was not provided by any .service files"))));
     }
 
     #[test]

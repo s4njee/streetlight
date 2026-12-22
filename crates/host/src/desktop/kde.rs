@@ -1459,6 +1459,10 @@ fn strip_ansi(line: &str) -> String {
 }
 
 impl DesktopPlatform for Kde {
+    fn locked(&self) -> bool {
+        super::curtain::behind_lock()
+    }
+
     fn supports_input_only(&self) -> bool {
         self.window.is_none()
     }
