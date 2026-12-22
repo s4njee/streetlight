@@ -67,7 +67,7 @@ Streetlight does it the other way round:
 
 | Host | Shares | Needs |
 |---|---|---|
-| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers) and all input. Curtain mode hides the PC's own monitors | An AMD GPU with VA-API |
+| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers) and all input. A privacy screen turns the PC's own monitors off | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 
@@ -91,6 +91,7 @@ Streetlight does it the other way round:
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
 | A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
 | Record the stream, with a red mark; a KDE host shows it§§ | ✅ | ✅ | ✅ | ✅ |
+| Privacy screen: the PC's own monitors off, on a KDE host¶¶ | ✅ | ✅ | ✅ | ✅ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
@@ -110,7 +111,10 @@ rate and bitrate. H.264 takes up to 4096 × 2304 in all, so two screens usually 
 tested live.<br>
 §§ Saved as it arrives, without re-encoding, in a Matroska file: in Videos on Linux, Movies on the Mac, the app's
 folder in Files on the iPad, and Movies/Streetlight on Android. A new file starts when the stream changes size. A KDE
-host shows a notification naming the viewer while it records. Only the Linux viewer is tested live.
+host shows a notification naming the viewer while it records. Only the Linux viewer is tested live.<br>
+¶¶ Allow it for the device on the host's page first. Ctrl+Alt+Shift+Esc at the PC ends it and locks the PC. Blocking the
+PC's keyboard and mouse too needs [a permission](docs/DESKTOP-ACCESS.md#privacy-screen). Only the Linux viewer is tested
+live.
 
 A Windows viewer is [planned](backlog-windows.md).
 
@@ -338,6 +342,7 @@ scripts/gamescope-pointer.sh                            # the pointer the viewer
 scripts/surround-sink.sh                                # the temporary surround sink, on a sealed PipeWire
 scripts/reconnect-desk.sh                               # a stream's monitor and windows kept through a dropout
 scripts/resize-desk.sh                                  # a stream's monitor resized with its windows on it
+scripts/privacy-desk.sh                                 # the privacy screen and its way out, in a hidden KWin
 ```
 
 > [!CAUTION]

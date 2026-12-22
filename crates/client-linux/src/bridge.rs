@@ -531,6 +531,7 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
             }
         }
     }
+    client.set_privacy_screen(settings.privacy.mode());
     view.set_follow_size(spread.is_none() && !watch && app.is_none() && settings.follows_window(&overrides));
     client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();

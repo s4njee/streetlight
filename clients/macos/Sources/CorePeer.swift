@@ -160,6 +160,9 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
         return length > 0 ? Data(buffer[..<length]) : nil
     }
 
+    /// DESK-8, for the next streams; one that can't have it fails to start.
+    func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
+
     func start(_ request: StreamRequest, media: DesktopMedia, target: RemoteDisplayTarget? = nil) throws -> StreamInfo {
         let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         var err: UnsafeMutablePointer<CChar>?

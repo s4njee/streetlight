@@ -881,8 +881,8 @@ impl Host for State {
     }
 
     fn start_curtain(&self, mut req: StreamRequest, target: Option<DisplayTarget>, mode: CurtainMode, owner: u64, client: String, fingerprint: &str, peer: SocketAddr, caps: &ClientCaps, access: Permissions) -> Result<(StreamInfo, Permissions)> {
-        ensure!(self.platform.supports_curtain(), "curtain mode is not supported");
-        ensure!(matches!(target, None | Some(DisplayTarget::Match(_))), "curtain mode needs a virtual display");
+        ensure!(self.platform.supports_curtain(), "this host has no privacy screen");
+        ensure!(matches!(target, None | Some(DisplayTarget::Match(_))), "the privacy screen needs a monitor of the stream's own");
         req.display.virtual_display = true;
         self.start_capture(req, target, Some(mode), owner, client, fingerprint, peer, caps, access)
     }
@@ -1289,7 +1289,7 @@ impl State {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(!self.closed.load(Ordering::Acquire), "sharing is stopped");
         ensure!(!self.paused.load(Ordering::Acquire), "sharing is paused on the host");
-        ensure!(curtain.is_none() || self.curtain_allowed(fingerprint), "this device is not allowed to use curtain mode");
+        ensure!(curtain.is_none() || self.curtain_allowed(fingerprint), "this device is not allowed to use the privacy screen; allow it for the device on the host's page");
         let app = if let Some(id) = req.app.as_deref().filter(|&id| id != "desktop") {
             ensure!(Self::apps_allowed(&self.trust.lock().unwrap(), fingerprint), "this device is not allowed to launch apps");
             Some(self.platform.app_details().into_iter().find(|app| app.id == id)
@@ -1418,7 +1418,7 @@ impl State {
         }
         if curtain.is_some() && !self.curtain_allowed(fingerprint) {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
-            bail!("this device is not allowed to use curtain mode");
+            bail!("this device is not allowed to use the privacy screen; allow it for the device on the host's page");
         }
         if self.closed.load(Ordering::Acquire) {
             self.stop_locked(Some(owner), SessionEnd::Shutdown);

@@ -292,8 +292,19 @@ fn curtain_requires_a_remembered_grant_and_revoking_it_stops_the_curtain() {
     grant(false);
     wait("capture stop", || fake.stopped.lock().unwrap().contains(&epoch));
     let check = connect(port, viewer_dir.path());
-    check.start(request, Count(Arc::default())).unwrap();
+    check.start(request.clone(), Count(Arc::default())).unwrap();
     assert_eq!(fake.started.lock().unwrap().last().unwrap().1.curtain, None);
+
+    // DESK-8: a viewer that asked for the privacy screen gets it with every stream, or no stream.
+    check.stop();
+    check.set_privacy_screen(Some(mode));
+    let refused = check.start(request.clone(), Count(Arc::default())).unwrap_err().to_string();
+    assert!(refused.contains("not allowed"), "{refused}");
+    grant(true);
+    let refused = check.start_display(request.clone(), Some(DisplayTarget::All), Count(Arc::default())).unwrap_err().to_string();
+    assert!(refused.contains("monitor of the stream's own"), "{refused}");
+    check.start(request, Count(Arc::default())).unwrap();
+    assert_eq!(fake.started.lock().unwrap().last().unwrap().1.curtain, Some(mode));
 }
 
 #[test]

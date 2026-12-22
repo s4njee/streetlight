@@ -228,6 +228,11 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     val canChooseOwnMonitor get() = resizableMonitor
     var ownMonitor by mutableStateOf(false)
         private set
+    /** The host's monitors go dark, which needs the desktop on a monitor of its own (DESK-8). */
+    private var privacySupported = false
+    val canChoosePrivacy get() = privacySupported && resizableMonitor
+    var privacy by mutableStateOf(PrivacyScreen.OFF)
+        private set
     /** The picture's room on screen in pixels, and the resize waiting for it to hold */
     private var pictureRoom: Pair<Int, Int>? = null
     private var resizeJob: Job? = null
@@ -369,6 +374,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 appSessions = welcome.optJSONObject("capabilities").hasExtension(21)
                 resizableMonitor = welcome.optJSONObject("capabilities").hasExtension(23)
                 if (!resizableMonitor) ownMonitor = false
+                privacySupported = welcome.optJSONObject("capabilities").hasExtension(PrivacyScreen.CAPABILITY)
+                if (!canChoosePrivacy) privacy = PrivacyScreen.OFF
                 beginView(peer, welcome.optJSONObject("capabilities"))
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -472,6 +479,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         requestedAt = SystemClock.elapsedRealtime()
         var lastFailure: Exception? = null
         val app = wantedApp
+        peer.privacyScreen(privacy)
         for ((index, plan) in plans.withIndex()) {
             if (session !== peer) return
             val result = try {
@@ -705,6 +713,16 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val old = stream ?: return
         if (phase != Phase.Viewing || on == ownMonitor || (on && !canChooseOwnMonitor)) return
         ownMonitor = on
+        if (!on) privacy = PrivacyScreen.OFF
+        restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferred), fallback = false)
+    }
+
+    fun choosePrivacy(mode: PrivacyScreen) {
+        val peer = session ?: return
+        val old = stream ?: return
+        if (phase != Phase.Viewing || mode == privacy || (mode != PrivacyScreen.OFF && !canChoosePrivacy)) return
+        privacy = mode
+        if (mode != PrivacyScreen.OFF) ownMonitor = true
         restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferred), fallback = false)
     }
 

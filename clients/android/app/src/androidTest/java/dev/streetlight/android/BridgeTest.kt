@@ -23,7 +23,7 @@ class BridgeTest {
 
     @Test fun deviceReadiness() {
         val facts = DeviceFacts.read()
-        assertEquals(6, RustBindings.abiVersion())
+        assertEquals(7, RustBindings.abiVersion())
         assertTrue(RustBindings.randomPin().matches(Regex("[0-9]{4}")))
         assertTrue(facts.any { it.first == "Hardware H.264" && it.second != "Could not query" })
         facts.forEach { (name, value) -> println("ANDROID_FACT $name = $value") }

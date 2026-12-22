@@ -20,6 +20,14 @@ The Linux host management page is loopback-only and token protected. It uses the
 
 On the Mac, sharing starts off. Closing **Share this Mac**, choosing **Stop sharing**, or losing the active unlocked desktop shuts down the host. **Open Streetlight at sign-in** is opt-in and does not start sharing. On Linux, the host runs only after someone explicitly starts the process or enables its user service. **Pause sharing** disconnects viewers and rejects capture and pairing while keeping the local management page available. Stop the host process to release its listeners.
 
+## Privacy screen
+
+A viewer can ask a KDE host to keep the desktop from showing at the PC (DESK-8). The stream gets a monitor of its own, and the PC's monitors turn off until it ends. Choose it in the viewer: **Privacy screen** in the Linux viewer's settings, in the Mac viewer under **Create a KDE virtual display**, or in the picture menu on the iPad and Android; or `--privacy blank` on the Linux command line. First allow **Privacy screen** for that device on the host's page: it is off for every new device. A stream that can't have the privacy screen doesn't start.
+
+**The way out, at the PC: Ctrl+Alt+Shift+Esc.** It locks the PC, turns its monitors back on and ends the stream. No viewer can start another privacy screen for a minute, or while the PC stays locked. It works without the viewer, the network or the stream. While only the monitors are off, it is an ordinary KDE shortcut, *Streetlight: End the privacy screen*, which System Settings can change. The monitors also come back when the stream ends, when a dropped viewer's 90 seconds run out, and when the host stops.
+
+**Blocking the PC's keyboard and mouse** is a second choice (`--privacy block`). The host has to read those devices to hold them, and Linux doesn't let an ordinary user do that. To allow it, add yourself to the `input` group with `sudo usermod -aG input "$USER"` and sign in again. Every program you run can then read what is typed on the PC, passwords too, so do this only if you need it. Without it, a viewer that asks for the block is told why it can't have it, and nothing goes dark. The PC's power button is never blocked.
+
 ## Compatibility
 
 The QUIC handshake negotiates `streetlight/4` for capability and permission messages or falls back to `streetlight/3`. The v3 message discriminants and media packets are unchanged. Host capabilities describe codecs, mirroring, virtual displays, inputs, and audio. A separate grant describes what the viewer may actually use for this session. Unknown optional extension numbers are ignored. The desktop connection setup uses available display modes and a common codec when the saved preference cannot work.

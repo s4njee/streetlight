@@ -476,7 +476,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 _ => HostMsg::Error("hardware codec capabilities are unavailable or invalid".into()),
             },
             ClientMsg::StartCurtain(..) if !curtain => HostMsg::Error("curtain mode is not supported".into()),
-            ClientMsg::StartCurtain(..) if guest => HostMsg::Error("guests are not allowed to use curtain mode".into()),
+            ClientMsg::StartCurtain(..) if guest => HostMsg::Error("guests are not allowed to use the privacy screen".into()),
             ClientMsg::ListDisplays if !display_selection => HostMsg::Error("display selection is not supported".into()),
             ClientMsg::ListDisplays => {
                 if !guest && !state.device_permissions(&fingerprint).is_some_and(|p| p.view) {

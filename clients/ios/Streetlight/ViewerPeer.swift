@@ -230,6 +230,9 @@ protocol ViewerPeer: AnyObject, Sendable {
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat
     var resizesDisplay: Bool { get }
+    /// DESK-8, for the next streams; one that can't have it fails to start.
+    var supportsPrivacyScreen: Bool { get }
+    func setPrivacyScreen(_ mode: PrivacyScreen)
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
     func copyClipboard(epoch: UInt64) throws -> ClipContent?
@@ -276,6 +279,8 @@ extension ViewerPeer {
         throw CoreError("This viewer cannot give the desktop a monitor of its own.")
     }
     var resizesDisplay: Bool { false }
+    var supportsPrivacyScreen: Bool { false }
+    func setPrivacyScreen(_ mode: PrivacyScreen) {}
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
         throw CoreError("This viewer cannot resize the host's monitor.")
     }
@@ -449,6 +454,9 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat {
         try start(media, target: nil, quality: quality, app: nil, size: size)
     }
+
+    var supportsPrivacyScreen: Bool { sl_supports_privacy_screen(handle) }
+    func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     /// Whether the host can resize the stream's own monitor.
     var resizesDisplay: Bool { sl_supports_resize_display(handle) }

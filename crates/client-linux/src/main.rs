@@ -138,12 +138,17 @@ fn parse() -> Args {
             "--allow-asks" => a.allow_asks = true,
             "--ask-control-at" => a.ask_control_at = it.next().and_then(|s| s.parse().ok()),
             "--monitors" => a.monitors = true,
+            // The host's own monitors go dark (DESK-8); `block` takes its keyboard and mouse too
+            "--privacy" => a.overrides.privacy = Some(match it.next().as_deref() {
+                Some("off") => settings::Privacy::Off, Some("blank") => settings::Privacy::Blank, Some("block") => settings::Privacy::Block,
+                _ => { eprintln!("--privacy expects blank, block or off"); std::process::exit(2) }
+            }),
             "--record" => a.record = it.next().map(std::path::PathBuf::from),
             "--layout" => a.layout = Some(it.next().as_deref().and_then(parse_layout).unwrap_or_else(|| {
                 eprintln!("--layout expects WxH+X+Y[@scale],… in this computer's desktop coordinates"); std::process::exit(2)
             })),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--privacy blank|block]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -286,7 +291,9 @@ fn display_target(client: &core::Client, req: &core::StreamRequest, display: Opt
 
 fn dump(args: Args) -> Result<()> {
     let client = connect_cli(&resolve_host(args.host)?)?;
-    let mut req = settings::Settings::load().request(args.app, &args.overrides, None);
+    let settings = settings::Settings::load();
+    client.set_privacy_screen(args.overrides.privacy.unwrap_or(settings.privacy).mode());
+    let mut req = settings.request(args.app, &args.overrides, None);
     let decoder = None;
     let tiles = args.layout.as_ref().and_then(core::DisplayLayout::tiles).unwrap_or_default();
     if let Some(layout) = &args.layout {
@@ -418,6 +425,7 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let client = connect_cli(&host)?;
     let mailbox = view::FrameMailbox::new();
     let settings = settings::Settings::load();
+    client.set_privacy_screen(args.overrides.privacy.unwrap_or(settings.privacy).mode());
     view.set_follow_size(!args.monitors && settings.follows_window(&args.overrides));
     let mut req = settings.request(args.app, &args.overrides, native_mode(&window));
     let views: monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));

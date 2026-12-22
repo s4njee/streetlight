@@ -40,7 +40,7 @@ use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD
     RICH_CLIPBOARD_TAG};
 use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
-pub use streetlight_proto::control::{RoomViewer, ViewerAsk, ViewerRoom};
+pub use streetlight_proto::control::{CurtainMode, RoomViewer, ViewerAsk, ViewerRoom};
 pub use streetlight_proto::display_layout::{DisplayLayout, Tile, VirtualMonitor};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
@@ -325,6 +325,13 @@ pub struct Client {
     capabilities: Option<DesktopCapabilities>,
     data_dir: PathBuf,
     media: Arc<Mutex<Option<MediaReceiver>>>,
+    privacy: Mutex<Option<control::CurtainMode>>,
+}
+
+/// A privacy screen as the C and Android calls give it: 0 off, 1 the host's monitors go dark, and
+/// anything else blocks its keyboard and mouse too.
+pub fn privacy_mode(mode: u8) -> Option<control::CurtainMode> {
+    (mode != 0).then_some(control::CurtainMode { local_input: mode == 1 })
 }
 
 /// What the control task needs to restart a watcher's media when the stream it watches goes on
@@ -525,6 +532,7 @@ impl Client {
             capabilities: welcome.capabilities.clone(),
             data_dir: opts.data_dir,
             media,
+            privacy: Mutex::new(None),
         };
         let _ = client.our_fp;
         Ok((client, welcome))
@@ -856,13 +864,25 @@ impl Client {
         self.start_session(req, target, None, sink)
     }
 
+    /// Whether the host can blank its own monitors during a stream (DESK-8).
+    pub fn supports_privacy_screen(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::CURTAIN))
+    }
+
+    /// The privacy screen for this connection's next streams (DESK-8): the host's own monitors go
+    /// dark, and its keyboard and mouse are blocked unless `local_input`. A stream that can't have
+    /// it doesn't start, rather than showing the desktop at the PC.
+    pub fn set_privacy_screen(&self, mode: Option<control::CurtainMode>) {
+        *self.privacy.lock().unwrap() = mode;
+    }
+
     /// Starts a stream with an optional curtain request. The host must advertise and grant it.
     pub fn start_session(&self, req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<control::CurtainMode>, sink: impl MediaSink) -> Result<StreamInfo> {
+        let curtain = curtain.or(*self.privacy.lock().unwrap());
         if curtain.is_some() {
-            anyhow::ensure!(
-                self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::CURTAIN)),
-                "host does not support curtain mode"
-            );
+            anyhow::ensure!(self.supports_privacy_screen(), "this host has no privacy screen; turn it off to connect");
+            anyhow::ensure!(matches!(target, None | Some(DisplayTarget::Match(_))),
+                "the privacy screen needs a monitor of the stream's own, not one of the PC's");
         }
         let requested_444 = req.codec == Codec::H264444;
         anyhow::ensure!(!requested_444 || self.supports_h264_444(), "host does not support H.264 4:4:4");

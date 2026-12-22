@@ -91,7 +91,7 @@ struct KeptDesk {
     place: DeskPlace,
     target: OutputTarget,
     // The curtain gives the PC's monitors back before its own monitors go.
-    curtain: Option<Arc<Mutex<Curtain>>>,
+    curtain: Option<Arc<Curtain>>,
     outputs: VirtualMonitors,
     generation: u64,
 }
@@ -150,7 +150,7 @@ struct Session {
     /// the script putting its windows on the stream's monitor
     app: Option<RunningApp>,
     _placement: Option<Placement>,
-    curtain: Option<Arc<Mutex<Curtain>>>,
+    curtain: Option<Arc<Curtain>>,
     virtual_outputs: VirtualMonitors,
     /// For a desktop stream on monitors of its own: what to keep if its connection drops
     desk: Option<DeskPlace>,
@@ -474,6 +474,9 @@ impl Kde {
         if keep.is_zero() || session.game.is_some() || session.app.is_some() {
             return;
         }
+        if session.curtain.as_ref().is_some_and(|curtain| curtain.released()) {
+            return;
+        }
         let Some(place) = session.desk.take() else { return };
         // The controls thread holds the curtain too: stop it first.
         session.running.store(false, Ordering::Relaxed);
@@ -672,7 +675,7 @@ impl Kde {
                     }],
                 };
                 let (_, _, _, outputs, curtain) = virtual_capture(epoch, &desk, Some(mode), true, 60)?;
-                (outputs, curtain.map(|curtain| Arc::new(Mutex::new(curtain))))
+                (outputs, curtain.map(|curtain| Arc::new(curtain)))
             } else {
                 (VirtualMonitors::default(), None)
             };
@@ -698,7 +701,7 @@ impl Kde {
                 .context("could not create the KDE virtual display capture")?;
             desk_place = Some(DeskPlace { viewer: format.viewer.clone(), layout: layout.clone(), curtain_mode: format.curtain,
                 fps: format.fps, source: source.clone(), size });
-            (source, target, size, outputs, curtain.map(|curtain| Arc::new(Mutex::new(curtain))))
+            (source, target, size, outputs, curtain.map(|curtain| Arc::new(curtain)))
         } else if let Some(window) = &self.window {
             let current =
                 Window::read(&window.uuid)?.context("the shared KWin window is unavailable")?;
@@ -839,11 +842,12 @@ impl Kde {
                             && last_curtain_check.elapsed() >= Duration::from_millis(350)
                         {
                             last_curtain_check = Instant::now();
-                            let result = curtain.lock().unwrap().refresh();
+                            let result = curtain.refresh();
                             if let Err(error) = result {
-                                tracing::warn!(%error, "curtain mode could not be maintained");
+                                tracing::warn!("the privacy screen ended: {error:#}");
+                                let reason = if curtain.released() { curtain::ENDED_AT_PC } else { "the privacy screen failed" };
                                 if service
-                                    .disconnect_viewer_epoch(epoch, b"curtain mode failed")
+                                    .disconnect_viewer_epoch(epoch, reason.as_bytes())
                                 {
                                     break;
                                 }
@@ -956,6 +960,7 @@ impl Kde {
         drop(previous);
         // Monitors kept for a viewer that dropped out: back to it, or gone before new ones come.
         let mut kept = self.kept_desk.lock().unwrap().take()
+            .filter(|desk| !desk.curtain.as_ref().is_some_and(|curtain| curtain.released()))
             .filter(|desk| game.is_none() && (desk.place.fits(format) || desk.place.fits_resized(format)));
         if let Some(desk) = &mut kept && !desk.place.fits(format)
             && let Err(error) = desk.reshape(format)
@@ -1148,7 +1153,7 @@ fn virtual_capture(
     // Without kscreen-doctor, KWin places one monitor where it likes, at the scale it remembers.
     anyhow::ensure!(
         can_arrange || (requested.monitors.len() == 1 && mode.is_none()),
-        "matching a layout of several monitors, or curtain mode, needs kscreen-doctor"
+        "matching a layout of several monitors, or a privacy screen, needs kscreen-doctor"
     );
     let existing = layout::inventory()?;
     let neighbor = existing

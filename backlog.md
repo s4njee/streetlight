@@ -34,7 +34,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Images and HTML on the clipboard | Yes | No | None |
 | Wake-on-LAN, and wake through another host | Yes | No | None |
 | Live frame-rate change, resize without restarting | Yes | Yes | Bitrate only |
-| Curtain mode (privacy screen) | Yes | Yes (from xv) | None |
+| Curtain mode (privacy screen) | Yes | Yes | All, as Privacy screen (DESK-8) |
 | Input-only sessions | Yes | Yes (from xv) | None |
 | Virtual monitors matching the viewer's layout | Yes | Yes (from xv) | None |
 | H.264 4:4:4 for sharp text | Yes | Yes, capped at 4K30 or 1440p60 | All, as Sharp text (DESK-5) |
@@ -249,9 +249,15 @@ monitors of different heights encode the gap beside the shorter one; the Mac is 
 but not tried with a host or more than one screen; the iPad, Android and browser viewers don't
 offer it.
 
-**DESK-8 · Privacy screen (M).** Blank the host's monitors and block its local keyboard
-during a session. The protocol calls this curtain mode. There must be a local way out that
-always works.
+**DESK-8 · Privacy screen (M). Done 2026-12-22.** Every viewer can ask a KDE host to turn the PC's
+own monitors off during a stream, and to block its keyboard and mouse too. The host allows it per
+device. Ctrl+Alt+Shift+Esc at the PC ends it, locks the PC and brings the monitors back, from a
+thread of its own that waits for neither the stream nor KWin. A viewer that asks for it gets it or no
+stream. Killing the host brings the monitors back too. `scripts/privacy-desk.sh` checks it live, in a
+hidden KWin. *Left:* blocking the keyboard needs the user in the `input` group
+([DESKTOP-ACCESS.md](docs/DESKTOP-ACCESS.md#privacy-screen)), so it, and its way out on a grabbed
+keyboard, are not tried on real ones; no real monitor has gone dark yet; the Mac, iPad and Android
+viewers are built but not tried with a host.
 
 **DESK-9 · Private audio (S).** The host captures its normal output, so sound also plays in
 the room. Offer a virtual output for the length of the stream.

@@ -26,7 +26,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 6;
+const ABI_VERSION: jint = 7;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -525,6 +525,21 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_start(
             Some(serde_json::from_str(&string(env, &target)?).context("invalid display target")?)
         };
         output(env, lookup(handle)?.start(request, target)?)
+    })
+}
+
+/// The privacy screen for the next streams (DESK-8): 0 off, 1 blank the host's monitors, 2 block
+/// its keyboard and mouse too.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_privacyScreen(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    mode: jint,
+) {
+    call(env, (), |_| {
+        lookup(handle)?.peer()?.set_privacy_screen(streetlight_client_core::privacy_mode(mode.clamp(0, 2) as u8));
+        Ok(())
     })
 }
 

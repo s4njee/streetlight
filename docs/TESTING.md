@@ -630,6 +630,29 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## Privacy screen (DESK-8, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host --lib curtain
+cargo test -p streetlight-host-core --features desktop --test desktop_service curtain
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/privacy-desk.sh              # about a minute, all in a hidden KWin
+```
+
+`scripts/privacy-desk.sh` runs the host, the viewer and a KWin of two outputs on a D-Bus of their own. The outputs
+stand in for the PC's monitors, so the real ones stayed on and the real session was never locked.
+
+| Check | Result |
+|---|---|
+| A device without the right is refused, and the monitors stay on | Pass |
+| Both monitors go dark during the stream, the viewer gets its picture, and they come back after | Pass |
+| The host killed (SIGKILL) during a stream: the monitors come back, and are on after it starts again | Pass |
+| The PC's shortcut, called through KDE's shortcut service: the monitors come back with the PC locked, the viewer is told why, and can't start another at once | Pass |
+| The way out on grabbed keyboards: either side's Ctrl, Alt and Shift, across two keyboards, and only all four keys together | Pass (unit test) |
+| Service: a viewer that asked for the privacy screen gets it with every stream, or no stream; not on one of the PC's monitors | Pass |
+| Mac (`build.sh --checks`), the iPad app and its tests for the simulator, Android with its tests and lint | Built |
+| Real monitors, a real keyboard grabbed and Ctrl+Alt+Shift+Esc typed on it; the Mac, iPad and Android viewers with a host | Not run |
+
 ## Recording the stream (DESK-15, 2026-12-21)
 
 ```bash

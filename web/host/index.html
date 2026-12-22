@@ -370,7 +370,7 @@ async function refresh() {
     if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
     // Grants beyond permissions, on hosts that have them; controllers also need control.
     const extra = {};
-    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Curtain mode"]]) {
+    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"]]) {
       if (s.grants?.[key]) { grants.push([key, name]); extra[key] = !!c[key]; }
     }
     const current = {...rules, ...extra};

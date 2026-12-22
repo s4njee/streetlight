@@ -350,6 +350,10 @@ struct ViewerWindow: View {
                         }
                     }.font(.system(size: 12))
                     .help("A monitor for each of my screens: the host makes monitors arranged like this Mac's, and each shows full screen on its screen. They share one stream, so they share its frame rate and quality; H.264 takes up to 4096 × 2304 in all, HEVC more.")
+                    Picker("Privacy screen", selection: $model.privacy) {
+                        ForEach(PrivacyScreen.allCases) { Text($0.label).tag($0) }
+                    }.font(.system(size: 12))
+                    .help("Keeps the desktop from showing at the PC. Allow it for this Mac on the host's page first. Ctrl+Alt+Shift+Esc on the PC's keyboard ends it and locks the PC.")
                 }
                 HStack {
                     Text("Port 47800 by default").font(.system(size: 11)).foregroundStyle(Chrome.muted)

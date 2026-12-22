@@ -654,6 +654,13 @@ struct ViewerRoot: View {
                 }
                 .accessibilityIdentifier("ownMonitor")
             }
+            if model.canChoosePrivacy {
+                Picker("Privacy screen (restarts video)", selection: Binding(get: { model.privacy }, set: model.selectPrivacy)) {
+                    ForEach(PrivacyScreen.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("privacyScreen")
+            }
             if model.canChooseHEVC && model.codec != .sharp {
                 Button(model.codec == .h264 ? "Try HEVC (restarts video)" : "Use H.264 (restarts video)") {
                     model.selectCodec(model.codec == .h264 ? .hevc : .h264)

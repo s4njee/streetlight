@@ -24,6 +24,8 @@ final class ViewerModel: ObservableObject {
     @Published var address = ""
     @Published var codec: Codec = .h264
     @Published var virtualDisplay = false
+    /// A KDE host's own monitors go dark (DESK-8), when the desktop has a virtual display.
+    @Published var privacy = PrivacyScreen.off
     @Published var virtualResolution: VirtualResolution = .window
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var hosts: [HostEntry] = []
@@ -363,7 +365,9 @@ final class ViewerModel: ObservableObject {
         let media = DesktopMedia(muted: muted) { [weak peer] in peer?.refreshPicture() }
         self.media = media
         let kbps = quality
+        let privacy = virtualDisplay ? privacy : .off
         work.async { [weak self] in
+            peer.setPrivacyScreen(privacy)
             if let previous { withExtendedLifetime(previous) { peer.stop() } }
             let result = Result {
                 let list = listDisplays ? try peer.displays() : nil

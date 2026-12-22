@@ -146,6 +146,9 @@ final class ViewerModel: ObservableObject {
     private var hasResizableMonitor = false
     @Published private(set) var ownMonitor = false
     var canChooseOwnMonitor: Bool { hasResizableMonitor }
+    /// The host's monitors go dark, which needs the desktop on a monitor of its own (DESK-8).
+    @Published private(set) var privacy = PrivacyScreen.off
+    var canChoosePrivacy: Bool { hasResizableMonitor && current?.peer?.supportsPrivacyScreen == true }
     /// The picture's room on screen in pixels, and the resize waiting for it to hold
     private var screenPixels: CGSize?
     private var resizeJob: DispatchWorkItem?
@@ -331,7 +334,7 @@ final class ViewerModel: ObservableObject {
         hasViewers = welcome.capabilities?.multiViewer == true
         hasAppSessions = welcome.capabilities?.appSessions == true
         hasResizableMonitor = welcome.capabilities?.resizableMonitor == true
-        if !hasResizableMonitor { ownMonitor = false }
+        if !hasResizableMonitor { (ownMonitor, privacy) = (false, .off) }
         hasFiles = welcome.capabilities?.fileExchange == true
         if !hasTouch { inputMode = .trackpad }
         else if !hasKeyboardMouse { inputMode = .directTouch }
@@ -388,6 +391,7 @@ final class ViewerModel: ObservableObject {
         let wanted = requested ?? displayTarget
         let quality = quality
         let wantedApp = wantedApp
+        let privacy = privacy
         let fit = ownMonitor ? screenPixels.flatMap(pictureMode.fit) : nil
         // Back after a dropout: into the same game if the host kept it, never relaunching one.
         let resume = wantedApp == nil && hasAppSessions ? recovery?.app : nil
@@ -398,6 +402,7 @@ final class ViewerModel: ObservableObject {
                 // The previous receiver must leave all native callbacks before
                 // a replacement attaches to this same authenticated transport.
                 if replacing { peer.stop() }
+                peer.setPrivacyScreen(privacy)
                 if let resume, ((try? peer.appSession(quit: nil)) ?? nil)?.resumes(resume) == true { app = resume }
                 if let app {
                     let format = try peer.start(media, app: app, quality: quality)
@@ -446,6 +451,8 @@ final class ViewerModel: ObservableObject {
                         self.scheduleRecovery()
                     } else if !self.fallbackToH264(attempt, media, reason: "\(media.codec.label) rejected the negotiated format.")
                                 && !self.fallbackFromHighMotion(attempt, media, reason: "The higher-motion format was not supported.") {
+                        // Shown with the reason, and off for the next connection
+                        self.privacy = .off
                         self.end(error.localizedDescription)
                     }
                 }
@@ -664,6 +671,14 @@ final class ViewerModel: ObservableObject {
     func selectOwnMonitor(_ on: Bool) {
         guard phase == .viewing, on != ownMonitor, !on || canChooseOwnMonitor, let current else { return }
         ownMonitor = on
+        if !on { privacy = .off }
+        start(current, replacing: true)
+    }
+
+    func selectPrivacy(_ mode: PrivacyScreen) {
+        guard phase == .viewing, mode != privacy, mode == .off || canChoosePrivacy, let current else { return }
+        privacy = mode
+        if mode != .off { ownMonitor = true }
         start(current, replacing: true)
     }
 

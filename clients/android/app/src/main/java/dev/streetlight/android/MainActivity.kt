@@ -576,6 +576,13 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                             onClick = { options = false; model.chooseOwnMonitor(!model.ownMonitor) },
                         )
                     }
+                    if (model.canChoosePrivacy && model.runningApp == null) {
+                        HorizontalDivider(color = Rule)
+                        PrivacyScreen.entries.forEach { mode ->
+                            DropdownMenuItem(text = { Text(mode.label + if (model.privacy == mode) " (selected)" else " (restart)") },
+                                onClick = { options = false; model.choosePrivacy(mode) })
+                        }
+                    }
                     if (model.canChooseHevc && model.canChooseAvc) {
                         HorizontalDivider(color = Rule)
                         listOf(false to "H.264 compatibility", true to "Prefer HEVC").forEach { (hevc, label) ->

@@ -22,6 +22,7 @@ internal object RustBindings {
     external fun randomPin(): String
     external fun pair(handle: Long, pin: String): Boolean
     external fun start(handle: Long, request: String, target: String?): String
+    external fun privacyScreen(handle: Long, mode: Int)
     external fun displays(handle: Long): String
     external fun apps(handle: Long): String
     external fun artwork(handle: Long, id: String): ByteArray?
@@ -77,6 +78,9 @@ internal class NativeSession {
         operation { JSONObject(RustBindings.connect(it, host, name, dataDir.absolutePath, capabilities.toString(), expected)) }
 
     suspend fun pair(pin: String): Boolean = operation { RustBindings.pair(it, pin) }
+
+    /** DESK-8, for the next streams; one that can't have it fails to start. */
+    suspend fun privacyScreen(mode: PrivacyScreen) = operation { RustBindings.privacyScreen(it, mode.ordinal) }
 
     suspend fun start(request: JSONObject, target: String? = null): JSONObject = operation { currentHandle ->
         val info = JSONObject(RustBindings.start(currentHandle, request.toString(), target))

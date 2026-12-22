@@ -22,6 +22,7 @@ targets:
       - path: ../apple/FullChroma.swift
       - path: ../apple/ViewerRoom.swift
       - path: ../apple/Recording.swift
+      - path: ../apple/PrivacyScreen.swift
       - path: ../../web/client/index.html
         buildPhase: resources
     dependencies:

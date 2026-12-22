@@ -549,6 +549,24 @@ pub unsafe extern "C" fn sl_layout_request(layout_json: *const c_char, request_j
     }
 }
 
+/// Whether the host can blank its own monitors during a stream (DESK-8).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_privacy_screen(c: *const Client) -> bool {
+    unsafe { &*c }.supports_privacy_screen()
+}
+
+/// The privacy screen for this connection's next streams (DESK-8): 0 off, 1 the host's monitors
+/// go dark, 2 its keyboard and mouse are blocked too. A stream that can't have it fails to start.
+/// Such a stream needs a monitor of its own: no target, or {"Match": layout}.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_privacy_screen(c: *const Client, mode: u8) {
+    unsafe { &*c }.set_privacy_screen(crate::privacy_mode(mode));
+}
+
 /// Whether the host shows that this viewer records (DESK-15).
 /// # Safety
 /// `c` must remain a live client through this call.

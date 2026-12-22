@@ -16,6 +16,24 @@ pub struct Settings {
     pub fec_percent: u16,
     pub pace_mbps: u32,
     pub virtual_display: bool,
+    pub privacy: Privacy,
+}
+
+/// The privacy screen (DESK-8): the host's own monitors go dark during a stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Privacy {
+    #[default]
+    Off,
+    Blank,
+    /// The host's keyboard and mouse are blocked too
+    Block,
+}
+
+impl Privacy {
+    pub fn mode(self) -> Option<streetlight_client_core::CurtainMode> {
+        (self != Self::Off).then_some(streetlight_client_core::CurtainMode { local_input: self == Self::Blank })
+    }
 }
 
 impl Default for Settings {
@@ -29,6 +47,7 @@ impl Default for Settings {
             fec_percent: 20,
             pace_mbps: 0,
             virtual_display: true,
+            privacy: Privacy::Off,
         }
     }
 }
@@ -41,6 +60,7 @@ pub struct Overrides {
     pub codec: Option<Codec>,
     pub hdr: Option<bool>,
     pub virtual_display: Option<bool>,
+    pub privacy: Option<Privacy>,
 }
 
 impl Settings {

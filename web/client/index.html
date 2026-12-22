@@ -644,6 +644,9 @@ async function showSettings() {
         // Sharp text (DESK-5): full colour detail for text, encoded and decoded on the CPU, so the host
         // limits it to 1440p at 60 or 4K at 30. A host without it streams plain H.264.
         ...(s.sharp_supported ? [["H264444", "Sharp text (H.264 4:4:4, up to 1440p60 or 4K30)"]] : [])]),
+      // DESK-8: only on a stream with a monitor of its own; a host that can't do it refuses the stream
+      ...("privacy" in s ? [h("label", { for: "privacy" }, "Privacy screen (KDE hosts)"),
+        sel("privacy", [["off", "Off"], ["blank", "Turn the PC's own monitors off"], ["block", "Also block the PC's keyboard and mouse"]])] : []),
       ...("hdr" in s ? [h("label", { for:"hdr" }, "HDR10 (requires host metadata and supported capture/display)"),
         h("input", {id:"hdr",type:"checkbox",checked:!!s.hdr,disabled:s.hdr_supported===false,onchange:e=>s.hdr=e.target.checked})] : []),
       h("label", { for: "fec_percent" }, "Error correction"),

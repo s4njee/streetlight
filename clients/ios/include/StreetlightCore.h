@@ -67,6 +67,12 @@ bool sl_supports_viewers(const SLClient *c);
  * sl_record_stop returns the last. The host shows that this viewer records when
  * sl_supports_recording_notice. */
 bool sl_supports_recording_notice(const SLClient *c);
+
+/* The privacy screen (DESK-8), for this connection's next streams: 0 off, 1 the host's own
+ * monitors go dark, 2 its keyboard and mouse are blocked too. A stream that can't have it fails
+ * to start; it needs a monitor of its own (no target, or {"Match": layout}). */
+bool sl_supports_privacy_screen(const SLClient *c);
+void sl_set_privacy_screen(const SLClient *c, uint8_t mode);
 bool sl_record_start(const SLClient *c, const char *path, char **err);
 char *sl_record_stop(const SLClient *c);
 char *sl_record_status(const SLClient *c);
