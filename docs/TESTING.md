@@ -652,7 +652,8 @@ scripts/record-desk.sh               # a scratch host; mpv scrolls a test pictur
 | Live: the host logs each start and stop, its status lists the viewer, and asks for a notification for each (seen on a private bus, as D-Bus refuses the test's namespace) | Pass |
 | A resize recorded each frame twice (ffmpeg: "Duplicate POC"), and two frames in one millisecond broke the time order; both found by the script and fixed | Pass |
 | Android: built, its tests built, lint with no new findings | Built |
-| Mac and iPad | Not built: the MacBook was unreachable |
+| Mac (`build.sh --checks`): built; the core's status, the red mark's time, the file's name, what it says it saved, and a room from a host without the notice | Pass |
+| iPad: the app and its tests built for the simulator; the built app has the two settings that show its folder in Files | Built |
 | The notification on the real desktop, and the Mac, iPad and Android viewers with a host | Not run |
 
 ## A monitor for each of the viewer's screens (DESK-7, 2026-12-21)
