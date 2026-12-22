@@ -123,12 +123,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewer.pad.resume(viewer.dataDir)
+    }
+
     override fun onStop() {
         viewer.windowFocusChanged(false)
         super.onStop()
         if (!isChangingConfigurations) {
             viewer.stopDiscovery()
             if (viewer.phase != ViewerModel.Phase.Idle) viewer.disconnect()
+            viewer.pad.pause()
         }
     }
 
@@ -164,6 +170,13 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             controlsRevealed = false
             setFullscreen(false)
         }
+    }
+    if (model.pad.host != null) {
+        BackHandler { model.pad.close() }
+        Scaffold(containerColor = Canvas) { insets ->
+            RemotePadScreen(model.pad, Modifier.fillMaxSize().padding(insets)) { model.pad.retry(model.dataDir) }
+        }
+        return
     }
     BackHandler(enabled = diagnostics || phase != ViewerModel.Phase.Idle) {
         when {
@@ -354,6 +367,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                     Text(host.route, color = Muted, style = MaterialTheme.typography.bodySmall)
                     Row {
                         TextButton(onClick = { model.connect(host) }) { Text("Connect") }
+                        TextButton(onClick = { model.openPad(host) }) { Text("Trackpad") }
                         TextButton(onClick = { editing = host }) { Text("Edit") }
                         TextButton(onClick = { forgetting = host }) { Text("Forget") }
                     }

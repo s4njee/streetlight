@@ -38,6 +38,9 @@ char *sl_start_configured(const SLClient *c, const char *request_json, sl_config
 void sl_cancel(const SLClient *c);
 void sl_disable_input(const SLClient *c);
 bool sl_enable_input(const SLClient *c);
+/* Input with no picture (DESK-14), to a paired host with extension 17: sl_enable_input then lets
+ * input through, sl_stopped_reason says when the host ends it, and sl_stop ends it. */
+bool sl_start_input_only(const SLClient *c, char **err);
 void sl_stop(const SLClient *c);
 char *sl_displays_json(const SLClient *c, char **err);
 char *sl_start_display_configured(const SLClient *c, const char *request_json, const char *target_json,

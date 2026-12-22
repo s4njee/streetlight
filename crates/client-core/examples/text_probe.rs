@@ -1,7 +1,7 @@
 //! A viewer that types text into whatever has the focus on the host (DESK-11):
-//!   text_probe ADDRESS SCRATCH_DIR TEXT...
+//!   text_probe ADDRESS SCRATCH_DIR [--no-picture] TEXT...
 //! Each TEXT replaces the one before, as a keyboard's corrections do; one that ends in Enter is
-//! kept. `\n` stands for Enter. Pairs on first use: it prints `Pairing PIN: NNNN` and waits for the host.
+//! kept. --no-picture types without a stream, as a phone's trackpad screen does (DESK-14). `\n` stands for Enter. Pairs on first use: it prints `Pairing PIN: NNNN` and waits for the host.
 use std::{io::Write, path::PathBuf, thread::sleep, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,7 @@ impl MediaSink for Discard {
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let host = args.next().context("usage: text_probe ADDRESS SCRATCH_DIR TEXT...")?;
     let directory = PathBuf::from(args.next().context("scratch directory required")?);
     let (client, welcome) = Client::connect(ConnectOptions { host, client_name: "Text probe".into(), data_dir: directory,
@@ -29,9 +29,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(client.supports_text(), "the host types no text");
+    if args.next_if(|arg| arg == "--no-picture").is_some() { client.start_input_only()?; } else {
     client.start(StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 60, scale: 1.0, virtual_display: false },
         codec: Codec::Hevc, color: ColorSpace::Sdr709, bitrate_kbps: 8000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200,
         app: None }, Discard)?;
+    }
     ensure!(client.arm_viewer_input(), "the host gave no control");
     let mut old = String::new();
     for text in args.map(|text| text.replace("\\n", "\n")) {

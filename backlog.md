@@ -35,7 +35,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Wake-on-LAN, and wake through another host | Yes | No | None |
 | Live frame-rate change, resize without restarting | Yes | Yes | Bitrate only |
 | Curtain mode (privacy screen) | Yes | Yes | All, as Privacy screen (DESK-8) |
-| Input-only sessions | Yes | Yes (from xv) | None |
+| Input-only sessions | Yes | Yes (from xv) | Android, iPhone and iPad, as a trackpad (DESK-14) |
 | Virtual monitors matching the viewer's layout | Yes | Yes (from xv) | None |
 | H.264 4:4:4 for sharp text | Yes | Yes, capped at 4K30 or 1440p60 | All, as Sharp text (DESK-5) |
 | HDR10 | Yes | Guarded; capture blocked | None verified |
@@ -293,8 +293,12 @@ while a stream shows all displays at once; the Linux and Mac viewers send no pen
 unlocked session. This is the biggest gap for unattended use and needs a security design
 first. Currently outside plan-desktop.md.
 
-**DESK-14 · Phone as trackpad and keyboard (S).** Input-only sessions exist in the shared
-core. Add KDE support and a mobile screen. Useful for a TV PC.
+**DESK-14 · Phone as trackpad and keyboard (S). Done 2026-12-22.** A saved computer has **Trackpad** in
+the Android app, and **Use as trackpad and keyboard** in the iPhone and iPad app (hold the computer, or swipe
+right on it). It opens a trackpad with a keyboard, arrows, modifiers and media keys, and no picture or sound. The
+device needs the control permission, and is told the PC is busy while another viewer uses it. Leaving
+the app disconnects, and coming back connects again. *Left:* moving a real PC's pointer from a phone is not
+tried; there are no controllers on this screen; a PC that sleeps can't be woken from it (REACH).
 
 **DESK-15 · Session recording (M). Done 2026-12-21.** The Linux, Mac, iPad and Android viewers have
 a Record button (on Linux also Ctrl+Alt+Shift+R and `--record file.mkv`). The shared core saves the

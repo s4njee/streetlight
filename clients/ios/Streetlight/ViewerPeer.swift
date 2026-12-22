@@ -32,6 +32,8 @@ struct ViewerCapabilities: Decodable {
     /// H.264 4:4:4 from the host's CPU, for Sharp text (DESK-5)
     var fullChroma: Bool { extensions.contains(8) }
     var fileExchange: Bool { extensions.contains(4) }
+    /// Input with no picture (DESK-14)
+    var inputOnly: Bool { extensions.contains(17) }
     /// More than one viewer: others can ask to watch, and control moves between them (DESK-6).
     var multiViewer: Bool { extensions.contains(24) }
 
@@ -73,6 +75,8 @@ enum ViewerCodec: String, Sendable {
 enum ViewerInputEvent: Equatable {
     case key(UInt16, Bool)
     case position(UInt16, UInt16)
+    /// Relative, for the trackpad screen (DESK-14)
+    case move(Int32, Int32)
     case button(UInt8, Bool)
     case scroll(Int32, Int32)
     case touch(UInt8, ViewerTouchPhase, UInt16, UInt16)
@@ -255,6 +259,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     var supportsText: Bool { get }
     /// The host takes a pen as a drawing tablet (DESK-12).
     var supportsPen: Bool { get }
+    /// Input with no picture (DESK-14): `armInput` lets it through.
+    func startTrackpad() throws
     func setPrivacyScreen(_ mode: PrivacyScreen)
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
@@ -305,6 +311,7 @@ extension ViewerPeer {
     var supportsPrivacyScreen: Bool { false }
     var supportsText: Bool { false }
     var supportsPen: Bool { false }
+    func startTrackpad() throws { throw CoreError("This viewer has no trackpad.") }
     func setPrivacyScreen(_ mode: PrivacyScreen) {}
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
         throw CoreError("This viewer cannot resize the host's monitor.")
@@ -483,6 +490,12 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     var supportsPrivacyScreen: Bool { sl_supports_privacy_screen(handle) }
     var supportsText: Bool { sl_supports_text(handle) }
     var supportsPen: Bool { sl_supports_pen(handle) }
+    func startTrackpad() throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_start_input_only(handle, &error) else {
+            throw CoreError(CoreClient.take(error) ?? "The desktop did not allow control.")
+        }
+    }
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     /// Whether the host can resize the stream's own monitor.
@@ -594,6 +607,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         switch event {
         case let .key(code, down): sl_input_key(handle, code, down)
         case let .position(x, y): sl_input_mouse_abs(handle, x, y)
+        case let .move(dx, dy): sl_input_mouse_move(handle, dx, dy)
         case let .button(number, down): sl_input_mouse_button(handle, number, down)
         case let .scroll(x, y): sl_input_scroll(handle, x, y)
         case let .touch(id, phase, x, y): sl_input_touch(handle, id, phase.rawValue, x, y)

@@ -187,6 +187,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     val canTouch get() = touchSupported && (selectedDisplay == null || selectedDisplay?.id != null)
     fun displayMask() = DisplayMask(if (selectedDisplay?.id == null && selectedDisplay != null)
         displays.mapNotNull { it.rect } else emptyList())
+    /** The device as a trackpad for a saved computer, apart from the viewer's own session (DESK-14) */
+    val pad = RemotePad(viewModelScope)
     private val discovery = HostDiscovery(app.applicationContext)
 
     var savedHosts by mutableStateOf(emptyList<SavedHost>())
@@ -288,6 +290,12 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             scanning = busy
             discoveryStatus = problem ?: if (!busy && found.isEmpty()) "No Streetlight hosts found on this network." else null
         }
+    }
+
+    fun openPad(host: SavedHost) {
+        if (phase != Phase.Idle) return
+        stopDiscovery()
+        pad.open(host, dataDir)
     }
 
     fun stopDiscovery() {

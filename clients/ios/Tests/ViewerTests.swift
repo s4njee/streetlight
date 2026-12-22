@@ -309,6 +309,10 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     var bitrates: [UInt32] { lock.withLock { rates } }
     func setBitrate(_ kbps: UInt32) { lock.withLock { rates.append(kbps) } }
     func armInput() -> Bool { true }
+    var supportsText: Bool { true }
+    func startTrackpad() throws { lock.withLock { pads += 1 } }
+    private var pads = 0
+    var trackpads: Int { lock.withLock { pads } }
     func pauseInput() { lock.withLock { disarms += 1 } }
     func sendInput(_ event: ViewerInputEvent) { lock.withLock { input.append(event) } }
     func clipboard(_ action: ViewerClipboardAction) throws -> String? {
@@ -408,6 +412,79 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         lock.withLock { appRequests.append(app) }
         return try start(media, target: nil, quality: quality)
+    }
+}
+
+@MainActor
+final class TrackpadTests: XCTestCase {
+    func testFingersMoveClickScrollAndDrag() {
+        var pad = TrackpadGesture()
+        pad.began(count: 1, at: .zero, time: 0)
+        XCTAssertNil(pad.moved(to: CGPoint(x: 3, y: 0), time: 0.02))
+        XCTAssertEqual(pad.ended(time: 0.1), [.button(0, true), .button(0, false)])
+
+        pad.began(count: 1, at: .zero, time: 1)
+        pad.began(count: 2, at: CGPoint(x: 50, y: 0), time: 1.01)
+        XCTAssertEqual(pad.ended(time: 1.1), [.button(1, true), .button(1, false)])
+
+        pad.began(count: 1, at: .zero, time: 2)
+        XCTAssertEqual(pad.moved(to: CGPoint(x: 10, y: 0), time: 3), .move(15, 0))
+        XCTAssertEqual(pad.ended(time: 3.1), [])
+
+        pad.began(count: 1, at: .zero, time: 4)
+        pad.began(count: 2, at: .zero, time: 4)
+        XCTAssertEqual(pad.moved(to: CGPoint(x: 0, y: 10), time: 4.1), .scroll(0, 60))
+        pad.lifted(rest: CGPoint(x: 90, y: 90))
+        XCTAssertEqual(pad.ended(time: 4.2), [])
+
+        pad.began(count: 1, at: .zero, time: 5)
+        XCTAssertEqual(pad.held(), .button(0, true))
+        XCTAssertEqual(pad.moved(to: CGPoint(x: 2, y: 0), time: 6), .move(3, 0))
+        XCTAssertEqual(pad.ended(time: 7), [.button(0, false)])
+    }
+
+    func testTheTrackpadNeedsNoPictureAndSaysWhyItEnded() async throws {
+        let peer = FakePeer(paused: false)
+        let host = try JSONDecoder().decode(SavedViewerHost.self,
+            from: Data(#"{"fingerprint":"known","name":"TV","last_addr":"tv:47800"}"#.utf8))
+        let extensions = Mutexed<[UInt16]>([])
+        let backend = ViewerBackend(connect: { _, _, _ in
+            (peer, .init(host_name: "TV", host_fingerprint: "known", paired: true, capabilities: .init(extensions: extensions.value)))
+        }, makePIN: { "" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {})
+        func settle(_ model: TrackpadModel, _ done: (TrackpadModel.State) -> Bool) async throws {
+            for _ in 0..<200 where !done(model.state) { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        let model = TrackpadModel(host: host, backend: backend)
+        model.open()
+        try await settle(model) { $0 != .connecting }
+        guard case .ended = model.state else { return XCTFail("a host without it must say so") }
+        XCTAssertEqual(peer.trackpads, 0)
+
+        extensions.value = [17]
+        model.open()
+        try await settle(model) { $0 == .live }
+        XCTAssertEqual(model.state, .live)
+        XCTAssertEqual(peer.trackpads, 1)
+        XCTAssertTrue(peer.codecs.isEmpty)
+        model.send(.move(4, 5))
+        model.type("é", replacing: "")
+        model.key(29, down: true)
+        model.type("c", replacing: "")
+        XCTAssertEqual(peer.capturedInput, [.move(4, 5), .text("", "é"), .key(29, true), .key(46, true), .key(46, false)])
+        peer.drop("The desktop ended the session.", retryable: false)
+        try await settle(model) { $0 != .live }
+        XCTAssertEqual(model.state, .ended("The desktop ended the session."))
+        XCTAssertTrue(model.held.isEmpty)
+    }
+}
+
+private final class Mutexed<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ value: T) { stored = value }
+    var value: T {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
 

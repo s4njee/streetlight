@@ -24,6 +24,7 @@ internal object RustBindings {
     external fun pair(handle: Long, pin: String): Boolean
     external fun start(handle: Long, request: String, target: String?): String
     external fun privacyScreen(handle: Long, mode: Int)
+    external fun trackpad(handle: Long): String
     external fun displays(handle: Long): String
     external fun apps(handle: Long): String
     external fun artwork(handle: Long, id: String): ByteArray?
@@ -85,6 +86,16 @@ internal class NativeSession {
 
     suspend fun start(request: JSONObject, target: String? = null): JSONObject = operation { currentHandle ->
         val info = JSONObject(RustBindings.start(currentHandle, request.toString(), target))
+        synchronized(stateLock) {
+            check(handle.get() == currentHandle) { "Session closed" }
+            generation.set(info.getLong("generation"))
+        }
+        info
+    }
+
+    /** Input with no picture (DESK-14): its generation, and whether the host types any text. */
+    suspend fun trackpad(): JSONObject = operation { currentHandle ->
+        val info = JSONObject(RustBindings.trackpad(currentHandle))
         synchronized(stateLock) {
             check(handle.get() == currentHandle) { "Session closed" }
             generation.set(info.getLong("generation"))

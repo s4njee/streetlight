@@ -138,6 +138,31 @@ impl Session {
         Ok(serde_json::to_value(act(&client)?)?)
     }
 
+    /// Input with no picture (DESK-14), under a generation like a stream's
+    fn trackpad(&self) -> Result<Value> {
+        let _op = self.operations.lock().unwrap();
+        let (generation, client) = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(!state.closed, "session closed");
+            ensure!(state.generation == 0, "stop the current stream before starting another");
+            state.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            (state.generation, state.peer.clone().context("not connected")?)
+        };
+        let started = client.start_input_only();
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed && state.generation == generation, "start cancelled");
+        match started {
+            Ok(epoch) => {
+                (state.running, state.session_epoch) = (true, epoch);
+                Ok(json!({ "generation": generation, "text": client.supports_text() }))
+            }
+            Err(error) => {
+                state.generation = 0;
+                Err(error)
+            }
+        }
+    }
+
     fn begin(&self, run: impl FnOnce(&Client, AndroidSink) -> Result<StreamInfo>) -> Result<Value> {
         let _op = self.operations.lock().unwrap();
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -650,6 +675,15 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_recordStatus(env: J
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_recordingNotice(env: JNIEnv, _: JObject, handle: jlong) -> jboolean {
     call(env, 0, |_| Ok(u8::from(lookup(handle)?.peer()?.supports_recording_notice())))
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_trackpad(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| output(env, lookup(handle)?.trackpad()?))
 }
 
 #[unsafe(no_mangle)]

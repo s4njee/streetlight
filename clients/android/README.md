@@ -172,6 +172,9 @@ listing and selection, input dead zones, and activity recreation without
 rearming control. It does not replace tests with physical peripherals or
 real desktop input backends.
 
+A saved computer's **Trackpad** button turns the device into a trackpad and
+keyboard for it, with no picture.
+
 In the viewer, slide one finger to move the pointer, tap to click, tap with
 two fingers to right-click, hold to drag, and slide with two fingers to
 scroll. Pinch to zoom. Android Back and system navigation stay local.

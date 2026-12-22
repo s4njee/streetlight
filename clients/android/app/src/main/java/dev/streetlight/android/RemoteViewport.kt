@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
-import android.text.InputType
 import android.app.Activity
 import android.content.ClipDescription
 import android.view.DragEvent
@@ -17,11 +16,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -36,15 +31,16 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     private val wheelScale = 30f * resources.displayMetrics.density
     private var pictureReset = model.pictureReset
     private var wasControlling = false
-    private var keyboardRequested = false
+    private val keyboard = RemoteKeyboard(this, object : RemoteKeyboard.Link {
+        override val live get() = model.controlling
+        override val typesText get() = model.typesText
+        override fun key(code: Int, down: Boolean) = send("Key", "code" to code, "down" to down)
+        override fun retype(old: String, new: String) = model.retype(spec.generation, old, new)
+    })
     private var cursor: Point? = null
     private var pending: Pair<Int, Int>? = null
     private var sent: Pair<Int, Int>? = null
     private val buttons = mutableSetOf<String>()
-    private val keys = mutableSetOf<Int>()
-    var nextModifiers by mutableStateOf(emptySet<Int>())
-        private set
-    private val chordModifiers = mutableMapOf<Int, List<Int>>()
     private val contacts = mutableMapOf<Int, Contact>()
     private data class Contact(val id: Int, val position: Pair<Int, Int>)
     private val motion = Runnable { flushMotion() }
@@ -125,17 +121,11 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
         sent = null
         cursor = null
         buttons.clear()
-        keys.clear()
-        nextModifiers = emptySet()
-        chordModifiers.clear()
         contacts.clear()
         gesture = Gesture.None
         residualX = 0f
         residualY = 0f
-        if (keyboardRequested) {
-            keyboardRequested = false
-            context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken, 0)
-        }
+        keyboard.reset()
     }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
@@ -420,144 +410,17 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     private fun midpoint(e: MotionEvent) = Point((e.x + e.getX(1)) / 2, (e.y + e.getY(1)) / 2)
     private fun span(e: MotionEvent) = hypot(e.x - e.getX(1), e.y - e.getY(1))
 
-    private fun key(code: Int, down: Boolean): Boolean {
-        if (!model.controlling) return false
-        if ((code in keys) == down) return true
-        if (!send("Key", "code" to code, "down" to down)) return false
-        if (down) keys.add(code) else keys.remove(code)
-        return true
-    }
+    fun toggleModifier(code: Int) = keyboard.toggleModifier(code)
+    fun shortcut(code: Int, modifier: Int? = null) = keyboard.shortcut(code, modifier)
+    fun showKeyboard() = keyboard.show()
+    val nextModifiers get() = keyboard.nextModifiers
 
-    private fun tapKey(code: Int) {
-        if (code !in keys && key(code, true)) key(code, false)
-    }
-
-    fun toggleModifier(code: Int) {
-        if (model.controlling && code in softModifiers) {
-            nextModifiers = if (code in nextModifiers) nextModifiers - code else nextModifiers + code
-        }
-    }
-
-    private fun acquireChord(extra: Int? = null): List<Int> {
-        val wanted = nextModifiers + listOfNotNull(extra)
-        nextModifiers = emptySet()
-        return wanted.filter { it !in keys && key(it, true) }
-    }
-
-    fun shortcut(code: Int, modifier: Int? = null) {
-        val acquired = acquireChord(modifier)
-        tapKey(code)
-        acquired.asReversed().forEach { key(it, false) }
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val code = RemoteKeys.physical(event)
-        if (code != null && model.controlling) {
-            if (event.repeatCount == 0 && code !in physicalModifiers && nextModifiers.isNotEmpty()) {
-                chordModifiers[code] = acquireChord()
-            }
-            if (key(code, true)) return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        val code = RemoteKeys.physical(event)
-        if (code != null && model.controlling) {
-            val handled = key(code, false)
-            chordModifiers.remove(code)?.asReversed()?.forEach { key(it, false) }
-            if (handled) return true
-        }
-        return super.onKeyUp(keyCode, event)
-    }
-
-    fun showKeyboard() {
-        if (!model.controlling) return
-        keyboardRequested = true
-        requestFocus()
-        context.getSystemService(InputMethodManager::class.java).apply {
-            restartInput(this@RemoteViewport)
-            showSoftInput(this@RemoteViewport, InputMethodManager.SHOW_IMPLICIT)
-        }
-    }
-
-    override fun onCheckIsTextEditor(): Boolean = keyboardRequested && model.controlling
-
-    override fun onCreateInputConnection(outAttrs: EditorInfo): BaseInputConnection? {
-        if (!onCheckIsTextEditor()) return null
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            if (model.typesText) InputType.TYPE_TEXT_FLAG_AUTO_CORRECT else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
-        return object : BaseInputConnection(this, true) {
-            /** The word the keyboard is composing, which the host has already */
-            private var composed = ""
-
-            /** False for a shortcut, such as Ctrl and a letter, which goes as keys. */
-            private val asText get() = model.typesText && nextModifiers.isEmpty()
-
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!model.typesText) return super.setComposingText(text, newCursorPosition)
-                if (!asText && composed.isEmpty()) {
-                    val done = commitText(text, newCursorPosition)
-                    context.getSystemService(InputMethodManager::class.java).restartInput(this@RemoteViewport)
-                    return done
-                }
-                val word = text?.toString().orEmpty()
-                if (!model.retype(spec.generation, composed, word)) return false
-                composed = word
-                return super.setComposingText(text, newCursorPosition)
-            }
-
-            override fun finishComposingText(): Boolean {
-                composed = ""
-                val done = super.finishComposingText()
-                if (model.typesText) editable?.clear()
-                return done
-            }
-
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!model.controlling || text == null) return false
-                if (asText || composed.isNotEmpty()) {
-                    val done = model.retype(spec.generation, composed, text.toString())
-                    finishComposingText()
-                    return done
-                }
-                val strokes = RemoteKeys.text(text)
-                if (strokes == null) {
-                    Toast.makeText(context, "This host accepts basic text here. Use a physical keyboard for its full layout.",
-                        Toast.LENGTH_SHORT).show()
-                } else {
-                    for (stroke in strokes) shortcut(stroke.key, RemoteKeys.SHIFT.takeIf { stroke.shift })
-                }
-                super.finishComposingText()
-                editable?.clear()
-                return strokes != null
-            }
-
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (!model.controlling) return false
-                if (editable?.isNotEmpty() == true) return super.deleteSurroundingText(beforeLength, afterLength)
-                val before = beforeLength.coerceIn(0, 32)
-                if (asText) model.retype(spec.generation, "", "\b".repeat(before))
-                else repeat(before) { shortcut(RemoteKeys.DELETE) }
-                repeat(afterLength.coerceIn(0, 32)) { shortcut(111) }
-                return true
-            }
-
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
-                deleteSurroundingText(beforeLength, afterLength)
-
-            override fun performEditorAction(actionCode: Int): Boolean {
-                if (!model.controlling) return false
-                shortcut(RemoteKeys.ENTER)
-                return true
-            }
-        }
-    }
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = keyboard.pressed(event) || super.onKeyDown(keyCode, event)
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = keyboard.released(event) || super.onKeyUp(keyCode, event)
+    override fun onCheckIsTextEditor(): Boolean = keyboard.typing
+    override fun onCreateInputConnection(outAttrs: EditorInfo): BaseInputConnection? = keyboard.connection(outAttrs)
 
     companion object {
-        private val softModifiers = setOf(RemoteKeys.CTRL, RemoteKeys.ALT, RemoteKeys.SHIFT, RemoteKeys.META)
-        private val physicalModifiers = softModifiers + setOf(54, 97, 100, 126)
         private val mouseButtons = listOf(
             MotionEvent.BUTTON_PRIMARY to "Left", MotionEvent.BUTTON_SECONDARY to "Right",
             MotionEvent.BUTTON_TERTIARY to "Middle", MotionEvent.BUTTON_BACK to "Back",

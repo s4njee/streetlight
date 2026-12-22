@@ -72,4 +72,5 @@ dialog "kdialog --inputbox T" "$text" "a Qt program gets accents, Japanese, Cyri
 dialog "env GDK_BACKEND=wayland zenity --entry" "$text" "and a GTK one" "$text\n"
 dialog "kdialog --inputbox T" "the 한" "a keyboard's corrections replace the word being typed" t te teh "the " "the 하" "the 한" "the 한\n"
 dialog "env QT_QPA_PLATFORM=xcb kdialog --inputbox T" "Hello, X11!" "an X11 program gets what the PC's keyboard has" "Hello, X11!\n"
+dialog "kdialog --inputbox T" "$text" "a phone's trackpad screen types with no picture (DESK-14)" --no-picture "$text\n"
 if (( ok )); then echo PASS; else echo FAIL; fi

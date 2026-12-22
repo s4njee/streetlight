@@ -726,6 +726,20 @@ pub unsafe extern "C" fn sl_disable_input(c: *const Client) {
 
 /// Arm input only for a running stream with explicit view and control grants.
 /// Legacy connections without permission metadata cannot be armed this way.
+/// Input with no picture: `sl_enable_input` then lets it through.
+/// # Safety
+/// `c` must remain a live client throughout this call, and a non-null `err` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_start_input_only(c: *const Client, err: *mut *mut c_char) -> bool {
+    match unsafe { &*c }.start_input_only() {
+        Ok(_) => true,
+        Err(error) => {
+            set_err(err, error);
+            false
+        }
+    }
+}
+
 /// # Safety
 /// `c` must remain a live client throughout this call.
 #[unsafe(no_mangle)]

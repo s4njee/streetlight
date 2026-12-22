@@ -714,6 +714,24 @@ cargo test -p streetlight-host-core --features desktop --test desktop_service pe
 | The iPad app for the simulator, Android with its tests and lint | Built |
 | A real pencil or S Pen drawing in a drawing program | Not run |
 
+## A phone as trackpad and keyboard (DESK-14, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host-core --features desktop --test desktop_service input_only
+scripts/text-desk.sh                 # its last check types with no picture
+```
+
+| Check | Result |
+|---|---|
+| A viewer with no stream types into a dialog on a hidden KWin | Pass |
+| Service: input arrives without any capture, and a device without control is refused | Pass |
+| iPad unit tests: tap, two-finger tap, slide, scroll and held drag; a host without the feature says so; the reason when the PC ends it | Pass, on the simulator |
+| Android with its tests and lint | Built |
+| Pointer movement and clicks from a real phone | Not run: they would move the host PC's real pointer |
+
+`ViewerAddressTests.testRichClipboardPutsEachFormAndReadsThePasteButtonsItems` fails on the iPad simulator here, and
+fails the same way without DESK-8 to DESK-14: the pasteboard gives back no HTML as a string (DESK-3's test).
+
 ## Recording the stream (DESK-15, 2026-12-21)
 
 ```bash

@@ -38,7 +38,7 @@ impl Held {
                 update(&mut self.keys, code, down, 32)
             }
             InputEvent::MouseButton { button, down } => update(&mut self.buttons, button, down, 5),
-            InputEvent::MouseAbs { .. } | InputEvent::Scroll { .. } => true,
+            InputEvent::MouseAbs { .. } | InputEvent::MouseMove { .. } | InputEvent::Scroll { .. } => true,
             InputEvent::Pen(state) => {
                 let changes = state.near || self.pen;
                 self.pen = state.near;

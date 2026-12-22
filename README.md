@@ -83,6 +83,7 @@ Streetlight does it the other way round:
 | Touch | ➖ | ✅ | ➖ | ✅ |
 | Any text from the on-screen keyboard, emoji and autocorrect too, into a KDE host*† | ➖ | ✅ | ➖ | ✅ |
 | A pen as a drawing tablet on a KDE host: pressure, tilt, hover and eraser*‡ | ➖ | ✅ (iPad) | ➖ | ✅ |
+| The device as a trackpad and keyboard, with no picture*§ | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
 | The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
@@ -119,7 +120,8 @@ PC's keyboard and mouse too needs [a permission](docs/DESKTOP-ACCESS.md#privacy-
 live.<br>
 *† Needs KWin 6.8 and libei 1.6 on the host. X11 programs get only what the PC's own keyboard layout has. Not yet tried
 from a phone.<br>
-*‡ KWin takes it for a drawing tablet. Not yet tried with a real pen or a drawing program.
+*‡ KWin takes it for a drawing tablet. Not yet tried with a real pen or a drawing program.<br>
+*§ From a saved computer, as for a PC on a TV. The device needs the control permission. Not yet tried from a phone.
 
 A Windows viewer is [planned](backlog-windows.md).
 

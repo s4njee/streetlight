@@ -299,7 +299,7 @@ final class ViewerModel: ObservableObject {
         }
     }
 
-    private static func clientName(_ device: String) -> String {
+    static func clientName(_ device: String) -> String {
         #if DEBUG && targetEnvironment(simulator)
         let arguments = ProcessInfo.processInfo.arguments
         for audience in ["guest-chat", "guest-no-chat"] where arguments.contains("--test-\(audience)") {
@@ -839,7 +839,7 @@ final class ViewerModel: ObservableObject {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         switch event {
         case .button, .scroll: current?.peer?.sendInput(event)
-        case .key, .position, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
+        case .key, .position, .move, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
         }
     }
 

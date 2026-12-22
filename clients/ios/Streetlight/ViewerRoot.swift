@@ -19,6 +19,7 @@ struct ViewerRoot: View {
     @State private var browse = false
     @State private var reset = false
     @State private var editing: SavedViewerHost?
+    @State private var trackpad: SavedViewerHost?
     @State private var diagnostics: ViewerDiagnostics?
     @State private var privacy = false
     @State private var clipboard = false
@@ -96,6 +97,7 @@ struct ViewerRoot: View {
                 model.edit(entry, alias: alias, address: address)
             }
         }
+        .fullScreenCover(item: $trackpad) { TrackpadScreen(host: $0) }
         .sheet(item: $diagnostics) { DiagnosticsPreview(report: $0) }
         .sheet(isPresented: $privacy) { ViewerPrivacy() }
         .sheet(isPresented: $clipboard, onDismiss: { model.closeClipboard() }) { clipboardSheet }
@@ -128,10 +130,14 @@ struct ViewerRoot: View {
                     Button { dial(entry.address, expected: entry.fingerprint) } label: {
                         hostRow(entry.title, address: entry.address, icon: "desktopcomputer")
                     }
+                    .swipeActions(edge: .leading) {
+                        Button("Trackpad", systemImage: "rectangle.and.hand.point.up.left") { trackpad = entry }.tint(Palette.amber)
+                    }
                     .swipeActions {
                         Button("Forget", role: .destructive) { model.forget(entry) }
                     }
                     .contextMenu {
+                        Button("Use as trackpad and keyboard", systemImage: "rectangle.and.hand.point.up.left") { trackpad = entry }
                         Button("Edit saved desktop", systemImage: "pencil") { editing = entry }
                         Button("Forget desktop", systemImage: "trash", role: .destructive) { model.forget(entry) }
                     }
