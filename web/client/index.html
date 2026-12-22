@@ -623,7 +623,8 @@ async function showSettings() {
   screen("Settings", "Streaming",
     h("div", { class: "settings" },
       h("label", { for: "resolution" }, "Resolution"),
-      sel("resolution", [["native", "Match this display"], ["1280x720", "1280 × 720"], ["1920x1080", "1920 × 1080"], ["2560x1440", "2560 × 1440"], ["3840x2160", "3840 × 2160"], ["2732x2048", "2732 × 2048 (iPad Pro 12.9″)"], ["2388x1668", "2388 × 1668 (iPad Pro 11″)"]]),
+      // DESK-7: a monitor of the host's for each of this computer's, each in a window of its own
+      sel("resolution", [["native", "Match this display"], ...(s.monitors > 1 ? [["monitors", `A monitor for each of mine (${s.monitors}), each in its window`]] : []), ["1280x720", "1280 × 720"], ["1920x1080", "1920 × 1080"], ["2560x1440", "2560 × 1440"], ["3840x2160", "3840 × 2160"], ["2732x2048", "2732 × 2048 (iPad Pro 12.9″)"], ["2388x1668", "2388 × 1668 (iPad Pro 11″)"]]),
       h("label", { for: "fps" }, "Frame rate"),
       sel("fps", [[0, "Match this display"], [30, "30"], [60, "60"], [90, "90"], [120, "120"], [144, "144"], [165, "165"], [240, "240"]]),
       h("label", { for: "bitrate_kbps" }, "Bitrate"),

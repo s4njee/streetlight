@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
-use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace};
+use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace, Tile};
 use anyhow::Context;
 
 use crate::decode::Picture;
@@ -30,6 +30,19 @@ fn viewport(window: (f64, f64), video: (u32, u32), backing: Option<f64>, pan: (f
     (Viewport { x: origin(window.0, w, pan.0), y: origin(window.1, h, pan.1), w, h }, pan)
 }
 
+/// One monitor's `tile` of a `frame` fitted to a `window` (DESK-7): where the whole frame would be
+/// drawn, so that the tile fills as much of the window as it can, and where the tile is.
+fn tiled(window: (f64, f64), frame: (u32, u32), tile: Tile) -> (Viewport, Viewport) {
+    let (tw, th) = (f64::from(tile.width.max(1)), f64::from(tile.height.max(1)));
+    let scale = (window.0 / tw).min(window.1 / th);
+    let visible = Viewport { x: (window.0 - tw * scale) / 2.0, y: (window.1 - th * scale) / 2.0, w: tw * scale, h: th * scale };
+    let full = Viewport {
+        x: visible.x - f64::from(tile.x) * scale, y: visible.y - f64::from(tile.y) * scale,
+        w: f64::from(frame.0.max(1)) * scale, h: f64::from(frame.1.max(1)) * scale,
+    };
+    (full, visible)
+}
+
 mod pixel {
     use super::*;
     use gtk4::subclass::prelude::*;
@@ -38,6 +51,8 @@ mod pixel {
     pub struct Canvas {
         pub(super) texture: RefCell<Option<gdk::Texture>>,
         pub(super) pan: Cell<(f64, f64)>,
+        /// Draw only this part of the frame, fitted to the widget (DESK-7)
+        pub(super) tile: Cell<Option<Tile>>,
     }
 
     #[glib::object_subclass]
@@ -55,8 +70,14 @@ mod pixel {
             snapshot.append_color(&gdk::RGBA::BLACK, &clip);
             let texture = self.texture.borrow();
             let Some(tex) = texture.as_ref() else { return };
-            let (r, _) = viewport(window, (tex.width() as u32, tex.height() as u32),
-                Some(display_scale(&*obj)), self.pan.get());
+            let frame = (tex.width() as u32, tex.height() as u32);
+            let (r, clip) = match self.tile.get() {
+                Some(tile) => {
+                    let (full, visible) = tiled(window, frame, tile);
+                    (full, gtk4::graphene::Rect::new(visible.x as f32, visible.y as f32, visible.w as f32, visible.h as f32))
+                }
+                None => (viewport(window, frame, Some(display_scale(&*obj)), self.pan.get()).0, clip),
+            };
             snapshot.push_clip(&clip);
             snapshot.append_texture(tex, &gtk4::graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
             snapshot.pop();
@@ -79,6 +100,12 @@ impl PixelCanvas {
     fn pan_to(&self, pan: (f64, f64)) {
         use gtk4::subclass::prelude::ObjectSubclassIsExt;
         self.imp().pan.set(pan);
+        self.queue_draw();
+    }
+
+    fn set_tile(&self, tile: Option<Tile>) {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        self.imp().tile.set(tile);
         self.queue_draw();
     }
 }
@@ -171,6 +198,8 @@ pub struct StreamView {
     cursor_shape: Cell<Option<u32>>,
     local_pointer: Cell<Option<(f64,f64)>>,
     stream_size: Cell<(u32, u32)>,
+    /// One monitor's part of a stream of several, for this view to show alone (DESK-7)
+    tile: Cell<Option<Tile>>,
     /// Ask the host to give its monitor this view's size when the window changes (DESK-2)
     follow_size: Cell<bool>,
     /// The size last asked for, and a size the view has had since when, not asked for yet
@@ -226,6 +255,7 @@ impl StreamView {
             pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
             picture, cursor_layer,cursor_picture,cursor_shape:Cell::new(None),local_pointer:Cell::new(None),
             stream_size: Cell::new((1920, 1080)),
+            tile: Cell::new(None),
             follow_size: Cell::new(false),
             asked_size: Cell::new((0, 0)),
             settling: Cell::new(None),
@@ -349,27 +379,34 @@ impl StreamView {
         self.client.borrow().is_some()
     }
 
-    /// Main thread: show the newest decoded frame.
-    pub fn present(&self, mailbox: &FrameMailbox) {
+    /// Main thread: show the newest decoded frame in each of `views`: the stream's window, and with
+    /// a stream of several monitors the others' windows too (DESK-7). The first reports when it
+    /// was presented.
+    pub fn present_all(views: &[Rc<StreamView>], mailbox: &FrameMailbox) {
         let Some((picture, decoded_us, capture_local_us)) = mailbox.take() else { return };
+        let Some(first) = views.first() else { return };
+        if first.client.borrow().is_none() { return; }
+        let Some(tex) = first.texture(picture) else { return };
+        for (i, view) in views.iter().enumerate() {
+            view.show(&tex, (i == 0).then_some((decoded_us, capture_local_us)));
+        }
+    }
+
+    fn show(&self, tex: &gdk::Texture, timing: Option<(u64, u64)>) {
         if self.client.borrow().is_none() { return; }
+        if self.pixel_mode.get() || self.tile.get().is_some() { self.pixels.update(Some(tex)); }
+        else { self.picture.set_paintable(Some(tex)); }
+        if let Some(timing) = timing { *self.queued_timing.borrow_mut() = Some(timing); }
+    }
+
+    fn texture(&self, picture: Picture) -> Option<gdk::Texture> {
         let f = match picture {
             Picture::Dmabuf(f) => f,
-            Picture::Yuv(yuv) => {
-                let Some(tex) = yuv_texture(yuv, &self.color.borrow()) else { return };
-                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
-                else { self.picture.set_paintable(Some(&tex)); }
-                *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
-                return;
-            }
+            Picture::Yuv(yuv) => return yuv_texture(yuv, &self.color.borrow()),
             Picture::Rgb(rgb) => {
                 // Sharp text, already RGB: GTK uploads it as it is.
                 let bytes = glib::Bytes::from_owned(rgb.pixels);
-                let tex = gdk::MemoryTexture::new(rgb.width as i32, rgb.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, rgb.stride);
-                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
-                else { self.picture.set_paintable(Some(&tex)); }
-                *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
-                return;
+                return Some(gdk::MemoryTexture::new(rgb.width as i32, rgb.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, rgb.stride).upcast());
             }
         };
         let display = self.picture.display();
@@ -387,14 +424,11 @@ impl StreamView {
         }
         // GTK keeps the dmabuf until it's done scanning out / sampling, then we free the frame.
         match unsafe { b.build_with_release_func(move || drop(f)) } {
-            Ok(tex) => {
-                if self.pixel_mode.get() { self.pixels.update(Some(tex.upcast_ref())); }
-                else { self.picture.set_paintable(Some(&tex)); }
-                *self.queued_timing.borrow_mut() = Some((decoded_us, capture_local_us));
-            }
+            Ok(tex) => Some(tex),
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::error!("dmabuf texture import failed: {e}"));
+                None
             }
         }
     }
@@ -435,12 +469,29 @@ impl StreamView {
     }
 
     fn viewport(&self) -> Viewport {
+        let window = (f64::from(self.root.width()), f64::from(self.root.height()));
+        if let Some(tile) = self.tile.get() { return tiled(window, self.stream_size.get(), tile).0; }
         let backing = self.pixel_mode.get().then(|| display_scale(&self.root));
         let (rect, _) = viewport((self.root.width().into(), self.root.height().into()), self.stream_size.get(), backing, self.pan.get());
         rect
     }
 
+    /// Shows only `tile` of the stream, fitted to the view, or the whole stream again (DESK-7).
+    pub fn set_tile(&self, tile: Option<Tile>) {
+        if self.tile.replace(tile) == tile { return; }
+        self.release_all_keys();
+        self.pixel_mode.set(false);
+        self.pan.set((0.0, 0.0));
+        self.pixels.pan_to((0.0, 0.0));
+        self.pixels.set_tile(tile);
+        self.offload.set_visible(tile.is_none());
+        self.pixels.set_visible(tile.is_some());
+        if tile.is_some() { self.picture.set_paintable(None::<&gdk::Paintable>); } else { self.pixels.update(None); }
+        self.local_pointer.set(None);
+    }
+
     pub fn set_pixel_mode(&self, enabled: bool) {
+        if self.tile.get().is_some() { return; }
         if self.pixel_mode.replace(enabled) == enabled { return; }
         self.release_all_keys();
         self.pointer_lock.borrow_mut().take();
@@ -564,6 +615,14 @@ impl StreamView {
         let Some(bitmap)=cursor.bitmap else {self.cursor_picture.set_visible(false);return};
         if !p.visible || p.shape_id!=bitmap.id || p.source_width==0 || p.source_height==0 {
             self.cursor_picture.set_visible(false);return;
+        }
+        // The host's pointer is drawn in the window of the monitor it is on (DESK-7).
+        if let Some(t) = self.tile.get() && self.local_pointer.get().is_none() {
+            let (fw, fh) = self.stream_size.get();
+            let (x, y) = (f64::from(p.x) * f64::from(fw) / f64::from(p.source_width), f64::from(p.y) * f64::from(fh) / f64::from(p.source_height));
+            if x < f64::from(t.x) || y < f64::from(t.y) || x >= f64::from(t.x + t.width) || y >= f64::from(t.y + t.height) {
+                self.cursor_picture.set_visible(false); return;
+            }
         }
         if self.cursor_shape.get()!=Some(bitmap.id) {
             let bytes=glib::Bytes::from_owned(bitmap.rgba.clone());
@@ -706,6 +765,12 @@ impl StreamView {
         let ny = (y - r.y) / r.h;
         let dragging = !self.buttons.borrow().is_empty();
         if !dragging && (!(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny)) { return None; }
+        // A monitor's window takes the pointer over its own monitor only, unless dragging.
+        if let Some(tile) = self.tile.get() && !dragging {
+            let window = (f64::from(self.root.width()), f64::from(self.root.height()));
+            let (_, visible) = tiled(window, self.stream_size.get(), tile);
+            if x < visible.x || y < visible.y || x > visible.x + visible.w || y > visible.y + visible.h { return None; }
+        }
         Some(((nx.clamp(0.0, 1.0) * 65535.0).round() as u16, (ny.clamp(0.0, 1.0) * 65535.0).round() as u16))
     }
 
@@ -858,6 +923,18 @@ impl StreamView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_monitor_s_tile_fills_its_window() {
+        let tile = Tile { x: 1920, y: 200, width: 1920, height: 1080 };
+        // A window of the tile's own shape, at half the size: the tile fills it.
+        let (full, visible) = tiled((960.0, 540.0), (3840, 1280), tile);
+        assert_eq!(visible, Viewport { x: 0.0, y: 0.0, w: 960.0, h: 540.0 });
+        assert_eq!(full, Viewport { x: -960.0, y: -100.0, w: 1920.0, h: 640.0 });
+        // A taller window: the tile is letterboxed, centred.
+        let (_, visible) = tiled((1920.0, 1200.0), (3840, 1280), tile);
+        assert_eq!(visible, Viewport { x: 0.0, y: 60.0, w: 1920.0, h: 1080.0 });
+    }
+
     #[test]
     fn the_followed_size_is_even_pixels_once() {
         assert_eq!(follow_size((1280, 720), 1.0, (2560, 1440)), Some((1280, 720)));

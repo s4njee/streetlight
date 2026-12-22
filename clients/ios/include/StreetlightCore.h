@@ -47,6 +47,12 @@ void sl_set_bitrate(const SLClient *c, uint32_t kbps);
 // pixels, windows and all: configure runs again on the calling thread before frames at the new
 // size, and the stream's epoch changes. Returns StreamInfo JSON, the old size if refused.
 bool sl_supports_resize_display(const SLClient *c);
+/* A stream of the viewer's own monitors (DESK-7). layout_json is {"monitors": [{"x", "y",
+ * "pixel_width", "pixel_height", "scale_120"}]} in the viewer's desktop coordinates; the reply is
+ * {"request", "tiles": [{"x", "y", "width", "height"}]}, the request to start with the target
+ * {"Match": layout} and where each monitor is in its frame. NULL with err set when it can't be. */
+bool sl_supports_display_layout(const SLClient *c);
+char *sl_layout_request(const char *layout_json, const char *request_json, char **err);
 char *sl_resize_display(const SLClient *c, uint32_t width, uint32_t height, char **err);
 /* More than one viewer (DESK-6). A room is JSON: {"viewers": [{"id", "name", "control", "you"}],
  * "asking": [{"id", "name", "control"}], "waiting"}; asks are shown only to the viewer in control.

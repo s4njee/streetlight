@@ -104,6 +104,23 @@ tidy up after all three:
 **What we give up.** The protocol is private to KDE and can change without notice. The full host therefore needs
 Plasma 6 on Wayland.
 
+### A monitor for each of the viewer's screens
+
+A viewer with two screens can ask for two monitors, arranged as its screens are. The host makes each at its screen's
+size and scale and places them side by side as the layout says, and the viewer opens a window full screen on each
+screen. It is still one stream: the host captures the region that covers all of them, at the largest scale, and
+encodes it as one picture.
+
+Several streams would let each monitor have its own rate, but KWin's capture, the encoder and the network would all
+have to run two or three times over, and the viewer would have to keep them in step. One picture keeps them in step
+for free. The cost is in the edges: one frame rate and bitrate for all, a size limit (H.264 goes up to 4096 pixels
+across, HEVC to 8192), and the gap beside a shorter monitor, which is encoded like the rest.
+
+`DisplayLayout::tiles` gives each monitor's rectangle in the frame. The viewer and host compute it the same way from
+the layout, so nothing extra goes over the network. The Linux viewer decodes once and shows the same texture in each
+window, each clipped to its tile. The Mac feeds the same packets to a decoding layer per window. Input from a window
+maps to the frame through its tile, so the host's pointer crosses from one monitor to the next as the viewer's does.
+
 ## More than one viewer
 
 One viewer has the desktop, and up to three others can watch it. Nobody watches unannounced: a viewer that finds the

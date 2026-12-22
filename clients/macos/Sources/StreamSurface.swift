@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 final class RemoteInput {
@@ -96,6 +97,8 @@ struct VideoSurface: NSViewRepresentable {
     var onSize: ((Int, Int) -> Void)? = nil
     /// Files dropped on the stream: whether they were taken (DESK-4). Nil takes no drops.
     var onDrop: (([URL]) -> Bool)? = nil
+    /// One screen's part of a stream of all this Mac's screens, and that screen (DESK-7)
+    var tile: (ScreenTile, NSScreen)? = nil
     let onFocus: (Bool) -> Void
 
     func makeNSView(context: Context) -> StreamNSView { StreamNSView(input: input) }
@@ -109,14 +112,26 @@ struct VideoSurface: NSViewRepresentable {
         view.actualPixels = actualPixels
         view.pointerSource = pointer
         view.relativeAllowed = relativeAllowed
+        view.tile = tile?.0
+        view.fillScreen = tile?.1
     }
 
-    static func dismantleNSView(_ view: StreamNSView, coordinator: ()) { view.disarm() }
+    static func dismantleNSView(_ view: StreamNSView, coordinator: ()) {
+        view.disarm()
+        view.fillScreen = nil
+    }
 }
 
 final class StreamNSView: NSView {
     private let input: RemoteInput
     private weak var media: DesktopMedia?
+    /// The layer showing the stream: the media's own, or one of its others (DESK-7)
+    private weak var video: AVSampleBufferDisplayLayer?
+    /// The part of the frame this view shows, filling it: one of this Mac's screens (DESK-7)
+    var tile: ScreenTile? { didSet { if oldValue != tile { disarm(); needsLayout = true } } }
+    /// The screen this view's window fills while it shows a tile
+    var fillScreen: NSScreen? { didSet { if fillScreen !== oldValue { DispatchQueue.main.async { [weak self] in self?.fill() } } } }
+    private var filled = false
     private var width = 0, height = 0
     private var lastMotion = -Double.infinity
     private var wheel = DesktopScroll()
@@ -219,6 +234,7 @@ final class StreamNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
+        if fillScreen != nil { DispatchQueue.main.async { [weak self] in self?.fill() } }
         window.acceptsMouseMovedEvents = true
         let timer = Timer(timeInterval: 1.0 / 240, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.followPointer() }
@@ -247,12 +263,15 @@ final class StreamNSView: NSView {
         }
     }
 
-    func setVideo(_ media: DesktopMedia, width: Int, height: Int) {
-        if self.media !== media {
+    /// Shows `media` in its own layer, or in `output`, another it feeds.
+    func setVideo(_ media: DesktopMedia, width: Int, height: Int, output: AVSampleBufferDisplayLayer? = nil) {
+        if self.media !== media || (output != nil && video !== output) {
+            let shown = output ?? media.layer
             layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
-            layer?.addSublayer(media.layer)
+            layer?.addSublayer(shown)
             layer?.addSublayer(pointerLayer)
             self.media = media
+            video = shown
             pan = .zero
         }
         self.width = width
@@ -264,8 +283,8 @@ final class StreamNSView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let rect = picture { media?.layer.frame = rect }
-        media?.layer.videoGravity = .resize
+        if let rect = picture { video?.frame = rect }
+        video?.videoGravity = .resize
         CATransaction.commit()
         pointerRectsChanged()
         followPointer()
@@ -279,7 +298,22 @@ final class StreamNSView: NSView {
 
     /// While this Mac controls the host, the host's pointer drawn here stands in for its own.
     override func resetCursorRects() {
-        if pointerSource != nil, takingInput, let picture { addCursorRect(picture, cursor: Self.blankCursor) }
+        if pointerSource != nil, takingInput, let visible { addCursorRect(visible, cursor: Self.blankCursor) }
+    }
+
+    /// Fills `fillScreen` with this view's window, full screen, and leaves full screen once it has none.
+    private func fill() {
+        guard let window else { return }
+        let full = window.styleMask.contains(.fullScreen)
+        if let screen = fillScreen {
+            guard !full else { return }
+            window.setFrame(screen.visibleFrame, display: true)
+            window.toggleFullScreen(nil)
+            filled = true
+        } else if filled {
+            filled = false
+            if full { window.toggleFullScreen(nil) }
+        }
     }
 
     private func pointerRectsChanged() { window?.invalidateCursorRects(for: self) }
@@ -307,7 +341,7 @@ final class StreamNSView: NSView {
             releaseCapture(at: p.captured ? nil : hostPoint)
         }
         guard p.visible, !capturing, let image = pointerImage, image.id == p.shapeID,
-              let at = (takingInput ? localPoint : nil) ?? hostPoint else {
+              let at = (takingInput ? localPoint : nil) ?? hostPoint, visible?.contains(at) == true else {
             pointerLayer.isHidden = true
             return
         }
@@ -334,6 +368,7 @@ final class StreamNSView: NSView {
     }
 
     private var picture: CGRect? {
+        if let tile { return VideoGeometry.tiled(in: bounds, width: width, height: height, tile: tile)?.picture }
         if actualPixels, let actual = VideoGeometry.actual(in: bounds, width: width, height: height,
                 backingScale: window?.backingScaleFactor ?? 1, pan: pan) {
             pan = actual.pan
@@ -342,11 +377,20 @@ final class StreamNSView: NSView {
         return VideoGeometry.picture(in: bounds, width: width, height: height)
     }
 
+    /// Where the picture shows: its tile, or all of it
+    private var visible: CGRect? {
+        if let tile { return VideoGeometry.tiled(in: bounds, width: width, height: height, tile: tile)?.visible }
+        return picture
+    }
+
     private var takingInput: Bool { control && window?.isKeyWindow == true && window?.firstResponder === self }
 
     private func position(_ event: NSEvent, clamp: Bool = false) -> (UInt16, UInt16)? {
-        guard let picture else { return nil }
-        return VideoGeometry.pointer(convert(event.locationInWindow, from: nil), in: picture, clamp: clamp)
+        guard let picture, let visible else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        // Over another screen's tile only while dragging there.
+        guard clamp || visible.contains(point) else { return nil }
+        return VideoGeometry.pointer(point, in: picture, clamp: clamp)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -416,7 +460,7 @@ final class StreamNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        if actualPixels && (!takingInput || event.modifierFlags.contains(.option)) {
+        if actualPixels && tile == nil && (!takingInput || event.modifierFlags.contains(.option)) {
             pan.x += event.scrollingDeltaX
             pan.y -= event.scrollingDeltaY
             needsLayout = true

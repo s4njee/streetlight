@@ -487,6 +487,31 @@ struct ViewerChecks {
         print("Sharp text: this Mac decodes H.264 4:4:4, and the stream's layer takes it.")
     }
 
+    /// A monitor for each of this Mac's screens (DESK-7): a Retina laptop and a 1080p screen to
+    /// its right whose top is higher, in AppKit's coordinates from the laptop's bottom left.
+    private static func screenChecks() {
+        let layout = ScreenLayout.layout([(CGRect(x: 0, y: 0, width: 1512, height: 982), 2),
+                                          (CGRect(x: 1512, y: 0, width: 1920, height: 1080), 1)], mainHeight: 982)
+        precondition(layout.monitors == [.init(x: 0, y: 0, pixel_width: 3024, pixel_height: 1964, scale_120: 240),
+                                         .init(x: 1512, y: -98, pixel_width: 1920, pixel_height: 1080, scale_120: 120)])
+        let target = String(decoding: try! JSONEncoder().encode(RemoteDisplayTarget.match(layout)), as: UTF8.self)
+        precondition(target.hasPrefix(#"{"Match":{"monitors":[{"#), target)
+        // Both at the laptop's scale: more than H.264 takes, so HEVC.
+        let asked = StreamRequest(display: .init(virtual_display: true), codec: .h264)
+        precondition((try? CorePeer.layoutRequest(layout, asked)) == nil, "H.264 can't take 6864 pixels across")
+        let (request, tiles) = try! CorePeer.layoutRequest(layout, StreamRequest(display: .init(virtual_display: true), codec: .hevc))
+        precondition((request.display.width, request.display.height, request.display.scale) == (6864, 2160, 2.0))
+        precondition(tiles == [ScreenTile(x: 0, y: 196, width: 3024, height: 1964), ScreenTile(x: 3024, y: 0, width: 3840, height: 2160)], "\(tiles)")
+        // The laptop's window shows its tile, filling the window; the rest of the frame is beyond it.
+        let window = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let shown = VideoGeometry.tiled(in: window, width: 6864, height: 2160, tile: tiles[0])!
+        precondition(shown.visible == window && shown.picture == CGRect(x: 0, y: 0, width: 3432, height: 1080), "\(shown)")
+        let corner = VideoGeometry.pointer(CGPoint(x: 0, y: 982), in: shown.picture)!
+        precondition(corner.0 == 0 && corner.1 == UInt16((98.0 / 1080 * 65535).rounded()), "\(corner)")
+        let right = VideoGeometry.tiled(in: CGRect(x: 0, y: 0, width: 1920, height: 1080), width: 6864, height: 2160, tile: tiles[1])!
+        precondition(right.picture == CGRect(x: -1512, y: 0, width: 3432, height: 1080), "\(right)")
+    }
+
     private static func unit() {
         let bounds = CGRect(x: 0, y: 0, width: 500, height: 400)
         let picture = VideoGeometry.picture(in: bounds, width: 1920, height: 1080)!
@@ -500,6 +525,7 @@ struct ViewerChecks {
         let drag = VideoGeometry.pointer(CGPoint(x: 520, y: 10), in: picture, clamp: true)!
         precondition(drag.0 == 65535 && drag.1 == 65535)
         controllerChecks()
+        screenChecks()
 
         let actual = VideoGeometry.actual(in: bounds, width: 1920, height: 1080,
                                           backingScale: 2, pan: CGPoint(x: 500, y: -450))!

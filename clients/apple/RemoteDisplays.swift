@@ -20,6 +20,7 @@ struct RemoteDisplayList: Decodable, Sendable {
         switch target {
         case .all: allowsAll
         case let .display(id): displays.contains { $0.id == id }
+        case .match: false
         }
     }
 
@@ -40,11 +41,22 @@ struct RemoteDisplayList: Decodable, Sendable {
     }
 }
 
+/// Monitors for the host to make, matching the viewer's own (DESK-7): places in points from the
+/// top left of the viewer's desktop, sizes in pixels, and scales in 120ths.
+struct MonitorLayout: Hashable, Sendable, Codable {
+    struct Monitor: Hashable, Sendable, Codable {
+        let x, y, pixel_width, pixel_height, scale_120: Int
+    }
+    let monitors: [Monitor]
+}
+
 enum RemoteDisplayTarget: Hashable, Sendable, Encodable {
     case display(String)
     case all
+    /// Monitors the host makes to match the viewer's, streamed as one picture (DESK-7)
+    case match(MonitorLayout)
 
-    private enum Key: String, CodingKey { case display = "Display" }
+    private enum Key: String, CodingKey { case display = "Display", match = "Match" }
     func encode(to encoder: Encoder) throws {
         switch self {
         case .all:
@@ -53,6 +65,9 @@ enum RemoteDisplayTarget: Hashable, Sendable, Encodable {
         case let .display(id):
             var value = encoder.container(keyedBy: Key.self)
             try value.encode(id, forKey: .display)
+        case let .match(layout):
+            var value = encoder.container(keyedBy: Key.self)
+            try value.encode(layout, forKey: .match)
         }
     }
 }

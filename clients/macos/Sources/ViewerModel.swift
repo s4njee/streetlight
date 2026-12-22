@@ -11,9 +11,11 @@ final class ViewerModel: ObservableObject {
         /// The stream view's own size, followed as the window changes (DESK-2)
         case window = "Fit this window"
         case hd = "1280 × 720", fullHD = "1920 × 1080", quadHD = "2560 × 1440"
+        /// A monitor for each of this Mac's screens, each in a window on its screen (DESK-7)
+        case screens = "A monitor for each of my screens"
         var id: Self { self }
         var dimensions: (Int, Int) { switch self {
-        case .window, .fullHD: (1920, 1080)
+        case .window, .fullHD, .screens: (1920, 1080)
         case .hd: (1280, 720)
         case .quadHD: (2560, 1440)
         } }
@@ -44,6 +46,11 @@ final class ViewerModel: ObservableObject {
     @Published var actualPixels = false
     @Published private(set) var displayList: RemoteDisplayList?
     @Published private(set) var target: RemoteDisplayTarget?
+    /// This Mac's screens and their tiles, while the stream shows all of them (DESK-7)
+    @Published private(set) var spread: ScreenSpread?
+    /// The screens the next stream asks for, set with its request
+    private var plannedSpread: ScreenSpread?
+    private var screenWindows: ScreenWindows?
     /// Where the video view gets the host's pointer, for streams this Mac draws it on
     var pointerSource: PointerSource? { info?.cursor_metadata == true ? peer : nil }
     @Published private(set) var quality: UInt32 = 20_000
@@ -215,7 +222,7 @@ final class ViewerModel: ObservableObject {
 
     private func start(_ peer: CorePeer, id: UUID, capabilities: DesktopCapabilities?) {
         self.capabilities = capabilities
-        guard let (request, listDisplays) = desktopRequest(capabilities) else { return }
+        guard let (request, listDisplays, selection) = desktopRequest(capabilities) else { return }
         if let resume = retry?.app, capabilities?.appSessions == true {
             // Back after a dropout: into the same game if the host kept it, never relaunching one.
             phase = .starting
@@ -226,12 +233,12 @@ final class ViewerModel: ObservableObject {
                     if game?.resumes(resume) == true, let app = self.appRequest(resume, codec: request.codec) {
                         self.runStream(peer, id: id, request: app, selection: nil, listDisplays: false)
                     } else {
-                        self.runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+                        self.runStream(peer, id: id, request: request, selection: selection, listDisplays: listDisplays)
                     }
                 }
             }
         } else {
-            runStream(peer, id: id, request: request, selection: nil, listDisplays: listDisplays)
+            runStream(peer, id: id, request: request, selection: selection, listDisplays: listDisplays)
         }
         exchanges.async { [weak self] in
             let apps = (try? peer.apps()) ?? []
@@ -252,8 +259,10 @@ final class ViewerModel: ObservableObject {
         }
     }
 
-    /// The desktop stream this Mac asks for, or nil after ending with the reason.
-    private func desktopRequest(_ capabilities: DesktopCapabilities?) -> (StreamRequest, Bool)? {
+    /// The desktop stream this Mac asks for, whether to list the host's displays, and the monitors
+    /// to stream; or nil after ending with the reason.
+    private func desktopRequest(_ capabilities: DesktopCapabilities?) -> (StreamRequest, Bool, RemoteDisplayTarget?)? {
+        plannedSpread = nil
         var chosen = codec
         var useVirtual = virtualDisplay
         if let capabilities {
@@ -276,26 +285,36 @@ final class ViewerModel: ObservableObject {
             (width, height) = viewPixels
         }
         let request = StreamRequest(display: .init(width: width, height: height, virtual_display: useVirtual), codec: chosen)
-        return (request, !useVirtual && capabilities?.displaySelection == true)
+        // Each of this Mac's screens: one picture of all of them, a window on each.
+        if useVirtual, virtualResolution == .screens, capabilities?.displayLayout == true, let screens = ScreenLayout.current() {
+            do {
+                let (matched, tiles) = try CorePeer.layoutRequest(screens.layout, request)
+                plannedSpread = ScreenSpread(screens: screens.screens, tiles: tiles)
+                return (matched, false, .match(screens.layout))
+            } catch { end(error.localizedDescription); return nil }
+        }
+        return (request, !useVirtual && capabilities?.displaySelection == true, nil)
     }
 
     /// Restart the stream with an app from the host's list, or with the desktop for nil. An app
     /// gets a monitor of its own when the host can make one.
     func launch(_ app: RemoteApp?) {
         guard phase == .viewing, app?.id != runningApp, let peer, let previous = media, let info else { return }
-        let request: StreamRequest, listDisplays: Bool
+        let request: StreamRequest, listDisplays: Bool, selection: RemoteDisplayTarget?
         if let app {
             guard apps.contains(app), let wanted = appRequest(app.id, codec: info.codec) else { return }
             request = wanted
             listDisplays = false
+            selection = nil
+            plannedSpread = nil
         } else {
             guard let desktop = desktopRequest(capabilities) else { return }
-            (request, listDisplays) = desktop
+            (request, listDisplays, selection) = desktop
         }
         control = false
         input.peer = nil
         focused = false
-        runStream(peer, id: generation, request: request, selection: nil, listDisplays: listDisplays, previous: previous)
+        runStream(peer, id: generation, request: request, selection: selection, listDisplays: listDisplays, previous: previous)
     }
 
     /// An app stream, on a monitor of its own when the host can make one. A kept game resumes at
@@ -355,6 +374,7 @@ final class ViewerModel: ObservableObject {
                 case let .success((info, list, chosen)):
                     self.displayList = list
                     self.target = chosen
+                    if case .match = chosen { self.spread = self.plannedSpread } else { self.spread = nil }
                     self.runningApp = request.app
                     if let app = request.app, let game = self.hostGame, game.id != app {
                         self.hostGame = nil // Starting another game quit the kept one.
@@ -378,6 +398,8 @@ final class ViewerModel: ObservableObject {
 
     private func began(_ peer: CorePeer, info: StreamInfo, media: DesktopMedia) {
         self.info = info
+        screenWindows?.close()
+        screenWindows = spread.map { ScreenWindows($0, model: self, media: media, info: info) { [weak self] in self?.end() } }
         access = peer.access
         epoch = peer.sessionEpoch
         retry = nil
@@ -650,6 +672,9 @@ final class ViewerModel: ObservableObject {
         info = nil
         displayList = nil
         target = nil
+        screenWindows?.close()
+        screenWindows = nil
+        spread = nil
         access = nil
         capabilities = nil
         apps = []

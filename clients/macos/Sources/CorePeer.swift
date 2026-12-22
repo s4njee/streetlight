@@ -22,6 +22,8 @@ struct DesktopCapabilities: Decodable {
     var sessionChat: Bool { extensions.contains(3) }
     var fileTransfer: Bool { extensions.contains(4) }
     var appSessions: Bool { extensions.contains(21) }
+    /// Monitors made to match this Mac's screens (DESK-7)
+    var displayLayout: Bool { virtual_display && extensions.contains(6) }
 }
 
 struct AccessFlags: Codable, Equatable {
@@ -336,6 +338,29 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     static func forget(_ fingerprint: String) { sl_forget_host(dataDirectory, fingerprint) }
     static func edit(_ fingerprint: String, name: String, address: String) -> Bool { sl_edit_host(dataDirectory, fingerprint, name, address) }
     static func pin() -> String? { take(sl_random_pin()) }
+
+    /// The stream of `layout`'s monitors, as `request` asks, and each one's tile of the frame (DESK-7).
+    static func layoutRequest(_ layout: MonitorLayout, _ request: StreamRequest) throws -> (StreamRequest, [ScreenTile]) {
+        struct Reply: Decodable {
+            struct Request: Decodable {
+                struct Display: Decodable { let width, height: Int; let scale: Double }
+                let display: Display
+            }
+            let request: Request
+            let tiles: [ScreenTile]
+        }
+        let layoutJSON = String(decoding: try JSONEncoder().encode(layout), as: UTF8.self)
+        let requestJSON = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        var err: UnsafeMutablePointer<CChar>?
+        guard let json = take(sl_layout_request(layoutJSON, requestJSON, &err)) else {
+            throw ViewerError(take(err) ?? "These screens can't be streamed.")
+        }
+        let reply = try decode(Reply.self, json)
+        let display = reply.request.display
+        var made = request
+        made.display = .init(width: display.width, height: display.height, fps: request.display.fps, scale: display.scale, virtual_display: true)
+        return (made, reply.tiles)
+    }
 
     static func decode<T: Decodable>(_ type: T.Type, _ json: String?) throws -> T {
         guard let json else { throw ViewerError("Streetlight returned no data.") }

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 use crate::{Client, ConnectOptions, DisplayTarget, InputEvent, MediaSink, MouseButton, StreamRequest, TouchPhase, VideoFrame};
 use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, ClipboardContent, Codec, GamepadState, MAX_CLIPBOARD_BYTES};
 
@@ -513,6 +515,36 @@ pub unsafe extern "C" fn sl_supports_resize_display(c: *const Client) -> bool {
 pub unsafe extern "C" fn sl_resize_display(c: *const Client, width: u32, height: u32, err: *mut *mut c_char) -> *mut c_char {
     match unsafe { &*c }.resize_display(width, height) {
         Ok(info) => out_string(stream_info_json(&info)),
+        Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
+    }
+}
+
+/// Whether the host can make monitors matching this viewer's own (DESK-7).
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_display_layout(c: *const Client) -> bool {
+    unsafe { &*c }.supports_display_layout()
+}
+
+/// A stream of the viewer's own monitors (DESK-7). `layout_json` is {"monitors": [{"x", "y",
+/// "pixel_width", "pixel_height", "scale_120"}]} in the viewer's desktop coordinates, and
+/// `request_json` a StreamRequest. Returns {"request", "tiles": [{"x", "y", "width", "height"}]}:
+/// the request to start with the target {"Match": layout}, and where each monitor is in its frame.
+/// NULL with `err` set when the layout can't be streamed.
+/// # Safety
+/// Both strings must be valid NUL-terminated bytes; `err` null or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_layout_request(layout_json: *const c_char, request_json: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    let made = (|| -> anyhow::Result<String> {
+        let layout: crate::DisplayLayout = serde_json::from_str(&cstr(layout_json)).context("invalid layout")?;
+        let request: StreamRequest = serde_json::from_str(&cstr(request_json)).context("invalid stream request")?;
+        let tiles = layout.tiles().context("these monitors overlap, or are too many or too large to stream")?;
+        let request = crate::layout_request(request, &layout)?;
+        Ok(serde_json::json!({ "request": request, "tiles": tiles }).to_string())
+    })();
+    match made {
+        Ok(json) => out_string(json),
         Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
     }
 }

@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 enum Codec: String, CaseIterable, Identifiable, Codable {
     case h264 = "H264"
@@ -33,7 +33,7 @@ struct StreamRequest: Encodable {
         let virtual_display: Bool
     }
 
-    let display: Display
+    var display: Display
     let codec: Codec
     let color = "Sdr709"
     let bitrate_kbps = 20_000
@@ -41,6 +41,39 @@ struct StreamRequest: Encodable {
     let max_shard_bytes = 1_200
     let pace_mbps = 0
     var app: String? = nil // An entry from the host's app list; nil is the desktop.
+}
+
+/// One screen's part of a stream of all of this Mac's screens (DESK-7): pixels of the frame,
+/// from its top left.
+struct ScreenTile: Decodable, Equatable {
+    let x, y, width, height: Int
+}
+
+/// This Mac's screens as monitors for the host to make (DESK-7).
+enum ScreenLayout {
+    /// The layout of `screens`, each a frame in AppKit's global points (from the main screen's
+    /// bottom left, up) and its backing scale, in their order.
+    static func layout(_ screens: [(frame: CGRect, scale: CGFloat)], mainHeight: CGFloat) -> MonitorLayout {
+        MonitorLayout(monitors: screens.map { screen in
+            MonitorLayout.Monitor(x: Int(screen.frame.minX.rounded()), y: Int((mainHeight - screen.frame.maxY).rounded()),
+                                  pixel_width: Int((screen.frame.width * screen.scale).rounded()),
+                                  pixel_height: Int((screen.frame.height * screen.scale).rounded()),
+                                  scale_120: Int((screen.scale * 120).rounded()))
+        })
+    }
+
+    /// This Mac's screens left to right, with their layout; nil with only one.
+    @MainActor static func current() -> (layout: MonitorLayout, screens: [NSScreen])? {
+        let screens = NSScreen.screens.sorted { ($0.frame.minX, -$0.frame.maxY) < ($1.frame.minX, -$1.frame.maxY) }
+        guard screens.count > 1, let main = NSScreen.screens.first else { return nil }
+        return (layout(screens.map { ($0.frame, $0.backingScaleFactor) }, mainHeight: main.frame.height), screens)
+    }
+}
+
+/// A stream of this Mac's screens: a window on each, showing its tile (DESK-7)
+struct ScreenSpread {
+    let screens: [NSScreen]
+    let tiles: [ScreenTile]
 }
 
 struct ViewerError: LocalizedError {
@@ -78,6 +111,17 @@ struct VideoGeometry {
         func snap(_ n: CGFloat) -> CGFloat { (n * backingScale).rounded() / backingScale }
         return (CGRect(x: snap(bounds.midX - w / 2 + pan.x), y: snap(bounds.midY - h / 2 + pan.y),
                        width: w, height: h), pan)
+    }
+
+    /// One screen's `tile` of a `width` by `height` frame, fitted to `bounds` (DESK-7): where the
+    /// whole frame is drawn so the tile fills as much of `bounds` as it can, and where the tile is.
+    static func tiled(in bounds: CGRect, width: Int, height: Int, tile: ScreenTile) -> (picture: CGRect, visible: CGRect)? {
+        guard width > 0, height > 0, let visible = picture(in: bounds, width: tile.width, height: tile.height) else { return nil }
+        let scale = visible.width / CGFloat(tile.width)
+        let picture = CGRect(x: visible.minX - CGFloat(tile.x) * scale,
+                             y: visible.maxY + CGFloat(tile.y) * scale - CGFloat(height) * scale,
+                             width: CGFloat(width) * scale, height: CGFloat(height) * scale)
+        return (picture, visible)
     }
 
     /// Points, not backing pixels. NSView is unflipped; protocol coordinates are top-down.

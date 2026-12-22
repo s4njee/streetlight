@@ -34,6 +34,8 @@ struct Ui {
     /// The room as the page last heard it, and the asks it was shown (DESK-6)
     room: Option<core::ViewerRoom>,
     control: bool,
+    /// The other monitors' windows, for a stream of this computer's monitors (DESK-7)
+    spread: Option<crate::monitors::Spread>,
 }
 
 thread_local! {
@@ -95,7 +97,7 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
     });
     view.root.add_controller(drop);
     UI.with(|u| *u.borrow_mut() = Some(Ui { webview, view, window: window.clone(), client: None, session: None, starting: false, start_generation: 0, connect_generation: 0,
-        view_only: false, room: None, control: false }));
+        view_only: false, room: None, control: false, spread: None }));
 
     window.connect_close_request(|_| {
         end_stream(None);
@@ -131,7 +133,9 @@ fn follow_room() {
         let control = client.permissions().is_some_and(|p| p.control);
         if control != u.control {
             u.control = control;
-            u.view.set_input_enabled(control && !u.view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
+            let on = control && !u.view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+            u.view.set_input_enabled(on);
+            if let Some(spread) = &u.spread { spread.set_input_enabled(on); }
         }
         let room = client.viewers()?;
         if u.room.as_ref() == Some(&room) { return None; }
@@ -336,6 +340,8 @@ fn handle(msg: Value) {
             let mut settings=json!(Settings::load());settings["hdr_supported"]=json!(crate::decode::supports_hdr());
             // Sharp text needs the host's H.264 4:4:4 too: a host without it streams plain H.264.
             settings["sharp_supported"]=json!(crate::decode::supports_full_chroma() && !crate::drm::has_request_decoder());
+            // A monitor of the host's for each of this computer's, in a window on each (DESK-7)
+            settings["monitors"]=json!(UI.with(|u| u.borrow().as_ref().map_or(0, |u| gtk4::prelude::WidgetExt::display(&u.window).monitors().n_items())));
             resolve(id,Ok(settings));
         },
         "setSettings" => {
@@ -491,11 +497,30 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
     let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() };
     let app = if target.is_some() { None } else { app };
     let settings = Settings::load();
-    view.set_follow_size(!watch && app.is_none() && settings.follows_window(&overrides));
-    let req = client.compatible_request(settings.request(app, &overrides, crate::native_mode(&window)), &crate::caps());
+    let mut req = client.compatible_request(settings.request(app.clone(), &overrides, crate::native_mode(&window)), &crate::caps());
+    // This computer's monitors, each in a window of its own (DESK-7)
+    let mut target = target;
+    let mut spread = None;
+    if settings.resolution == "monitors" && target.is_none() && app.is_none() && !watch && client.supports_display_layout()
+        && let Some((layout, monitors)) = crate::monitors::layout(&gtk4::prelude::WidgetExt::display(&window)) {
+        match core::layout_request(req.clone(), &layout).and_then(|r| Ok((r, layout.tiles().ok_or_else(|| anyhow::anyhow!("no tiles"))?))) {
+            Ok((matched, tiles)) => {
+                tracing::info!(monitors = monitors.len(), width = matched.display.width, height = matched.display.height, "a host monitor for each of this computer's");
+                req = matched;
+                target = Some(core::DisplayTarget::Match(layout));
+                spread = Some((monitors, tiles));
+            }
+            Err(e) => {
+                UI.with(|u| if let Some(u) = u.borrow_mut().as_mut() { u.starting = false; });
+                return resolve(id, Err(format!("{e:#}")));
+            }
+        }
+    }
+    view.set_follow_size(spread.is_none() && !watch && app.is_none() && settings.follows_window(&overrides));
     client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
-    let (v, mb) = (view.clone(), mailbox.clone());
+    let views: crate::monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));
+    let (v, mb) = (views.clone(), mailbox.clone());
     let expected = client.clone();
     let relative = !matches!(target, Some(core::DisplayTarget::All));
     let done = move |result: anyhow::Result<Session>| {
@@ -520,7 +545,14 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
                     let u = u.as_mut().unwrap();
                     u.view.allow_relative_pointer(relative);
                     u.view.set_input_enabled(permitted && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
-                    u.view.attach(Some(expected), (sess.info.width, sess.info.height));
+                    u.view.attach(Some(expected.clone()), (sess.info.width, sess.info.height));
+                    if let Some((monitors, tiles)) = &spread {
+                        u.spread = Some(crate::monitors::spread(crate::monitors::Setup {
+                            window: u.window.upcast_ref(), view: &u.view, views: &views, monitors, tiles, client: &expected,
+                            size: (sess.info.width, sess.info.height), color: sess.info.color,
+                            input: permitted && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+                        }));
+                    }
                     u.webview.set_visible(false);
                     u.session = Some(sess);
                     (u.view_only, u.room, u.control) = (view_only && !watch, None, control);
@@ -538,8 +570,8 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
             Err(e) => resolve(id, Err(format!("{e:#}"))),
         }
     };
-    if watch { session::watch_async(client, req, mailbox, move || v.present(&mb), done); }
-    else { session::start_async(client, req, target, mailbox, move || v.present(&mb), done); }
+    if watch { session::watch_async(client, req, mailbox, move || StreamView::present_all(&v.borrow(), &mb), done); }
+    else { session::start_async(client, req, target, mailbox, move || StreamView::present_all(&v.borrow(), &mb), done); }
 }
 
 fn end_stream(reason: Option<String>) {
@@ -551,6 +583,7 @@ fn end_stream(reason: Option<String>) {
         if u.starting { if let Some(c) = &u.client { c.request_stop(); } }
         let had = u.session.is_some();
         if had {
+            u.spread.take();
             u.view.attach(None, (0, 0));
             u.session.take();
             u.webview.set_visible(true);

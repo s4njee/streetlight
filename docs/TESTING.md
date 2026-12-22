@@ -630,6 +630,26 @@ scripts/gamescope-pointer.sh
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
 | A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
+## A monitor for each of the viewer's screens (DESK-7, 2026-12-21)
+
+```bash
+cargo test -p streetlight-proto each_monitor_has_its_tile
+cargo test -p streetlight-client monitor
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/monitors-desk.sh             # a scratch host; mpv paints each of its new monitors
+```
+
+| Check | Result |
+|---|---|
+| Tiles: side by side, a 4K screen at 2× beside a 1080p one, stacked above with a negative top | Pass |
+| Linux viewer: a tile fills its window, and a monitor keeps its place and native pixels at 1.25× | Pass |
+| Live, the CLI viewer asking for two 1280 × 720 monitors side by side: one 2560 × 720 stream; each tile the colour mpv painted on its monitor (red #cf2525, blue #2441de) | Pass |
+| Live, 1280 × 720 beside 1024 × 768 placed 120 lower: a 2304 × 888 stream; each tile its own colour | Pass |
+| Live, the windowed viewer with `--monitors` in a hidden KWin of two outputs: the host makes two monitors, a window opens on each output, frames shown at 30 a second | Pass |
+| Mac (`build.sh --checks`): two screens' layout, the core's tiles and size, H.264 refused at 6864 across, the laptop's tile filling its window and the pointer mapped to the frame | Pass |
+| iPad: built with the new display target | Built |
+| Mac with a host and two screens | Not run: the MacBook has one screen |
+
 ## More than one viewer (DESK-6, 2026-12-21)
 
 ```bash

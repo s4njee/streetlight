@@ -41,6 +41,7 @@ use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD
 use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
 pub use streetlight_proto::control::{RoomViewer, ViewerAsk, ViewerRoom};
+pub use streetlight_proto::display_layout::{DisplayLayout, Tile, VirtualMonitor};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
 use streetlight_proto::media::{self, StreamKind};
@@ -54,6 +55,26 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use streetlight_proto::control::CONTROL_PORT;
 mod routes;
+
+/// The most pixels across and down that H.264 hardware commonly encodes and decodes.
+pub const H264_MAX_SIZE: (u32, u32) = (4096, 2304);
+
+/// `req` for a stream of the viewer's own monitors (DESK-7), to send with
+/// `DisplayTarget::Match(layout)`: the host makes a monitor for each of `layout`'s, in the same
+/// places and sizes, and sends them as one frame of `layout.frame_size()`. The viewer shows each
+/// monitor's `layout.tiles()` in a window of its own.
+pub fn layout_request(mut req: StreamRequest, layout: &DisplayLayout) -> Result<StreamRequest> {
+    let (width, height) = layout.frame_size().context("these monitors overlap, or are too many or too large to stream")?;
+    if matches!(req.codec, Codec::H264 | Codec::H264444) {
+        anyhow::ensure!(width <= H264_MAX_SIZE.0 && height <= H264_MAX_SIZE.1,
+            "together these monitors are {width} × {height} pixels, more than H.264 takes; choose HEVC");
+    }
+    req.display.width = width;
+    req.display.height = height;
+    req.display.scale = f32::from(layout.scale_120().unwrap_or(120)) / 120.0;
+    req.display.virtual_display = true;
+    Ok(req)
+}
 pub use routes::{Probe, PROBE_CLOSE, probe, resolve};
 
 /// One complete compressed video access unit (Annex B).

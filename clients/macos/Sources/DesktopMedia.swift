@@ -6,11 +6,20 @@ import StreetlightCore
 final class DesktopMedia: @unchecked Sendable {
     let layer = AVSampleBufferDisplayLayer()
 
+    /// A layer the frames go to, and whether it waits for a keyframe to start decoding again
+    private final class Output {
+        let layer: AVSampleBufferDisplayLayer
+        var needKeyframe = true
+        init(_ layer: AVSampleBufferDisplayLayer) { self.layer = layer }
+    }
+
     // Configuration precedes receipt. Only the Rust media thread touches the
     // decoder state until stop has joined that thread.
     private var codec: Codec?
     private var format: CMVideoFormatDescription?
-    private var needKeyframe = true
+    /// `layer`, then one for each other screen's window (DESK-7)
+    private var outputs: [Output]
+    private let outputsLock = NSLock()
     private var lastRequest = Date.distantPast
     private let askForKeyframe: () -> Void
     private let muteOnStart: Bool
@@ -24,9 +33,24 @@ final class DesktopMedia: @unchecked Sendable {
     init(muted: Bool, askForKeyframe: @escaping () -> Void) {
         self.muteOnStart = muted
         self.askForKeyframe = askForKeyframe
+        outputs = [Output(layer)]
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
     }
+
+    /// Another layer that shows every frame, for a window on another screen (DESK-7). It starts
+    /// at the next keyframe, which it asks for.
+    func addOutput() -> AVSampleBufferDisplayLayer {
+        let added = AVSampleBufferDisplayLayer()
+        added.videoGravity = .resize
+        added.backgroundColor = CGColor(gray: 0, alpha: 1)
+        outputsLock.withLock { outputs.append(Output(added)) }
+        askForKeyframe()
+        return added
+    }
+
+    /// Stops feeding the other screens' layers.
+    func removeOutputs() { outputsLock.withLock { outputs.removeSubrange(1...) } }
 
     func configure(_ info: StreamInfo) -> Bool {
         guard (1...8192).contains(info.width), (1...8192).contains(info.height), info.fps > 0 else { return false }
@@ -46,13 +70,18 @@ final class DesktopMedia: @unchecked Sendable {
 
     func video(_ bytes: UnsafeBufferPointer<UInt8>, keyframe: Bool) {
         guard let codec else { return }
-        let renderer = layer.sampleBufferRenderer
-        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-            renderer.flush()
-            needKeyframe = true
+        // Each layer decodes the frame for itself.
+        let ready = outputsLock.withLock { outputs }.filter { output in
+            let renderer = output.layer.sampleBufferRenderer
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                renderer.flush()
+                output.needKeyframe = true
+            }
+            if output.needKeyframe && !keyframe { requestRecovery(); return false }
+            guard renderer.isReadyForMoreMediaData else { output.needKeyframe = true; requestRecovery(); return false }
+            return true
         }
-        if needKeyframe && !keyframe { requestRecovery(); return }
-        guard renderer.isReadyForMoreMediaData else { needKeyframe = true; requestRecovery(); return }
+        guard !ready.isEmpty else { return }
         let ranges = AnnexB.units(bytes)
         if keyframe {
             if let newFormat = Self.makeFormat(bytes, ranges, codec) { format = newFormat }
@@ -60,12 +89,14 @@ final class DesktopMedia: @unchecked Sendable {
         guard let format else { requestRecovery(); return }
         let data = AnnexB.sample(bytes, ranges: ranges, codec: codec)
         guard !data.isEmpty, let sample = Self.makeSample(data, format, keyframe) else {
-            needKeyframe = true
+            for output in ready { output.needKeyframe = true }
             requestRecovery()
             return
         }
-        needKeyframe = false
-        renderer.enqueue(sample)
+        for output in ready {
+            output.needKeyframe = false
+            output.layer.sampleBufferRenderer.enqueue(sample)
+        }
         metricsLock.withLock { submitted += 1 }
     }
 

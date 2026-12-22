@@ -48,7 +48,7 @@ code. This repository's tests don't exercise them yet.
 
 1. **Fix and connect what exists:** NOW-1 to NOW-6.
 2. **Make it good for games:** GAME-1 to GAME-5.
-3. **Make it a daily remote desktop:** DESK-1 to DESK-6.
+3. **Make it a daily remote desktop:** DESK-1 to DESK-7.
 4. **Make it installable by someone else:** SHIP-1 to SHIP-4.
 5. **Reach more places:** the Windows viewer, NVIDIA and Intel hosts, then access from outside the LAN.
 
@@ -237,8 +237,17 @@ control's network, and the host sends to each viewer in turn; a monitor kept aft
 (DESK-1) stays keyed to the first viewer; chat shows every viewer as "Viewer"; the old
 controller's controllers stay plugged in after a handoff.
 
-**DESK-7 · Multiple monitors in separate windows (L).** Virtual monitors that match the
-viewer's own arrangement. The layout message exists; KDE needs several streams at once.
+**DESK-7 · Multiple monitors in separate windows (L). Done 2026-12-21.** The Linux and Mac viewers
+offer a monitor for each of their own screens: the KDE host makes monitors in the same arrangement,
+at each screen's size and scale, and sends them as one stream. The viewer opens a window full
+screen on each screen and shows that monitor's part of the picture there, with the pointer and
+input mapped to it. One decode on Linux feeds every window; the Mac decodes once per window.
+`scripts/monitors-desk.sh` checks it live: each tile shows its own monitor's colour, and the
+windowed viewer opens one on each output of a hidden two-output KWin. *Left:* one frame rate and
+bitrate for all the monitors; H.264 takes only up to 4096 × 2304 in all, so most pairs need HEVC;
+monitors of different heights encode the gap beside the shorter one; the Mac is built and checked
+but not tried with a host or more than one screen; the iPad, Android and browser viewers don't
+offer it.
 
 **DESK-8 · Privacy screen (M).** Blank the host's monitors and block its local keyboard
 during a session. The protocol calls this curtain mode. There must be a local way out that

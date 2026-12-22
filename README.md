@@ -89,6 +89,7 @@ Streetlight does it the other way round:
 | Files each way, dropped on the stream, resumed after a dropout¶ | ✅ | ✅ | ✅ | ✅ |
 | Sharp text (H.264 4:4:4), from a KDE host‖ | ✅ | ✅ | ✅ | ✅ |
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
+| A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
 
 \* Not on the Pi, which has a hardware decoder for HEVC only.<br>
 † Rumble is tested with virtual controllers only. The Mac and Android viewers are not yet tested with real controllers.<br>
@@ -102,7 +103,10 @@ is tested live; the Mac, iPad and Android viewers are built and not yet tried wi
 decode a test picture of it, and Android phones whose hardware lists the profile. Only the Linux viewer is tested live.<br>
 †† Up to three more viewers watch the desktop that one viewer controls. The viewer in control lets each in, and
 agrees when one asks for control or gives it away. When it leaves, the stream goes on for the others. The browser
-viewer does this too. Only the Linux viewer is tested live.
+viewer does this too. Only the Linux viewer is tested live.<br>
+‡‡ The host makes monitors arranged like the viewer's screens and sends them as one stream, so they share a frame
+rate and bitrate. H.264 takes up to 4096 × 2304 in all, so two screens usually need HEVC. Only the Linux viewer is
+tested live.
 
 A Windows viewer is [planned](backlog-windows.md).
 
@@ -217,6 +221,7 @@ streetlight-client                                     # find a host, pair, pick
 streetlight-client 192.168.1.20                        # connect to an address
 streetlight-client 192.168.1.20 --list-displays        # what the host can share
 streetlight-client 192.168.1.20 --display all          # every monitor in one picture
+streetlight-client 192.168.1.20 --monitors             # a new monitor for each of your screens, a window on each
 streetlight-client 192.168.1.20 --mirror --windowed    # the host's own monitor, in a window
 streetlight-client 192.168.1.20 --codec auto           # the best codec that both sides support
 ```

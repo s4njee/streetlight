@@ -273,7 +273,8 @@ struct ViewerWindow: View {
             VideoSurface(input: model.input, media: media, info: info, control: model.control, actualPixels: model.actualPixels,
                          pointer: model.pointerSource, relativeAllowed: model.target != .all,
                          onSize: { model.viewResized(width: $0, height: $1) },
-                         onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil) { model.focused = $0 }
+                         onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil,
+                         tile: model.spread.flatMap { spread in spread.tiles.first.map { ($0, spread.screens[0]) } }) { model.focused = $0 }
                 .background(Color.black)
                 .overlay(alignment: .top) {
                     // Someone asks the viewer in control: answer here without opening the list.
@@ -332,8 +333,11 @@ struct ViewerWindow: View {
                     .help("Off by default. Streetlight normally mirrors an existing host display.")
                 if model.virtualDisplay {
                     Picker("Virtual display size", selection: $model.virtualResolution) {
-                        ForEach(ViewerModel.VirtualResolution.allCases) { size in Text(size.rawValue).tag(size) }
+                        ForEach(ViewerModel.VirtualResolution.allCases.filter { $0 != .screens || NSScreen.screens.count > 1 }) { size in
+                            Text(size.rawValue).tag(size)
+                        }
                     }.font(.system(size: 12))
+                    .help("A monitor for each of my screens: the host makes monitors arranged like this Mac's, and each shows full screen on its screen. They share one stream, so they share its frame rate and quality; H.264 takes up to 4096 × 2304 in all, HEVC more.")
                 }
                 HStack {
                     Text("Port 47800 by default").font(.system(size: 11)).foregroundStyle(Chrome.muted)
