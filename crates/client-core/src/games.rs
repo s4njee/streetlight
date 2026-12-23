@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use crate::touch::TouchLayout;
 use streetlight_proto::control::{Codec, GamepadState, InputEvent, pad_buttons as pb};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -65,6 +66,9 @@ fn swapped(buttons: u32, a: u32, b: u32) -> u32 {
 #[serde(default)]
 pub struct Games {
     hosts: BTreeMap<String, BTreeMap<String, GameProfile>>,
+    /// On-screen controls that were changed (GAME-6)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    touch: BTreeMap<String, BTreeMap<String, TouchLayout>>,
 }
 
 const FILE: &str = "games.json";
@@ -89,10 +93,22 @@ impl Games {
         if games.is_empty() { self.hosts.remove(host); }
     }
 
+    /// The on-screen controls for a game, as they come if they were never changed.
+    pub fn touch(&self, host: &str, app: &str) -> TouchLayout {
+        self.touch.get(host).and_then(|games| games.get(app)).cloned().unwrap_or_default().checked()
+    }
+
+    pub fn set_touch(&mut self, host: &str, app: &str, layout: TouchLayout) {
+        let games = self.touch.entry(host.into()).or_default();
+        let layout = layout.checked();
+        if layout == TouchLayout::default() { games.remove(app); } else { games.insert(app.into(), layout); }
+        if games.is_empty() { self.touch.remove(host); }
+    }
+
     /// A forgotten host's games go with it.
     pub fn forget(dir: &Path, host: &str) -> std::io::Result<()> {
         let mut games = Self::load(dir);
-        if games.hosts.remove(host).is_some() { games.save(dir)?; }
+        if games.hosts.remove(host).is_some() | games.touch.remove(host).is_some() { games.save(dir)?; }
         Ok(())
     }
 }
@@ -112,11 +128,17 @@ mod tests {
         let mut games = Games::load(&dir);
         assert_eq!(games.get("pc", "steam:620"), profile);
         assert_eq!(games.get("pc", "steam:70"), GameProfile::default());
+        let mut layout = games.touch("other", "steam:620");
+        assert_eq!(layout, TouchLayout::default());
+        layout.controls.pop();
+        games.set_touch("other", "steam:620", layout.clone());
+        games.save(&dir).unwrap();
+        assert_eq!(Games::load(&dir).touch("other", "steam:620"), layout);
         games.set("pc", "steam:620", GameProfile::default());
         assert!(!games.hosts.contains_key("pc"));
         games.save(&dir).unwrap();
         Games::forget(&dir, "other").unwrap();
-        assert!(Games::load(&dir).hosts.is_empty());
+        assert!(Games::load(&dir).hosts.is_empty() && Games::load(&dir).touch.is_empty());
         // What a later version adds is passed over rather than losing the rest.
         let newer: GameProfile = serde_json::from_str(r#"{"fps":60,"later":true}"#).unwrap();
         assert_eq!(newer.fps, Some(60));

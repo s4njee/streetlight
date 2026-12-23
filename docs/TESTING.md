@@ -1089,6 +1089,23 @@ were not touched. A stereo null sink stands in for the PC's HDMI output.
 | Android: the bridge decodes 7.1 for the stream that agreed to it and stereo for the next; app, test APK and lint build | Pass |
 | Real 5.1 or 7.1 speakers on any viewer | Not run: none here |
 
+## On-screen controls (GAME-6, 2026-12-22)
+
+```bash
+cargo test -p streetlight-client-core --lib -- touch games
+cargo test -p streetlight-client-android-jni
+cd clients/android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+cd clients/ios && xcodebuild ... -only-testing:StreetlightTests test    # as under the iPad viewer
+```
+
+| Check | Result |
+|---|---|
+| Fingers on sticks, buttons, arrows and triggers become a controller's state; the gyro turns the right stick by the screen's rotation, always or while the left trigger is held | Pass |
+| A layout is checked, kept by host and game, and put back to the usual one | Pass |
+| iPad: a layout moved past the middle is measured from the nearer edges; touches beside the controls reach the picture | Pass |
+| Android app, test app (`TouchControlsTest`) and lint | Built; the tests need a device |
+| A game played with it on a real iPhone, iPad or Android device, and aiming with the gyro | Not run |
+
 ## Controllers on the Mac and Android viewers (GAME-5, 2026-12-21)
 
 No real controller was attached to the Mac or to an Android device, so these are the checks that run without one.

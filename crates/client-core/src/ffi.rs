@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 
+use crate::touch::TouchPad;
 use crate::{Client, ConnectOptions, DisplayTarget, InputEvent, MediaSink, MouseButton, StreamRequest, TouchPhase, VideoFrame};
 use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, ClipboardContent, Codec, GamepadState, MAX_CLIPBOARD_BYTES};
 
@@ -407,6 +408,118 @@ pub unsafe extern "C" fn sl_set_game_settings(c: *const Client, app: *const c_ch
     let saved = serde_json::from_str(&json).map_err(anyhow::Error::from).and_then(|p| unsafe { &*c }.set_game_profile(&app, p));
     if let Err(e) = saved { set_err(err, format!("{e:#}")); return false; }
     true
+}
+
+/// Where a game has its on-screen controls (GAME-6), as JSON; free it with `sl_free_string`.
+///
+/// # Safety
+/// `c` must be a live handle and `app` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_layout_json(c: *const Client, app: *const c_char) -> *mut c_char {
+    let app = unsafe { std::ffi::CStr::from_ptr(app) }.to_string_lossy();
+    out_string(serde_json::to_string(&unsafe { &*c }.touch_layout(&app)).unwrap_or_default())
+}
+
+/// `{}` puts the usual ones back.
+///
+/// # Safety
+/// `c` must be a live handle, and `app` and `json` NUL-terminated strings. A non-null `err` must
+/// point to writable, aligned pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_touch_layout(c: *const Client, app: *const c_char, json: *const c_char, err: *mut *mut c_char) -> bool {
+    let (app, json) = unsafe { (std::ffi::CStr::from_ptr(app).to_string_lossy(), std::ffi::CStr::from_ptr(json).to_string_lossy()) };
+    let saved = serde_json::from_str(&json).map_err(anyhow::Error::from).and_then(|l| unsafe { &*c }.set_touch_layout(&app, l));
+    if let Err(e) = saved { set_err(err, format!("{e:#}")); return false; }
+    true
+}
+
+/// An on-screen controller with the layout in `json`, or the usual one if that can't be read. Free
+/// it with `sl_touch_free`, and use it from one thread at a time.
+///
+/// # Safety
+/// `json` must be a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_new(json: *const c_char) -> *mut TouchPad {
+    let json = unsafe { std::ffi::CStr::from_ptr(json) }.to_string_lossy();
+    Box::into_raw(Box::new(TouchPad::new(serde_json::from_str(&json).unwrap_or_default())))
+}
+
+/// # Safety
+/// `t` must be null or from `sl_touch_new`, and is not to be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_free(t: *mut TouchPad) {
+    if !t.is_null() { drop(unsafe { Box::from_raw(t) }); }
+}
+
+/// # Safety
+/// `t` must be from `sl_touch_new`, as in every call below.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_resize(t: *mut TouchPad, width: f32, height: f32) { unsafe { &mut *t }.resize(width, height); }
+
+/// Where to draw the layout's `index`th control: its middle and how far it reaches. False past the last.
+///
+/// # Safety
+/// See `sl_touch_resize`; `out` must have room for three floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_spot(t: *const TouchPad, index: usize, out: *mut f32) -> bool {
+    let Some((x, y, radius)) = unsafe { &*t }.drawn(index) else { return false };
+    unsafe { std::ptr::copy_nonoverlapping([x, y, radius].as_ptr(), out, 3) };
+    true
+}
+
+/// Whether a point is on a control
+///
+/// # Safety
+/// See `sl_touch_resize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_hit(t: *const TouchPad, x: f32, y: f32) -> bool { unsafe { &*t }.hit(x, y).is_some() }
+
+/// Phase 0 is down, 1 a move and 2 up. False for a finger that came down on no control.
+///
+/// # Safety
+/// See `sl_touch_resize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_finger(t: *mut TouchPad, finger: u64, phase: u8, x: f32, y: f32) -> bool {
+    let pad = unsafe { &mut *t };
+    match phase { 0 => return pad.down(finger, x, y), 1 => pad.moved(finger, x, y), _ => pad.up(finger) }
+    true
+}
+
+/// The device turns, in rad/s about its own axes; `turns` is how many quarters to the left it's held.
+///
+/// # Safety
+/// See `sl_touch_resize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_turned(t: *mut TouchPad, x: f32, y: f32, z: f32, turns: u8) { unsafe { &mut *t }.turned([x, y, z], turns); }
+
+/// # Safety
+/// See `sl_touch_resize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_clear(t: *mut TouchPad) { unsafe { &mut *t }.clear(); }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SLPadState { pub buttons: u32, pub lx: i16, pub ly: i16, pub rx: i16, pub ry: i16, pub lt: u8, pub rt: u8 }
+
+/// What the controls are doing now
+///
+/// # Safety
+/// See `sl_touch_resize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_touch_state(t: *const TouchPad) -> SLPadState {
+    let GamepadState { buttons, lx, ly, rx, ry, lt, rt, .. } = unsafe { &*t }.state(0);
+    SLPadState { buttons, lx, ly, rx, ry, lt, rt }
+}
+
+/// `sl_input_gamepad` for an on-screen controller, which a game's controller layout leaves alone.
+///
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_input_touch_pad(c: *const Client, id: u8, s: SLPadState) {
+    let SLPadState { buttons, lx, ly, rx, ry, lt, rt } = s;
+    let client = unsafe { &*c };
+    client.send_input(client.touch_event(GamepadState { id, buttons, lx, ly, rx, ry, lt, rt }));
 }
 
 struct CSink {

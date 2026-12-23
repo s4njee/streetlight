@@ -149,8 +149,12 @@ battery, and on the Mac its touchpad (the C interface gained `sl_input_pad_*` an
 `sl_take_lights`; Android gained `padFeedback`). *Done when:* an Xbox pad and a DualSense work on
 both. *Left:* try each with real controllers; Android's touchpad.
 
-**GAME-6 · On-screen controls for touch (M).** Virtual sticks and buttons with editable
-layouts saved per game, plus gyro aiming from the phone.
+**GAME-6 · On-screen controls for touch (M). Built 2026-12-22, not yet tried on a real screen.** Virtual sticks
+and buttons with editable layouts saved per game, plus gyro aiming from the phone.
+*Built:* the iPad, iPhone and Android viewers can draw a controller over the picture, which the host sees as
+an Xbox pad. Each control can be moved, resized, hidden or shown. The layout is kept in `games.json` by host and
+game. The device's gyro turns the right stick, always or while the left trigger is held. Touches beside the
+controls still reach the picture. *Left:* the feel on a real phone and tablet, and the gyro's direction and speed.
 
 **GAME-7 · Automatic mouse capture (M). Built 2026-12-21; the gamescope half tested live.** A game
 on a KDE host that hides the pointer now locks the Linux viewer's pointer, which sends relative

@@ -30,6 +30,16 @@ internal object RustBindings {
     external fun artwork(handle: Long, id: String): ByteArray?
     external fun appSession(handle: Long, quit: String?): String
     external fun smooth(handle: Long, smooth: Boolean)
+    external fun touchLayout(handle: Long, app: String, layout: String?): String
+    external fun touchNew(layout: String): Long
+    external fun touchFree(pad: Long)
+    external fun touchResize(pad: Long, width: Float, height: Float)
+    external fun touchFinger(pad: Long, finger: Long, phase: Int, x: Float, y: Float): Boolean
+    external fun touchTurned(pad: Long, x: Float, y: Float, z: Float, turns: Int)
+    external fun touchClear(pad: Long)
+    external fun touchSpot(pad: Long, index: Int): FloatArray?
+    external fun touchState(pad: Long): IntArray
+    external fun touchInput(handle: Long, generation: Long, pad: Long, id: Int): Boolean
     external fun gameSettings(handle: Long, app: String, settings: String?): String
     external fun stats(handle: Long): String
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
@@ -166,6 +176,15 @@ internal class NativeSession {
 
     /** Frames show as evenly as they were captured, rather than as soon as they can (GAME-8) */
     suspend fun smooth(on: Boolean) = operation { RustBindings.smooth(it, on) }
+
+    /** Where a game has its on-screen controls (GAME-6); [layout] replaces it first */
+    suspend fun touchLayout(app: String, layout: String? = null): TouchLayout =
+        operation { TouchLayout.parse(RustBindings.touchLayout(it, app, layout)) }
+
+    fun touchInput(token: Long, pad: Long, id: Int): Boolean {
+        val owner = handle.get()
+        return owner != 0L && isCurrent(token) && runCatching { RustBindings.touchInput(owner, token, pad, id) }.getOrDefault(false)
+    }
 
     /** This device's settings for one of the host's games (GAME-12); [settings] replaces them first */
     suspend fun gameSettings(app: String, settings: GameSettings? = null): GameSettings =

@@ -82,6 +82,8 @@ enum ViewerInputEvent: Equatable {
     case touch(UInt8, ViewerTouchPhase, UInt16, UInt16)
     case gamepad(UInt8, ViewerGamepadState)
     case gamepadDisconnected(UInt8)
+    /// The on-screen controller's (GAME-6)
+    case touchPad(UInt8, ViewerGamepadState)
     /// What makes the second text of the first, typed just before (DESK-11)
     case text(String, String)
     case pen(ViewerPen)
@@ -253,6 +255,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat
     func gameSettings(_ app: String) -> GameSettings
     func setGameSettings(_ app: String, _ settings: GameSettings) throws
+    func touchLayout(_ app: String) -> TouchLayout
+    func setTouchLayout(_ app: String, _ layout: TouchLayout?) throws
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat
     var resizesDisplay: Bool { get }
     /// DESK-8, for the next streams; one that can't have it fails to start.
@@ -343,6 +347,8 @@ extension ViewerPeer {
     /// The game the host keeps running; with `quit`, quits that app first.
     func appSession(quit: String?) throws -> RemoteAppSession? { nil }
     func gameSettings(_ app: String) -> GameSettings { GameSettings() }
+    func touchLayout(_ app: String) -> TouchLayout { TouchLayout() }
+    func setTouchLayout(_ app: String, _ layout: TouchLayout?) throws {}
     func setGameSettings(_ app: String, _ settings: GameSettings) throws { throw CoreError("This viewer keeps no settings for games.") }
     /// A stream of one app from `apps()`, on a monitor of its own when the host can make one.
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
@@ -495,6 +501,16 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         var error: UnsafeMutablePointer<CChar>?
         guard sl_set_game_settings(handle, app, settings.json, &error) else {
             throw CoreError(CoreClient.take(error) ?? "The settings could not be kept.")
+        }
+    }
+
+    /// Where a game has its on-screen controls (GAME-6); nil puts the usual ones back.
+    func touchLayout(_ app: String) -> TouchLayout { TouchLayout.parse(CoreClient.take(sl_touch_layout_json(handle, app))) ?? TouchLayout() }
+
+    func setTouchLayout(_ app: String, _ layout: TouchLayout?) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_set_touch_layout(handle, app, layout?.json ?? "{}", &error) else {
+            throw CoreError(CoreClient.take(error) ?? "The controls could not be kept.")
         }
     }
 
@@ -657,6 +673,8 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         case let .gamepad(id, state):
             sl_input_gamepad(handle, id, state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt)
         case let .gamepadDisconnected(id): sl_input_gamepad_disconnected(handle, id)
+        case let .touchPad(id, s):
+            sl_input_touch_pad(handle, id, SLPadState(buttons: s.buttons, lx: s.lx, ly: s.ly, rx: s.rx, ry: s.ry, lt: s.lt, rt: s.rt))
         case let .text(old, new): sl_input_text(handle, old, new)
         case let .pen(pen):
             sl_input_pen(handle, pen.x, pen.y, pen.pressure, pen.tiltX, pen.tiltY,

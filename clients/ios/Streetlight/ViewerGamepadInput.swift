@@ -128,6 +128,8 @@ final class ViewerGamepadInput {
     private var rumblePoll: Task<Void, Never>?
     private var attachments: [ObjectIdentifier: Attachment] = [:]
     private var observers: [NSObjectProtocol] = []
+    /// The number the on-screen controller has (GAME-6)
+    private var onScreen: UInt8?
 
     init(emit: @escaping (ViewerInputEvent) -> Void, rumble: @escaping () -> [ViewerRumble] = { [] }) {
         self.emit = emit
@@ -165,7 +167,21 @@ final class ViewerGamepadInput {
         }
     }
 
+    /// A number for the on-screen controller that no other has, or nil when four are connected.
+    func numberOnScreen() -> UInt8? {
+        if onScreen == nil { onScreen = (UInt8(0)..<UInt8(4)).last { id in !attachments.values.contains { $0.id == id } } }
+        return onScreen
+    }
+
+    /// The on-screen controller is gone.
+    func leaveScreen() {
+        guard let id = onScreen else { return }
+        onScreen = nil
+        emit(.gamepadDisconnected(id))
+    }
+
     func stop() {
+        onScreen = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         rumblePoll?.cancel()
@@ -185,7 +201,7 @@ final class ViewerGamepadInput {
     private func attach(_ controller: GCController) {
         let key = ObjectIdentifier(controller)
         guard !observers.isEmpty, attachments[key] == nil, let pad = controller.extendedGamepad,
-              let id = (UInt8(0)..<UInt8(4)).first(where: { id in !attachments.values.contains { $0.id == id } }) else { return }
+              let id = (UInt8(0)..<UInt8(4)).first(where: { id in id != onScreen && !attachments.values.contains { $0.id == id } }) else { return }
         let token = UUID()
         controller.handlerQueue = .main
         attachments[key] = .init(id: id, token: token, pad: pad, waitForNeutral: !ViewerGamepadState.read(pad).neutral,

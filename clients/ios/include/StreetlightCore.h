@@ -32,9 +32,31 @@ char *sl_apps_json(const SLClient *c, char **err);
 char *sl_app_session_json(const SLClient *c, const char *quit, char **err);
 // This viewer's settings for a game (GAME-12): size [w,h], fps, bitrate_kbps, codec, pads
 // ("standard", "buttons", "sticks" or "both"). One left out is as for everything else.
-void sl_set_smooth(const SLClient *c, bool smooth);
 char *sl_game_settings_json(const SLClient *c, const char *app);
 bool sl_set_game_settings(const SLClient *c, const char *app, const char *json, char **err);
+// Frames evenly spaced rather than as soon as they come (GAME-8).
+void sl_set_smooth(const SLClient *c, bool smooth);
+// A controller drawn on the screen (GAME-6). A layout is {"controls": [{"control", "x", "y",
+// "size"}], "gyro": "off" | "aiming" | "always", "gyro_speed"}, in points from the left and top
+// edges or, when negative, the right and bottom ones. Saving {} puts the usual one back.
+char *sl_touch_layout_json(const SLClient *c, const char *app);
+bool sl_set_touch_layout(const SLClient *c, const char *app, const char *json, char **err);
+typedef struct SLTouchPad SLTouchPad;
+typedef struct { uint32_t buttons; int16_t lx, ly, rx, ry; uint8_t lt, rt; } SLPadState;
+SLTouchPad *sl_touch_new(const char *layout_json);
+void sl_touch_free(SLTouchPad *t);
+void sl_touch_resize(SLTouchPad *t, float width, float height);
+// Where to draw the layout's index-th control: x, y and radius. False past the last.
+bool sl_touch_spot(const SLTouchPad *t, size_t index, float *out);
+bool sl_touch_hit(const SLTouchPad *t, float x, float y);
+// phase: 0 down, 1 move, 2 up. False for a finger that came down on no control.
+bool sl_touch_finger(SLTouchPad *t, uint64_t finger, uint8_t phase, float x, float y);
+// rad/s about the device's own axes; turns: quarters to the left it's held from upright.
+void sl_touch_turned(SLTouchPad *t, float x, float y, float z, uint8_t turns);
+void sl_touch_clear(SLTouchPad *t);
+SLPadState sl_touch_state(const SLTouchPad *t);
+// Not subject to the game's controller layout. Disconnect with sl_input_gamepad_disconnected.
+void sl_input_touch_pad(const SLClient *c, uint8_t id, SLPadState state);
 intptr_t sl_app_artwork(const SLClient *c, const char *id, uint8_t *out, size_t capacity, char **err);
 char *sl_start(const SLClient *c, const char *request_json, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
 // configure runs synchronously before any media callback. Return false to reject the format.

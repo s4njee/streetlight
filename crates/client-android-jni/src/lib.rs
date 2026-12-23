@@ -18,6 +18,7 @@ use jni::{
     sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 use serde_json::{Value, json};
+use streetlight_client_core::touch::TouchPad;
 use streetlight_client_core::{
     ChatAction, ChatReply, Client, ClientCaps, ClipboardAction, ClipboardContent, ConnectOptions, FileJob, DisplayTarget, InputEvent, KeyframeRequester, MediaSink,
     StreamInfo, StreamRequest, VideoFrame,
@@ -761,6 +762,92 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_appSession(
         let peer = lookup(handle)?.peer()?;
         let session = if quit.is_null() { peer.app_session()? } else { peer.quit_app(&string(env, &quit)?)? };
         output(env, serde_json::to_value(session)?)
+    })
+}
+
+/// Where a game has its on-screen controls (GAME-6); `layout` replaces it first.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchLayout(env: JNIEnv, _: JObject, handle: jlong, app: JString, layout: JString) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let peer = lookup(handle)?.peer()?;
+        let app = string(env, &app)?;
+        if !layout.is_null() { peer.set_touch_layout(&app, serde_json::from_str(&string(env, &layout)?)?)?; }
+        output(env, serde_json::to_value(peer.touch_layout(&app))?)
+    })
+}
+
+/// An on-screen controller. The view that made it uses it on its own thread, and frees it.
+fn touch_pad<'a>(pad: jlong) -> Result<&'a mut TouchPad> {
+    anyhow::ensure!(pad != 0, "the on-screen controller is gone");
+    // SAFETY: a non-zero value is what `touchNew` gave the one view that uses it, on one thread.
+    Ok(unsafe { &mut *(pad as *mut TouchPad) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchNew(env: JNIEnv, _: JObject, layout: JString) -> jlong {
+    call(env, 0, |env| Ok(Box::into_raw(Box::new(TouchPad::new(serde_json::from_str(&string(env, &layout)?)?))) as jlong))
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchFree(env: JNIEnv, _: JObject, pad: jlong) {
+    // SAFETY: as in `touch_pad`, and the view doesn't use it again.
+    call(env, (), |_| { drop(unsafe { Box::from_raw(touch_pad(pad)?) }); Ok(()) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchResize(env: JNIEnv, _: JObject, pad: jlong, width: f32, height: f32) {
+    call(env, (), |_| { touch_pad(pad)?.resize(width, height); Ok(()) })
+}
+
+/// Phase 0 is down, 1 a move and 2 up. False for a finger that came down on no control.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchFinger(env: JNIEnv, _: JObject, pad: jlong, finger: jlong, phase: jint, x: f32, y: f32) -> jboolean {
+    call(env, 0, |_| {
+        let pad = touch_pad(pad)?;
+        match phase { 0 => return Ok(pad.down(finger as u64, x, y).into()), 1 => pad.moved(finger as u64, x, y), _ => pad.up(finger as u64) }
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchTurned(env: JNIEnv, _: JObject, pad: jlong, x: f32, y: f32, z: f32, turns: jint) {
+    call(env, (), |_| { touch_pad(pad)?.turned([x, y, z], turns.rem_euclid(4) as u8); Ok(()) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchClear(env: JNIEnv, _: JObject, pad: jlong) {
+    call(env, (), |_| { touch_pad(pad)?.clear(); Ok(()) })
+}
+
+/// Where to draw the layout's `index`th control: x, y and radius
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchSpot(env: JNIEnv, _: JObject, pad: jlong, index: jint) -> jni::sys::jfloatArray {
+    call(env, std::ptr::null_mut(), |env| {
+        let Some((x, y, radius)) = touch_pad(pad)?.drawn(index as usize) else { return Ok(std::ptr::null_mut()) };
+        let out = env.new_float_array(3)?;
+        env.set_float_array_region(&out, 0, &[x, y, radius])?;
+        Ok(out.into_raw())
+    })
+}
+
+/// Buttons, left stick, right stick and triggers
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchState(env: JNIEnv, _: JObject, pad: jlong) -> jni::sys::jintArray {
+    call(env, std::ptr::null_mut(), |env| {
+        let s = touch_pad(pad)?.state(0);
+        let out = env.new_int_array(7)?;
+        env.set_int_array_region(&out, 0, &[s.buttons as i32, s.lx.into(), s.ly.into(), s.rx.into(), s.ry.into(), s.lt.into(), s.rt.into()])?;
+        Ok(out.into_raw())
+    })
+}
+
+/// Sends the on-screen controller as it is now, as controller `id`.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_touchInput(env: JNIEnv, _: JObject, handle: jlong, generation: jlong, pad: jlong, id: jint) -> jboolean {
+    call(env, 0, |_| {
+        let viewer = lookup(handle)?;
+        let event = viewer.peer()?.touch_event(touch_pad(pad)?.state(id as u8));
+        Ok(viewer.input(generation, event).into())
     })
 }
 

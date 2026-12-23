@@ -166,10 +166,10 @@ mod tests {
         }
         assert!(media.push_video(1, frame(false, 9, 32)));
         assert!(!media.push_video(1, frame(false, 10, 32)));
-        let mut out = [0; 64];
+        let mut out = [0; HEADER_BYTES + 32];
         assert_eq!(media.poll(1, &mut out, false), NO_PACKET);
         media.push_video(1, frame(true, 11, 32));
-        assert_eq!(media.poll(1, &mut out, false), 64);
+        assert_eq!(media.poll(1, &mut out, false), HEADER_BYTES as i32 + 32);
         assert_eq!(i64::from_le_bytes(out[16..24].try_into().unwrap()), 11);
     }
 
@@ -181,7 +181,7 @@ mod tests {
         let mut header = [0; HEADER_BYTES];
         assert_eq!(media.poll(5, &mut header, false), RESIZE);
         assert_eq!(i64::from_le_bytes(header[..8].try_into().unwrap()), 33);
-        assert_eq!(media.poll(5, &mut [0; 80], false), 73);
+        assert_eq!(media.poll(5, &mut [0; 80], false), HEADER_BYTES as i32 + 33);
         media.reset(6);
         media.push_video(5, frame(true, 2, 33));
         assert_eq!(media.poll(5, &mut header, false), STALE);
@@ -200,11 +200,11 @@ mod tests {
         }
         media.push_audio(8, None);
         assert_eq!(media.queue.lock().unwrap().audio.len(), AUDIO_LIMIT);
-        let mut out = [0; 64];
+        let mut out = [0; HEADER_BYTES + 32];
         for _ in 1..AUDIO_LIMIT {
-            assert_eq!(media.poll(8, &mut out, true), 34);
+            assert_eq!(media.poll(8, &mut out, true), HEADER_BYTES as i32 + 2);
         }
-        assert_eq!(media.poll(8, &mut out, true), 32);
+        assert_eq!(media.poll(8, &mut out, true), HEADER_BYTES as i32);
         assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), 1);
     }
 }

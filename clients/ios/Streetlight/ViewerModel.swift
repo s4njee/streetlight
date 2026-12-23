@@ -99,6 +99,16 @@ final class ViewerModel: ObservableObject {
     /// While the PC is locked: that the picture is paused, or that its password may be typed
     @Published private(set) var lockMessage: String?
     @Published private(set) var quality = ViewerQuality.balanced
+    /// A controller drawn over the picture (GAME-6), while this device controls or plays along
+    @Published var touchControls = UserDefaults.standard.bool(forKey: "touchControls") {
+        didSet {
+            UserDefaults.standard.set(touchControls, forKey: "touchControls")
+            if touchControls { loadTouchLayout() } else { gamepads.leaveScreen() }
+        }
+    }
+    @Published var touchLayout = TouchLayout()
+    @Published private(set) var touchEditing = false
+    @Published private(set) var touchProblem: String?
     /// How frames that arrive unevenly show (GAME-8)
     @Published var pacing = FramePacing.kept {
         didSet { FramePacing.kept = pacing; current?.peer?.setPacing(pacing); media?.view.show(pacing, fps: pictureMode.fps) }
@@ -446,7 +456,9 @@ final class ViewerModel: ObservableObject {
                     self.format = format
                     self.displayList = displays
                     self.displayTarget = target
+                    self.touchEditing = false
                     self.runningApp = app
+                    self.loadTouchLayout()
                     self.wantedApp = app // A codec fallback restarts the same thing.
                     if let app, let game = self.hostGame, game.id != app { self.hostGame = nil }
                     self.loadApps(attempt)
@@ -663,6 +675,7 @@ final class ViewerModel: ObservableObject {
         if on {
             guard current?.peer?.armInput() == true else { return }
             playsAlong = true
+            loadTouchLayout()
             gamepads.start()
         } else {
             playsAlong = false
@@ -861,11 +874,43 @@ final class ViewerModel: ObservableObject {
 
     func disconnect() { end() }
 
+    var canTouchPlay: Bool { hasGamepad && (controlAvailable || playsAlong) }
+    var touchControlsShown: Bool { phase == .viewing && (touchEditing || (touchControls && hasGamepad && (controlArmed || playsAlong))) }
+
+    private func loadTouchLayout() {
+        guard !touchEditing, let peer = current?.peer else { return }
+        touchLayout = peer.touchLayout(runningApp ?? "desktop")
+    }
+
+    func editTouch(_ on: Bool, save: Bool = false) {
+        touchProblem = nil
+        if on {
+            pauseControl()
+            loadTouchLayout()
+        } else if save, let peer = current?.peer {
+            do { try peer.setTouchLayout(runningApp ?? "desktop", touchLayout) } catch { touchProblem = error.localizedDescription; return }
+        }
+        touchEditing = on
+        if !on { loadTouchLayout() }
+    }
+
+    func resetTouchLayout() {
+        guard let peer = current?.peer else { return }
+        do { try peer.setTouchLayout(runningApp ?? "desktop", nil) } catch { touchProblem = error.localizedDescription; return }
+        touchLayout = peer.touchLayout(runningApp ?? "desktop")
+    }
+
+    func touched(_ state: ViewerGamepadState) {
+        guard hasGamepad, !touchEditing, playsAlong || (controlAvailable && controlArmed), let id = gamepads.numberOnScreen() else { return }
+        current?.peer?.sendInput(.touchPad(id, state))
+    }
+
     func toggleControl() {
         if controlArmed { pauseControl(); return }
         guard controlAvailable, current?.peer?.armInput() == true else { return }
         controlArmed = true
         playsAlong = false
+        loadTouchLayout()
         if hasGamepad { gamepads.start() }
     }
 
@@ -952,7 +997,7 @@ final class ViewerModel: ObservableObject {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         switch event {
         case .button, .scroll: current?.peer?.sendInput(event)
-        case .key, .position, .move, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
+        case .key, .touchPad, .position, .move, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
         }
     }
 
@@ -1230,6 +1275,7 @@ final class ViewerModel: ObservableObject {
         apps = []
         hostGame = nil
         artwork = [:]
+        touchEditing = false
         runningApp = nil
         wantedApp = nil
         appsLoaded = nil

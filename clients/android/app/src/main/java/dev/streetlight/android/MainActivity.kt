@@ -209,10 +209,11 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             if (spec != null && phase in listOf(ViewerModel.Phase.Viewing, ViewerModel.Phase.Starting, ViewerModel.Phase.Reconnecting)) {
                 Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black), contentAlignment = Alignment.Center) {
                     AndroidView(factory = { context ->
-                        RemoteViewport(context, spec, model).also { viewport = it }
+                        TouchControls(context, RemoteViewport(context, spec, model).also { viewport = it }, model)
                     }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = {
-                        if (viewport === it) viewport = null
-                    }, update = { it.sync(spec) })
+                        if (viewport === it.viewport) viewport = null
+                    }, update = { it.viewport.sync(spec); it.sync(model.touchLayout, model.touchShown, model.touchEditing) })
+                    if (model.touchEditing) TouchEditor(model)
                     if (phase != ViewerModel.Phase.Viewing || model.metrics.presented == 0) {
                         Box(Modifier.matchParentSize().background(Color.Black), contentAlignment = Alignment.Center) {
                             Text(when (phase) {
@@ -239,7 +240,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                 .background(Color(0xCC000000), RoundedCornerShape(6.dp)).padding(8.dp))
                     }
                     if (fullscreen) {
-                        Surface(Modifier.align(Alignment.TopEnd), color = Chrome) {
+                        Surface(Modifier.align(if (model.touchShown) Alignment.TopCenter else Alignment.TopEnd), color = Chrome) {
                             Row {
                                 if (model.controlling) TextButton(onClick = model::pauseControl,
                                     modifier = Modifier.semantics { contentDescription = "Pause control" }) {
@@ -264,7 +265,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                 }
                 if (phase == ViewerModel.Phase.Viewing && (!fullscreen || controlsRevealed)) {
                     SessionStrip(model, viewport, showReport, fullscreen) {
-                        model.pauseControl()
+                        if (!model.touchShown) model.pauseControl()
                         controlsRevealed = false
                         setFullscreen(!fullscreen)
                     }
@@ -355,6 +356,65 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             },
             dismissButton = { TextButton(onClick = { report = null }) { Text("Close") } },
         )
+    }
+}
+
+/** The bar that changes the on-screen controller (GAME-6), over the picture */
+@Composable private fun TouchEditor(model: ViewerModel) {
+    var adding by remember { mutableStateOf(false) }
+    var gyro by remember { mutableStateOf(false) }
+    val layout = model.touchLayout
+    val selected = model.touchSelected
+    fun resize(by: Float) {
+        model.touchLayout = layout.copy(controls = layout.controls.map {
+            if (it.control == selected) it.copy(size = (it.size * by).coerceIn(0.5f, 2.5f)) else it
+        })
+    }
+    Surface(color = Chrome, shape = RoundedCornerShape(12.dp)) {
+        Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(TouchLayout.name(selected) ?: "Drag a control to move it")
+            Row {
+                TextButton(enabled = selected != null, onClick = { resize(1 / 1.15f) }) { Text("Smaller") }
+                TextButton(enabled = selected != null, onClick = { resize(1.15f) }) { Text("Larger") }
+                TextButton(enabled = selected != null, onClick = {
+                    model.touchLayout = layout.copy(controls = layout.controls.filter { it.control != selected })
+                    model.touchSelected = null
+                }) { Text("Hide") }
+            }
+            Row {
+                Box {
+                    TextButton(onClick = { adding = true }) { Text("Show") }
+                    DropdownMenu(expanded = adding, onDismissRequest = { adding = false }) {
+                        TouchLayout.all.filter { (control) -> layout.controls.none { it.control == control } }.forEach { (control, _, name) ->
+                            DropdownMenuItem(text = { Text(name) }, onClick = {
+                                adding = false
+                                model.touchLayout = layout.copy(controls = layout.controls + TouchLayout.Place(control, 200f, 200f))
+                                model.touchSelected = control
+                            })
+                        }
+                    }
+                }
+                Box {
+                    TextButton(onClick = { gyro = true }) { Text("Gyro aiming") }
+                    DropdownMenu(expanded = gyro, onDismissRequest = { gyro = false }) {
+                        TouchLayout.Gyro.entries.forEach { choice ->
+                            DropdownMenuItem(text = { Text(choice.label + if (layout.gyro == choice) " (selected)" else "") },
+                                onClick = { gyro = false; model.touchLayout = layout.copy(gyro = choice) })
+                        }
+                        HorizontalDivider(color = Rule)
+                        listOf(0.5f, 1f, 1.5f, 2f, 3f).forEach { speed ->
+                            DropdownMenuItem(text = { Text("Speed $speed×" + if (layout.gyroSpeed == speed) " (selected)" else "") },
+                                onClick = { gyro = false; model.touchLayout = layout.copy(gyroSpeed = speed) })
+                        }
+                    }
+                }
+                TextButton(onClick = model::resetTouchLayout) { Text("Reset") }
+            }
+            Row {
+                TextButton(onClick = { model.endTouchEditing(false) }) { Text("Cancel") }
+                Button(onClick = { model.endTouchEditing(true) }) { Text("Save") }
+            }
+        }
     }
 }
 
@@ -645,6 +705,12 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                             text = { Text(preset.label + if (model.quality == preset) " (selected)" else "") },
                             onClick = { options = false; model.chooseQuality(preset) },
                         )
+                    }
+                    if (model.canTouchPlay) {
+                        HorizontalDivider(color = Rule)
+                        DropdownMenuItem(text = { Text("On-screen controller" + if (model.touchControls) " (on)" else "") },
+                            onClick = { options = false; model.chooseTouchControls(!model.touchControls) })
+                        DropdownMenuItem(text = { Text("Change the on-screen controller…") }, onClick = { options = false; model.editTouch() })
                     }
                     HorizontalDivider(color = Rule)
                     listOf(false to "Lowest latency", true to "Smoothest").forEach { (smooth, label) ->

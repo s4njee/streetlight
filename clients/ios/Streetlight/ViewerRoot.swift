@@ -309,6 +309,7 @@ struct ViewerRoot: View {
                             // A file or folder dropped here from another app goes to the desktop (DESK-4).
                             .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
+                    if model.touchControlsShown { TouchControls(model: model) }
                     if model.phase == .viewing, model.microphoneOn {
                         MicrophoneMark().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
@@ -340,6 +341,7 @@ struct ViewerRoot: View {
                             .frame(width: 48, height: 48)
                             .background(.regularMaterial, in: Circle())
                             .padding()
+                            .frame(maxWidth: model.touchControlsShown ? .infinity : nil, alignment: .top) // clear of the triggers
                     }
                 }
                 if !fullscreen {
@@ -411,7 +413,7 @@ struct ViewerRoot: View {
                     .accessibilityIdentifier("viewers")
                 }
                 Button("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    model.pauseControl()
+                    if !model.touchControlsShown { model.pauseControl() }
                     fullscreen = true
                 }
                 .labelStyle(.iconOnly)
@@ -675,6 +677,10 @@ struct ViewerRoot: View {
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("framePacing")
+            if model.canTouchPlay {
+                Toggle("On-screen controller", isOn: $model.touchControls).accessibilityIdentifier("touchControlsToggle")
+                Button("Change the on-screen controller…") { model.editTouch(true) }.accessibilityIdentifier("editTouchControls")
+            }
             if model.canChooseHighMotion {
                 Button(model.pictureMode == .standard ? "Try 1080p at 60 fps (restarts video)" : "Use standard playback (restarts video)") {
                     model.selectPictureMode(model.pictureMode == .standard ? .highMotion : .standard)

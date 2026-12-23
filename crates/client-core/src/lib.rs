@@ -18,6 +18,7 @@ pub mod discovery;
 pub mod ffi;
 pub mod store;
 pub mod games;
+pub mod touch;
 mod pacing;
 pub use pacing::Pacing;
 
@@ -1251,6 +1252,24 @@ impl Client {
         let mut game = self.game.lock().unwrap();
         if game.0.as_deref() == Some(app) { game.1 = pads; }
         Ok(())
+    }
+
+    /// Where a game has its on-screen controls on this device (GAME-6)
+    pub fn touch_layout(&self, app: &str) -> touch::TouchLayout {
+        games::Games::load(&self.data_dir).touch(&self.host_fingerprint, app)
+    }
+
+    pub fn set_touch_layout(&self, app: &str, layout: touch::TouchLayout) -> Result<()> {
+        let mut saved = games::Games::load(&self.data_dir);
+        saved.set_touch(&self.host_fingerprint, app, layout);
+        saved.save(&self.data_dir)?;
+        Ok(())
+    }
+
+    /// The event for an on-screen controller: its buttons say what they do, so the layout this
+    /// viewer's own controllers have in the game, which is its own reverse, is taken out again.
+    pub fn touch_event(&self, state: streetlight_proto::control::GamepadState) -> InputEvent {
+        self.game.lock().unwrap().1.apply(InputEvent::Gamepad(state))
     }
 
     /// Whether the host types any text (DESK-11): `InputEvent::Text`, of any length here, with

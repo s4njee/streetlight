@@ -277,6 +277,62 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { runCatching { peer.smooth(on) } }
     }
 
+    /** A controller drawn over the picture (GAME-6), while this device controls or plays along */
+    var touchControls by mutableStateOf(prefs.getBoolean("touch_controls", false))
+        private set
+    var touchLayout by mutableStateOf(TouchLayout())
+    var touchEditing by mutableStateOf(false)
+        private set
+    /** The control picked while editing */
+    var touchSelected by mutableStateOf<String?>(null)
+    val canTouchPlay get() = canControl || playsAlong
+    val touchShown get() = phase == Phase.Viewing && (touchEditing || (touchControls && (controlling || playsAlong)))
+
+    fun chooseTouchControls(on: Boolean) {
+        touchControls = on
+        prefs.edit().putBoolean("touch_controls", on).apply()
+        if (on) loadTouchLayout() else controllers.leaveScreen()
+    }
+
+    private fun loadTouchLayout() { if (!touchEditing) keepTouchLayout(null) }
+
+    /** [layout] is kept for the game on screen, and `{}` puts the usual one back. */
+    private fun keepTouchLayout(layout: String?, done: () -> Unit = {}) {
+        val peer = session ?: return
+        val app = runningApp ?: "desktop"
+        viewModelScope.launch {
+            try {
+                val kept = peer.touchLayout(app, layout)
+                if (session !== peer || app != (runningApp ?: "desktop")) return@launch
+                touchLayout = kept
+                done()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer && layout != null) note(failure.message ?: "The controls could not be kept.")
+            }
+        }
+    }
+
+    fun editTouch() {
+        pauseControl()
+        keepTouchLayout(null) { touchSelected = null; touchEditing = true }
+    }
+
+    fun endTouchEditing(save: Boolean) {
+        if (save) keepTouchLayout(touchLayout.json()) { touchEditing = false }
+        else { touchEditing = false; loadTouchLayout() }
+    }
+
+    fun resetTouchLayout() { touchSelected = null; keepTouchLayout("{}") }
+
+    /** Sends the on-screen controller as it is now. */
+    fun touched(pad: Long): Boolean {
+        val info = stream ?: return false
+        if (touchEditing || !(controlling || playsAlong)) return false
+        return session?.touchInput(info.generation, pad, controllers.numberOnScreen() ?: return false) == true
+    }
+
     /** What this device remembers for the host's games (GAME-12), by app id */
     var gameSettings by mutableStateOf<Map<String, GameSettings>>(emptyMap())
         private set
@@ -605,7 +661,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 send = filesSupported && info.fileReceive, receive = filesSupported && info.fileSend)
             surfaceMissingSince = SystemClock.elapsedRealtime()
             if (app == null) selectedDisplay = if (ownMonitor) null else target
+            touchEditing = false
             runningApp = app
+            loadTouchLayout()
             if (app != null && hostGame?.id != app) hostGame = null
             directTouch = false
             error = null
@@ -809,6 +867,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         if (on) {
             if (session?.controlGate(info!!.generation, true) != true) return
             playsAlong = true
+            loadTouchLayout()
             startControllers(info!!.generation)
         } else {
             playsAlong = false
@@ -1313,6 +1372,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         microphoneOffered = false
         useSettings(null)
         gameSettings = emptyMap()
+        touchEditing = false
         // Ending the session finishes the recording's file; it moves once the session closed.
         val unsaved = recording
         recordingJob?.cancel()
@@ -1404,6 +1464,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         controlling = session?.controlGate(info.generation, true) == true
         if (controlling) {
             playsAlong = false
+            loadTouchLayout()
             startControllers(info.generation)
         }
         return controlling

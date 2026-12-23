@@ -86,6 +86,7 @@ Streetlight does it the other way round:
 | The device as a trackpad and keyboard, with no picture*§ | ➖ | ✅ | ➖ | ✅ |
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
+| A controller drawn on the screen, laid out for each game, with gyro aiming | ➖ | ✅ | ➖ | ✅ |
 | The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Clipboard with formatted text and pictures, chat | ✅ | ✅ | ✅ | ✅ |

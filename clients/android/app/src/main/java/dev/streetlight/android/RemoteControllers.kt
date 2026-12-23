@@ -64,6 +64,8 @@ internal class RemoteControllers(context: Context) {
     private var send: ((String, JSONObject) -> Boolean)? = null
     private var dualSense = false
     private var started = 0L
+    /** The number the on-screen controller has (GAME-6) */
+    private var onScreen: Int? = null
 
     private val devices = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {}
@@ -89,6 +91,19 @@ internal class RemoteControllers(context: Context) {
         pads.values.forEach { detach(it, disconnect = false) }
         pads.clear()
         send = null
+        onScreen = null
+    }
+
+    /** A number for the on-screen controller that no other has, or null when four are connected. */
+    fun numberOnScreen(): Int? {
+        if (send == null) return null
+        return onScreen ?: (3 downTo 0).firstOrNull { n -> pads.values.none { it.id == n } }.also { onScreen = it }
+    }
+
+    /** The on-screen controller is gone. */
+    fun leaveScreen() {
+        onScreen?.let { send?.invoke("GamepadDisconnected", JSONObject().put("id", it)) }
+        onScreen = null
     }
 
     private fun detach(pad: Pad, disconnect: Boolean) {
@@ -105,7 +120,7 @@ internal class RemoteControllers(context: Context) {
     private fun pad(device: InputDevice?): Pad? {
         if (device == null || !isController(device)) return null
         pads[device.id]?.let { return it }
-        val id = (0..3).firstOrNull { n -> pads.values.none { it.id == n } } ?: return null
+        val id = (0..3).firstOrNull { n -> n != onScreen && pads.values.none { it.id == n } } ?: return null
         val kind = if (!dualSense || device.vendorId != SONY) Kind.Xbox else when (device.productId) {
             DUALSENSE -> Kind.DualSense
             DUALSENSE_EDGE -> Kind.DualSenseEdge

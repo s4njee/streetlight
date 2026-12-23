@@ -54,6 +54,49 @@ final class ViewerAddressTests: XCTestCase {
         XCTAssertFalse(state.neutral)
     }
 
+    @MainActor func testTheOnScreenControllerLeavesTheRestOfThePictureAlone() throws {
+        let layout = TouchLayout(controls: [.init(control: "a", x: -60, y: -60), .init(control: "left_stick", x: 90, y: -90)])
+        XCTAssertEqual(TouchLayout.parse(layout.json), layout)
+        let view = TouchControlsView(frame: CGRect(x: 0, y: 0, width: 800, height: 400))
+        view.show(layout, editing: false, selected: nil)
+        view.layoutIfNeeded()
+        XCTAssertTrue(view.point(inside: CGPoint(x: 740, y: 340), with: nil))
+        XCTAssertFalse(view.point(inside: CGPoint(x: 400, y: 200), with: nil))
+        // Dragged past the middle, a control is measured from the edges it's nearest now.
+        view.show(layout, editing: true, selected: "a")
+        view.drag(0, to: CGPoint(x: 100, y: 5))
+        XCTAssertEqual(view.layout.controls[0].x, 100)
+        XCTAssertEqual(view.layout.controls[0].y, 27)
+
+        let pad = TouchPad(layout)
+        pad.resize(CGSize(width: 800, height: 400))
+        XCTAssertTrue(pad.finger(1, 0, CGPoint(x: 740, y: 340)))
+        XCTAssertTrue(pad.finger(2, 0, CGPoint(x: 90, y: 310)))
+        pad.finger(2, 1, CGPoint(x: 90, y: 100))
+        XCTAssertEqual(pad.state, ViewerGamepadState(buttons: 1, lx: 0, ly: 32767, rx: 0, ry: 0, lt: 0, rt: 0))
+        pad.clear()
+        XCTAssertTrue(pad.state.neutral)
+        XCTAssertEqual(TouchControlsView.turns(.landscapeRight), 1)
+    }
+
+    /// What SwiftUI does with a touch beside the controls: it must reach the view underneath.
+    @MainActor func testTouchesBesideTheControlsReachThePicture() throws {
+        struct Below: UIViewRepresentable {
+            let view: UIView
+            func makeUIView(context: Context) -> UIView { view }
+            func updateUIView(_ view: UIView, context: Context) {}
+        }
+        let below = UIView(), above = TouchControlsView()
+        above.show(TouchLayout(controls: [.init(control: "a", x: 60, y: 60)]), editing: false, selected: nil)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        window.rootViewController = UIHostingController(rootView: ZStack { Below(view: below); Below(view: above) }.ignoresSafeArea())
+        window.isHidden = false
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertTrue(window.hitTest(above.convert(CGPoint(x: 60, y: 60), to: window), with: nil) === above)
+        XCTAssertTrue(window.hitTest(above.convert(CGPoint(x: 200, y: 200), to: window), with: nil) === below)
+    }
+
     func testRumbleCommandMapsToMotorStrengthAndTime() {
         let full = ViewerRumble(id: 0, low: 65535, high: 0, durationMs: 400)
         XCTAssertEqual(full.lowIntensity, 1)
@@ -406,6 +449,9 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     private var settings: [String: GameSettings] = [:]
     func gameSettings(_ app: String) -> GameSettings { lock.withLock { settings[app] ?? GameSettings() } }
     func setGameSettings(_ app: String, _ new: GameSettings) throws { lock.withLock { settings[app] = new } }
+    private var layouts: [String: TouchLayout] = [:]
+    func touchLayout(_ app: String) -> TouchLayout { lock.withLock { layouts[app] ?? TouchLayout(controls: [.init(control: "a", x: -60, y: -60)]) } }
+    func setTouchLayout(_ app: String, _ layout: TouchLayout?) throws { lock.withLock { layouts[app] = layout } }
     func apps() throws -> [RemoteApp] { lock.withLock { appList } }
     static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
     func artwork(_ id: String) -> Data? { id == "steam:620" ? Self.png : nil }
