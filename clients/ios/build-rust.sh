@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
-case "${*}" in
+case "${*:-}" in
   "") targets=(aarch64-apple-ios aarch64-apple-ios-sim) ;;
   --simulator-only) targets=(aarch64-apple-ios-sim) ;;
   *) printf 'Usage: %s [--simulator-only]\n' "$0" >&2; exit 2 ;;
