@@ -1,8 +1,32 @@
 #!/usr/bin/env bash
-# HDR negotiation check on a temporary virtual output. Never capture a physical output.
+# HDR negotiation check on a temporary virtual output, in a hidden KWin with a D-Bus and a PipeWire
+# of its own, so nothing shows on the real desktop. Run it again for each KWin release (GAME-11).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${XDG_SESSION_TYPE:-} == wayland ]] || exit 1
+if [[ -z ${SL_HDR_STAGE:-} ]]; then
+    N=$(mktemp -d /tmp/slh.XXXX)
+    trap 'rm -rf "$N"' EXIT
+    mkdir -m700 "$N/run"
+    kwin_wayland --version
+    env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$N/run" SL_HDR_STAGE=sealed SL_HDR_RESULT="$N/result.log" \
+        timeout 60 unshare -rnm "$0" > "$N/kwin.log" 2>&1 || true
+    cat "$N/result.log" 2>/dev/null || tail -20 "$N/kwin.log"
+    grep -q '^PASS' "$N/result.log"
+    exit
+fi
+if [[ $SL_HDR_STAGE == sealed ]]; then
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+    pipewire & PW=$!
+    trap 'kill $PW $WP 2>/dev/null || true' EXIT
+    WP=
+    for _ in {1..50}; do [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break; sleep .1; done
+    wireplumber & WP=$!
+    env -u DBUS_SESSION_BUS_ADDRESS SL_HDR_STAGE=inside XDG_SESSION_TYPE=wayland QT_QPA_PLATFORM=wayland KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 \
+        dbus-run-session -- kwin_wayland --virtual --socket sl-hdr --width 1280 --height 720 \
+        --no-kactivities --exit-with-session "$PWD/scripts/hdr-smoke.sh"
+    exit
+fi
+exec > "$SL_HDR_RESULT" 2>&1
 S=$(mktemp -d /tmp/streetlight-hdr.XXXXXXXX)
 export XDG_CONFIG_HOME="$S/config"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"

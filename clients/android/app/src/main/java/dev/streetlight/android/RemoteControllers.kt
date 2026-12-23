@@ -51,6 +51,7 @@ internal class RemoteControllers(context: Context) {
         var armed = false
         var sent: State? = null
         var battery: Pair<Int, Boolean>? = null
+        var fingers: List<Pair<Int, Int>?> = listOf(null, null)
         var motion: Motion? = null
         var lights: Any? = null // LightsManager.LightsSession on Android 12 and later
 
@@ -168,6 +169,50 @@ internal class RemoteControllers(context: Context) {
         pad.hat = (if (y < -0.5f) 1 shl 11 else 0) or (if (y > 0.5f) 1 shl 12 else 0) or
             (if (x < -0.5f) 1 shl 13 else 0) or (if (x > 0.5f) 1 shl 14 else 0)
         update(pad)
+        return true
+    }
+
+    /**
+     * Whether a DualSense is in use whose touchpad only this app can read, by taking Android's
+     * pointer. With a mouse or trackpad connected, that would take it too, so then it stays.
+     */
+    val wantsPointer get() = pads.values.any { it.kind != Kind.Xbox } && InputDevice.getDeviceIds().none { id ->
+        InputDevice.getDevice(id)?.let { !it.isVirtual && it.isEnabled && it.vendorId != SONY &&
+            it.sources and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE } == true
+    }
+
+    /**
+     * Fingers on a DualSense's touchpad (GAME-5), which Android gives an app that took the
+     * pointer. False for any other device. The touchpad can be an input device of its own, so
+     * it's matched to its controller by descriptor, or else by product.
+     */
+    fun touchpad(event: MotionEvent): Boolean {
+        val device = event.device ?: return false
+        if (send == null || device.vendorId != SONY || !event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return false
+        val pad = pads[device.id] ?: pads.values.filter { it.kind != Kind.Xbox }.let { all ->
+            fun find(test: (InputDevice) -> Boolean) = all.firstOrNull { pad -> InputDevice.getDevice(pad.device)?.let(test) == true }
+            find { it.descriptor == device.descriptor } ?: find { it.productId == device.productId }
+        } ?: return false
+        if (pad.kind == Kind.Xbox) return false
+        fun place(axis: Int, value: Float): Int {
+            val range = device.getMotionRange(axis, InputDevice.SOURCE_TOUCHPAD) ?: return 0
+            return touchpadPlace(value, range.min, range.max)
+        }
+        val lifted = when (event.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> -1
+            MotionEvent.ACTION_POINTER_UP -> event.getPointerId(event.actionIndex)
+            else -> null
+        }
+        val fingers = arrayOfNulls<Pair<Int, Int>>(2)
+        if (lifted != -1) repeat(event.pointerCount) { n ->
+            val id = event.getPointerId(n)
+            if (id in 0..1 && id != lifted)
+                fingers[id] = place(MotionEvent.AXIS_X, event.getX(n)) to place(MotionEvent.AXIS_Y, event.getY(n))
+        }
+        pad.keys = flag(pad.keys, TOUCHPAD, event.buttonState and MotionEvent.BUTTON_PRIMARY != 0)
+        update(pad)
+        val now = fingers.toList()
+        if (pad.sent != null && now != pad.fingers && send?.invoke("PadTouchpad", touchpadJson(pad.id, now)) == true) pad.fingers = now
         return true
     }
 
@@ -302,6 +347,8 @@ internal class RemoteControllers(context: Context) {
         const val SONY = 0x054C
         const val DUALSENSE = 0x0CE6
         const val DUALSENSE_EDGE = 0x0DF2
+        /** Pressing the touchpad down, in the core's `pad_buttons` */
+        const val TOUCHPAD = 1 shl 15
 
         /** Android key codes and their `pad_buttons` bit; L2 and R2 become full triggers. */
         val buttons = mapOf(
@@ -321,6 +368,13 @@ internal class RemoteControllers(context: Context) {
 
         fun stick(value: Float): Int =
             if (!value.isFinite() || abs(value) <= 0.05f) 0 else (value.coerceIn(-1f, 1f) * 32767).toInt()
+
+        /** A place on the touchpad as 0 to 65535 */
+        fun touchpadPlace(value: Float, min: Float, max: Float): Int =
+            if (max <= min || !value.isFinite()) 0 else ((value - min) / (max - min) * 65535).coerceIn(0f, 65535f).toInt()
+
+        fun touchpadJson(id: Int, fingers: List<Pair<Int, Int>?>): JSONObject = JSONObject().put("id", id)
+            .put("fingers", JSONArray(fingers.map { it?.let { (x, y) -> JSONArray(listOf(x, y)) } ?: JSONObject.NULL }))
 
         fun trigger(value: Float): Int = if (!value.isFinite() || value <= 0.02f) 0 else (value.coerceAtMost(1f) * 255).toInt()
 

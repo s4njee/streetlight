@@ -30,6 +30,8 @@ internal object RustBindings {
     external fun artwork(handle: Long, id: String): ByteArray?
     external fun appSession(handle: Long, quit: String?): String
     external fun smooth(handle: Long, smooth: Boolean)
+    external fun pointer(handle: Long, out: IntArray): Boolean
+    external fun pointerImage(handle: Long, shape: Int): ByteArray?
     external fun touchLayout(handle: Long, app: String, layout: String?): String
     external fun touchNew(layout: String): Long
     external fun touchFree(pad: Long)
@@ -176,6 +178,17 @@ internal class NativeSession {
 
     /** Frames show as evenly as they were captured, rather than as soon as they can (GAME-8) */
     suspend fun smooth(on: Boolean) = operation { RustBindings.smooth(it, on) }
+
+    /** Fills [out] with the host's pointer now (GAME-7); false without one */
+    fun pointer(token: Long, out: IntArray): Boolean {
+        val owner = handle.get()
+        return owner != 0L && isCurrent(token) && runCatching { RustBindings.pointer(owner, out) }.getOrDefault(false)
+    }
+
+    fun pointerImage(shape: Int): ByteArray? {
+        val owner = handle.get()
+        return if (owner == 0L) null else runCatching { RustBindings.pointerImage(owner, shape) }.getOrNull()
+    }
 
     /** Where a game has its on-screen controls (GAME-6); [layout] replaces it first */
     suspend fun touchLayout(app: String, layout: String? = null): TouchLayout =

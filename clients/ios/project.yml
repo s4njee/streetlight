@@ -18,6 +18,7 @@ targets:
       - path: ../apple/AppLauncher.swift
       - path: ../apple/GameSettings.swift
       - path: ../apple/FramePacing.swift
+      - path: ../apple/HostPointer.swift
       - path: ../apple/SpeakerLayout.swift
       - path: ../apple/RichClipboard.swift
       - path: ../apple/FileJobs.swift

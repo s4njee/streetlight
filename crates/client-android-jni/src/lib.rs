@@ -765,6 +765,35 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_appSession(
     })
 }
 
+/// The host's pointer now (GAME-7), as `sl_pointer` in the C interface: x, y, the picture's width
+/// and height, the image's id or 0, and whether it's visible and whether a game took the mouse.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_pointer(env: JNIEnv, _: JObject, handle: jlong, out: jni::objects::JIntArray) -> jboolean {
+    call(env, 0, |env| {
+        let client = lookup(handle)?.peer()?;
+        let cursor = client.cursor();
+        let p = cursor.position;
+        let shape = cursor.bitmap.as_ref().filter(|b| b.id == p.shape_id).map_or(0, |b| b.id);
+        env.set_int_array_region(&out, 0, &[p.x, p.y, p.source_width as i32, p.source_height as i32, shape as i32,
+            (p.visible && shape != 0).into(), client.pointer_captured().into()])?;
+        Ok(1)
+    })
+}
+
+/// The pointer image `shape`: width, height and hotspot as four little-endian numbers, then
+/// premultiplied RGBA. Null when the host's image is another one now.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_pointerImage(env: JNIEnv, _: JObject, handle: jlong, shape: jint) -> jni::sys::jbyteArray {
+    call(env, std::ptr::null_mut(), |env| {
+        let Some(image) = lookup(handle)?.peer()?.cursor().bitmap.filter(|b| b.id == shape as u32 && b.valid())
+            else { return Ok(std::ptr::null_mut()) };
+        let mut bytes = Vec::with_capacity(16 + image.rgba.len());
+        for n in [image.width as i32, image.height as i32, image.hotspot_x, image.hotspot_y] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend_from_slice(&image.rgba);
+        Ok(env.byte_array_from_slice(&bytes)?.into_raw())
+    })
+}
+
 /// Where a game has its on-screen controls (GAME-6); `layout` replaces it first.
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_touchLayout(env: JNIEnv, _: JObject, handle: jlong, app: JString, layout: JString) -> jstring {

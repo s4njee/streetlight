@@ -993,11 +993,16 @@ final class ViewerModel: ObservableObject {
         return (UInt16((x * 65535).rounded()), UInt16((y * 65535).rounded()))
     }
 
+    /// Where the host's pointer is and how it looks (GAME-7)
+    var pointerSource: PointerSource? { phase == .viewing ? current?.peer : nil }
+    /// A game can take this device's mouse, but not on a picture of several monitors.
+    var mouseCanBeTaken: Bool { controlArmed && controlAvailable && hasKeyboardMouse && displayTarget != .all }
+
     func pointerEvent(_ event: ViewerInputEvent) {
         guard controlArmed, controlAvailable, hasKeyboardMouse else { return }
         switch event {
-        case .button, .scroll: current?.peer?.sendInput(event)
-        case .key, .touchPad, .position, .move, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
+        case .button, .scroll, .move: current?.peer?.sendInput(event)
+        case .key, .touchPad, .position, .touch, .gamepad, .gamepadDisconnected, .text, .pen: break
         }
     }
 

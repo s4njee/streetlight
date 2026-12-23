@@ -728,7 +728,10 @@ scripts/gamescope-pointer.sh
 | A pointer image sent before the viewer's start reply is kept (it was lost, which the script found) | Pass |
 | Mac: the host's pointer drawn at its place, or under the Mac's own pointer while controlling, scaled with its hotspot; the image from the host's pixels (`clients/macos/build.sh --checks`, a stand-in lock) | Pass |
 | Mac: a game hiding the pointer takes the Mac's (not for all monitors); relative motion and clicks without positions; let go where the host's pointer shows, or in place on losing focus, and not taken again until control returns | Pass |
-| A mouse-look game on KWin through the Linux or Mac viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
+| iPad: the host's pointer drawn at its place; a game hiding it takes the mouse only while in control; motion as whole steps with the rest kept; let go where the pointer shows (a stand-in for iPadOS's lock) | Pass |
+| Android: the pointer drawn, and the mouse taken with Android's pointer capture | Built only |
+| iPadOS's own pointer lock with a real mouse; Android's with a real mouse or trackpad | Not run |
+| A mouse-look game on KWin through any viewer: the lock comes and goes by itself | Not run: the host's mouse is a uinput device that would move the desktop's real pointer |
 
 ## Privacy screen (DESK-8, 2026-12-22)
 
@@ -1122,6 +1125,7 @@ cd clients/android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
 | Mac and iPad apps build with the new C calls | Pass |
 | Android: every controller message parses as the core's event; motion, touchpad and battery need a controller the host has; losing control disconnects each controller once | Pass |
 | Android app, test app and lint | Pass |
+| Android: a DualSense's touchpad read through pointer capture (`ControllerTouchpadTest` needs a device) | Built only |
 | An Xbox pad and a DualSense on the Mac: buttons, rumble, and Steam Input's gyro | Not run |
 | An Xbox pad and a DualSense on Android: buttons, rumble, and Steam Input's gyro | Not run |
 

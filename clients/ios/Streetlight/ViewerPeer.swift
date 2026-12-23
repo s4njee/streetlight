@@ -221,7 +221,7 @@ struct ViewerConnectFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
-protocol ViewerPeer: AnyObject, Sendable {
+protocol ViewerPeer: PointerSource, Sendable {
     func pair(_ pin: String) throws -> Bool
     func displays() throws -> RemoteDisplayList
     func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat
@@ -448,7 +448,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         let codecs = ViewerCodec.canDecodeHEVC ? #""H264","Hevc""# : #""H264""#
         let mode: ViewerPictureMode = ViewerPictureMode.canTryHighMotion ? .highMotion : .standard
         let caps = """
-        {"codecs":[\(codecs)],"hdr":false,"max_width":\(mode.width),"max_height":\(mode.height),"max_fps":\(mode.fps),"cursor_metadata":false,"audio_channels":\(SpeakerLayout.channelsToAsk())}
+        {"codecs":[\(codecs)],"hdr":false,"max_width":\(mode.width),"max_height":\(mode.height),"max_fps":\(mode.fps),"cursor_metadata":true,"audio_channels":\(SpeakerLayout.channelsToAsk())}
         """
         let directory = try ViewerIdentity.directory().path
         var welcome: UnsafeMutablePointer<CChar>?
@@ -660,6 +660,8 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     func requestKeyframe() { sl_request_idr(handle) }
     func setBitrate(_ kbps: UInt32) { sl_set_bitrate(handle, kbps) }
     func armInput() -> Bool { sl_enable_input(handle) }
+    func pointer() -> HostPointer? { HostPointer(of: handle) }
+    func pointerImage(_ id: UInt32) -> PointerImage? { PointerImage(id, of: handle) }
     func pauseInput() { sl_disable_input(handle) }
 
     func sendInput(_ event: ViewerInputEvent) {

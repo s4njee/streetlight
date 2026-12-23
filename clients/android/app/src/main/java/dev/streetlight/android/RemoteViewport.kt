@@ -1,25 +1,32 @@
 package dev.streetlight.android
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.app.Activity
 import android.content.ClipDescription
+import android.view.Choreographer
 import android.view.DragEvent
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
 import android.widget.Toast
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private val model: ViewerModel) :
     ViewGroup(context) {
@@ -41,6 +48,22 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     private var pending: Pair<Int, Int>? = null
     private var sent: Pair<Int, Int>? = null
     private val buttons = mutableSetOf<String>()
+    /** The host's pointer, drawn here so it moves without waiting for the picture (GAME-7) */
+    private val pointer = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_XY; visibility = INVISIBLE }
+    private val hostPointer = IntArray(7)
+    private var pointerImage: PointerImage? = null
+    private data class PointerImage(val shape: Int, val width: Int, val height: Int, val hotX: Int, val hotY: Int)
+    /** A game on the host took the mouse: motion goes there as steps, without a place. */
+    private var taken = false
+    private var stepX = 0f
+    private var stepY = 0f
+    private var touchpadAt: Point? = null
+    private val everyFrame = object : Choreographer.FrameCallback {
+        override fun doFrame(now: Long) {
+            followPointer()
+            if (isAttachedToWindow) Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
     private val contacts = mutableMapOf<Int, Contact>()
     private data class Contact(val id: Int, val position: Pair<Int, Int>)
     private val motion = Runnable { flushMotion() }
@@ -80,6 +103,90 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
             override fun surfaceDestroyed(holder: SurfaceHolder) = model.surfaceDetached(spec.generation, holder.surface)
         })
         addView(picture)
+        pointer.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(pointer)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        Choreographer.getInstance().postFrameCallback(everyFrame)
+    }
+
+    /** Draws the host's pointer, and takes this device's mouse while a game has the host's. */
+    private fun followPointer() {
+        val known = model.pointer(spec.generation, hostPointer)
+        val (x, y, sourceWidth, sourceHeight, shape) = hostPointer
+        val r = geometry.rect()
+        val scaleX = r.width / sourceWidth.coerceAtLeast(1).toFloat()
+        val scaleY = r.height / sourceHeight.coerceAtLeast(1).toFloat()
+        val hostPoint = if (known && sourceWidth > 0 && x >= 0 && y >= 0) Point(r.left + x * scaleX, r.top + y * scaleY) else null
+        val take = known && hostPointer[6] != 0 && model.mouseCanBeTaken
+        if (take != taken) {
+            taken = take
+            stepX = 0f
+            stepY = 0f
+            pending = null
+            sent = null
+            if (!take && hostPoint != null) cursor = hostPoint
+        }
+        val capture = (take || (model.controllers.active && model.controllers.wantsPointer)) && hasWindowFocus()
+        if (capture != hasPointerCapture()) {
+            if (capture) { requestFocus(); requestPointerCapture() } else releasePointerCapture()
+        }
+        if (known && shape != 0 && shape != pointerImage?.shape) model.pointerImage(shape)?.let { bytes ->
+            val head = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val image = PointerImage(shape, head.int, head.int, head.int, head.int)
+            pointer.setImageBitmap(Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+                .apply { copyPixelsFromBuffer(head.slice()) })
+            pointerImage = image
+        }
+        val image = pointerImage
+        val at = (if (model.controlling && !model.directTouch) cursor else null) ?: hostPoint
+        val shown = known && hostPointer[5] != 0 && !taken && image?.shape == shape && at != null && geometry.visible(at)
+        pointer.visibility = if (shown) VISIBLE else INVISIBLE
+        if (shown) {
+            val left = (at.x - image.hotX * scaleX).roundToInt()
+            val top = (at.y - image.hotY * scaleY).roundToInt()
+            pointer.layout(left, top, left + (image.width * scaleX).roundToInt().coerceAtLeast(1),
+                top + (image.height * scaleY).roundToInt().coerceAtLeast(1))
+        }
+    }
+
+    /** Over the picture the host's pointer stands in for Android's. */
+    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? =
+        if (model.controlling && pointerImage != null && mapped(Point(event.getX(pointerIndex), event.getY(pointerIndex))) != null)
+            PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+        else super.onResolvePointerIcon(event, pointerIndex)
+
+    /** Moves the game's mouse by this many of the host's pixels, keeping what's left of one. */
+    private fun step(dx: Float, dy: Float) {
+        stepX += dx
+        stepY += dy
+        val (x, y) = stepX.toInt() to stepY.toInt()
+        if ((x != 0 || y != 0) && send("MouseMove", "dx" to x, "dy" to y)) {
+            stepX -= x
+            stepY -= y
+        }
+    }
+
+    /** The mouse, a trackpad or a DualSense's touchpad while this view has Android's pointer */
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (model.controllers.touchpad(event)) return true
+        if (!taken || !model.controlling) return false
+        if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            // A captured trackpad says where its first finger is, not how far it went.
+            val at = Point(event.x, event.y)
+            val from = touchpadAt
+            touchpadAt = if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_DOWN) at else null
+            if (event.actionMasked == MotionEvent.ACTION_MOVE && from != null) step(at.x - from.x, at.y - from.y)
+        } else if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+            var (dx, dy) = event.x to event.y
+            for (i in 0 until event.historySize) { dx += event.getHistoricalX(i); dy += event.getHistoricalY(i) }
+            step(dx, dy)
+        } else if (event.actionMasked == MotionEvent.ACTION_SCROLL) scroll(
+            (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120).toInt(), (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).toInt())
+        for ((bit, name) in mouseButtons) button(name, event.buttonState and bit != 0)
+        return true
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -117,6 +224,7 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     private fun resetInput() {
         removeCallbacks(motion)
         removeCallbacks(longPress)
+        touchpadAt = null
         pending = null
         sent = null
         cursor = null
@@ -137,6 +245,7 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
     }
 
     override fun onDetachedFromWindow() {
+        Choreographer.getInstance().removeFrameCallback(everyFrame)
         model.pauseControl()
         resetInput()
         super.onDetachedFromWindow()
@@ -171,6 +280,7 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
 
     private fun mapped(point: Point?) = point?.let(geometry::wire)?.takeIf { mask.allows(it.first, it.second) }
     private fun mousePosition(point: Point?, immediate: Boolean = true): Boolean {
+        if (taken) return true
         val position = mapped(point) ?: return false
         pending = position
         removeCallbacks(motion)
@@ -371,7 +481,9 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
                     if (gesture != Gesture.One) {
                         val dx = p.x - prior.x
                         val dy = p.y - prior.y
-                        if (remote && validOrigin) {
+                        if (remote && validOrigin && taken) {
+                            step(dx * spec.width / geometry.rect().width, dy * spec.height / geometry.rect().height)
+                        } else if (remote && validOrigin) {
                             val last = cursor ?: geometry.center()
                             cursor = geometry.clampToPicture(Point(last.x + dx, last.y + dy))
                             mousePosition(cursor, false)

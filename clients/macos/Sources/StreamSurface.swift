@@ -31,40 +31,6 @@ final class RemoteInput {
     }
 }
 
-/// The host's pointer now, for a stream this Mac draws it on (`cursor_metadata`).
-struct HostPointer: Equatable {
-    /// In the source picture's pixels, top-left origin
-    var x, y: Int32
-    var source: CGSize
-    var shapeID: UInt32
-    var visible: Bool
-    /// A game on the host took the mouse: lock this Mac's pointer and send relative motion.
-    var captured: Bool
-}
-
-/// A pointer image from the host, in its premultiplied RGBA pixels.
-struct PointerImage {
-    let id: UInt32
-    let image: CGImage
-    let size: CGSize
-    /// From the image's top left, in pixels
-    let hotspot: CGPoint
-
-    init?(id: UInt32, rgba: Data, width: Int, height: Int, hotspot: CGPoint) {
-        guard width > 0, height > 0, rgba.count == width * height * 4, let provider = CGDataProvider(data: rgba as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                                  space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
-        (self.id, self.image, self.size, self.hotspot) = (id, image, CGSize(width: width, height: height), hotspot)
-    }
-}
-
-protocol PointerSource: AnyObject {
-    func pointer() -> HostPointer?
-    func pointerImage(_ id: UInt32) -> PointerImage?
-}
-
 /// Takes this Mac's own pointer for a game, and gives it back. The checks use a stand-in.
 protocol LocalPointerLock {
     func lock()

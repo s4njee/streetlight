@@ -326,6 +326,12 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
 
     fun resetTouchLayout() { touchSelected = null; keepTouchLayout("{}") }
 
+    /** The host's pointer (GAME-7), which this device draws */
+    fun pointer(generation: Long, out: IntArray) = session?.pointer(generation, out) == true
+    fun pointerImage(shape: Int) = session?.pointerImage(shape)
+    /** A game takes this device's mouse, but not on a picture of several monitors. */
+    val mouseCanBeTaken get() = controlling && !(selectedDisplay != null && selectedDisplay?.id == null)
+
     /** Sends the on-screen controller as it is now. */
     fun touched(pad: Long): Boolean {
         val info = stream ?: return false
@@ -1632,6 +1638,6 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         localVideo.filter { it.codec != VideoCodec.SHARP }.map { it.codec.wire }.distinct().forEach { codecs.put(it) }
         return JSONObject().put("codecs", codecs).put("hdr", false)
             .put("max_width", mode.width).put("max_height", mode.height).put("max_fps", mode.fps)
-            .put("cursor_metadata", false).put("audio_channels", AudioPlayback.channelsToAsk(getApplication<Application>()))
+            .put("cursor_metadata", true).put("audio_channels", AudioPlayback.channelsToAsk(getApplication<Application>()))
     }
 }

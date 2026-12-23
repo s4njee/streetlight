@@ -38,7 +38,7 @@ struct ViewerSurface: UIViewRepresentable {
 
 /// Changes the local viewport without altering the host's mode. The media
 /// layer stays attached to the same UIKit surface through zoom and rotation.
-final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
     private let canvas = UIView()
     private let video: VideoView
     private let touchscreen = ViewerTouchSurface()
@@ -55,6 +55,17 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private let keyboard = RemoteKeyboard()
     private var handingOver = false
     private var cursor = CGPoint(x: 0.5, y: 0.5)
+    /// The host's pointer, drawn here so it moves without waiting for the picture (GAME-7)
+    private let pointerLayer = CALayer()
+    private var pointerImage: PointerImage?
+    private var everyRefresh: CADisplayLink?
+    private let mouse: MouseLocking
+    /// A game on the host took the mouse: motion goes there as steps, without a place.
+    private(set) var taken = false
+    /// The host's pointer was put at `cursor` since control began.
+    private var placed = false
+    private var steps = CGPoint.zero
+    private var wheelSteps = CGPoint.zero
     private var dragPosition = CGPoint.zero
     private var dragHeld = false
     private lazy var pencil = PencilRecognizer(target: nil, action: nil)
@@ -71,9 +82,13 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         [motion, primary, secondary, wheel, drag, physicalPointer, pointerPrimary, pointerSecondary]
     }
 
-    init(video: VideoView) {
+    init(video: VideoView, mouse: MouseLocking? = nil) {
         self.video = video
+        self.mouse = mouse ?? MouseLock()
         super.init(frame: .zero)
+        self.mouse.moved = { [weak self] x, y in self?.step(CGPoint(x: x, y: y)) }
+        self.mouse.button = { [weak self] number, down in self?.input?.pointerEvent(.button(number, down)) }
+        self.mouse.scrolled = { [weak self] x, y in self?.wheel(x, y) }
         delegate = self
         backgroundColor = .black
         clipsToBounds = true
@@ -85,6 +100,10 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         addSubview(canvas)
         canvas.addSubview(video)
         canvas.addSubview(touchscreen)
+        pointerLayer.isHidden = true
+        pointerLayer.contentsGravity = .resize
+        canvas.layer.addSublayer(pointerLayer)
+        addInteraction(UIPointerInteraction(delegate: self))
         touchscreen.isUserInteractionEnabled = false
         touchscreen.emit = { [weak self] id, phase, point in
             self?.input?.touch(id, phase, at: point) == true
@@ -152,6 +171,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         if !direct { touchscreen.clear() }
         if enabled {
             cursor = CGPoint(x: 0.5, y: 0.5)
+            placed = false
             _ = becomeFirstResponder()
         } else {
             dragHeld = false
@@ -196,8 +216,103 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         }
     }
 
+    /// Over the picture the host's pointer stands in for the iPad's.
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        forwarding && pointerImage != nil ? .hidden() : nil
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction, regionFor request: UIPointerRegionRequest,
+                            defaultRegion: UIPointerRegion) -> UIPointerRegion? {
+        guard sourcePoint(request.location) != nil else { return nil }
+        return UIPointerRegion(rect: convert(video.bounds, from: video))
+    }
+
+    /// Draws the host's pointer, and takes this device's mouse while a game has the host's.
+    @objc func followPointer() {
+        let source = input?.pointerSource
+        guard let source, let p = source.pointer(), p.source.width > 0, p.source.height > 0 else {
+            pointerLayer.isHidden = true
+            letGo(at: nil)
+            return
+        }
+        let host = p.x >= 0 && p.y >= 0 ? CGPoint(x: CGFloat(p.x) / p.source.width, y: CGFloat(p.y) / p.source.height) : nil
+        let wanted = p.captured && forwarding && input?.mouseCanBeTaken == true
+        if wanted, !taken, let window {
+            (taken, steps, wheelSteps) = (true, .zero, .zero)
+            mouse.take(in: window)
+        } else if !wanted {
+            letGo(at: host)
+        }
+        // While iPadOS holds the pointer its clicks come from the mouse itself.
+        for gesture in [pointerPrimary, pointerSecondary] {
+            gesture.isEnabled = forwarding && input?.trackpadAvailable == true && !(taken && mouse.held)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if p.shapeID != 0, p.shapeID != pointerImage?.id, let image = source.pointerImage(p.shapeID) {
+            pointerImage = image
+            pointerLayer.contents = image.image
+        }
+        guard p.visible, !taken, let image = pointerImage, image.id == p.shapeID,
+              let at = forwarding && !directTouch && placed ? cursor : host else {
+            pointerLayer.isHidden = true
+            return
+        }
+        let size = video.bounds.size
+        let (sx, sy) = (size.width / p.source.width, size.height / p.source.height)
+        pointerLayer.frame = CGRect(x: at.x * size.width - image.hotspot.x * sx, y: at.y * size.height - image.hotspot.y * sy,
+                                    width: image.size.width * sx, height: image.size.height * sy)
+        pointerLayer.isHidden = false
+    }
+
+    var drawnPointer: CGRect? { pointerLayer.isHidden ? nil : pointerLayer.frame }
+
+    /// Gives the mouse back, with the pointer where the host shows it again.
+    private func letGo(at host: CGPoint?) {
+        guard taken else { return }
+        taken = false
+        mouse.letGo()
+        if let host { cursor = host }
+    }
+
+    /// Moves the game's mouse by `delta` of the host's pixels, keeping what's left of one.
+    private func step(_ delta: CGPoint) {
+        guard taken else { return }
+        steps = CGPoint(x: steps.x + delta.x, y: steps.y + delta.y)
+        let whole = CGPoint(x: steps.x.rounded(.towardZero), y: steps.y.rounded(.towardZero))
+        guard whole != .zero else { return }
+        steps = CGPoint(x: steps.x - whole.x, y: steps.y - whole.y)
+        input?.pointerEvent(.move(Int32(clamping: Int(whole.x)), Int32(clamping: Int(whole.y))))
+    }
+
+    private func wheel(_ x: CGFloat, _ y: CGFloat) {
+        guard taken else { return }
+        wheelSteps = CGPoint(x: wheelSteps.x + x * 12, y: wheelSteps.y + y * 12)
+        let whole = CGPoint(x: wheelSteps.x.rounded(.towardZero), y: wheelSteps.y.rounded(.towardZero))
+        guard whole != .zero else { return }
+        wheelSteps = CGPoint(x: wheelSteps.x - whole.x, y: wheelSteps.y - whole.y)
+        input?.pointerEvent(.scroll(Int32(clamping: Int(whole.x)), Int32(clamping: Int(whole.y))))
+    }
+
+    /// Puts the host's pointer at `cursor`. A game that took the mouse has no use for a place.
+    private func place() -> Bool {
+        if taken { return true }
+        guard input?.point(x: cursor.x, y: cursor.y) == true else { return false }
+        placed = true
+        return true
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        everyRefresh?.invalidate()
+        everyRefresh = nil
+        if window != nil {
+            everyRefresh = CADisplayLink(target: WeakTarget(self), selector: #selector(WeakTarget.fire))
+            everyRefresh?.add(to: .main, forMode: .common)
+        } else {
+            letGo(at: nil)
+        }
         if window == nil { input?.pauseControl() }
         if let input { setControl(input) }
     }
@@ -280,23 +395,27 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
     private func move(by delta: CGPoint) {
         guard video.bounds.width > 0, video.bounds.height > 0 else { return }
+        if taken {
+            step(CGPoint(x: delta.x * pixels.width / video.bounds.width, y: delta.y * pixels.height / video.bounds.height))
+            return
+        }
         let proposed = CGPoint(x: min(1, max(0, cursor.x + delta.x / video.bounds.width)),
                                y: min(1, max(0, cursor.y + delta.y / video.bounds.height)))
         // Continue integrating inside a composite gap; clicks stay blocked
         // until the virtual trackpad cursor reaches an actual display.
         cursor = proposed
-        _ = input?.point(x: cursor.x, y: cursor.y)
+        _ = place()
     }
 
     @objc private func click(_ gesture: UITapGestureRecognizer) {
-        guard input?.point(x: cursor.x, y: cursor.y) == true else { return }
+        guard place() else { return }
         sendClick(gesture === secondary ? 1 : 0)
     }
 
     @objc private func pointerClick(_ gesture: UITapGestureRecognizer) {
-        guard let point = sourcePoint(gesture.location(in: self)),
-              input?.point(x: point.x, y: point.y) == true else { return }
-        cursor = point
+        guard let point = sourcePoint(gesture.location(in: self)) else { return }
+        if !taken { cursor = point }
+        guard place() else { return }
         sendClick(gesture === pointerSecondary ? 1 : 0)
     }
 
@@ -306,16 +425,16 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     }
 
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
-        guard let point = sourcePoint(gesture.location(in: self)) else { return }
+        guard !taken, let point = sourcePoint(gesture.location(in: self)) else { return }
         cursor = point
-        _ = input?.point(x: point.x, y: point.y)
+        _ = place()
     }
 
     @objc private func scrollRemote(_ gesture: UIPanGestureRecognizer) {
         guard gesture.state == .changed else { return }
         let value = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
-        guard input?.point(x: cursor.x, y: cursor.y) == true else { return }
+        guard place() else { return }
         input?.pointerEvent(.scroll(Int32(clamping: Int(-value.x * 6)), Int32(clamping: Int(value.y * 6))))
     }
 
@@ -323,7 +442,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let location = gesture.location(in: video)
         switch gesture.state {
         case .began:
-            guard input?.point(x: cursor.x, y: cursor.y) == true else { return }
+            guard place() else { return }
             dragPosition = location
             dragHeld = true
             input?.pointerEvent(.button(0, true))
@@ -546,4 +665,11 @@ extension ViewerViewport: UIPencilInteractionDelegate {
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
         if forwarding { input?.erasing.toggle() }
     }
+}
+
+/// A display link holds on to its target, so this stands between it and the view.
+private final class WeakTarget: NSObject {
+    private weak var viewport: ViewerViewport?
+    init(_ viewport: ViewerViewport) { self.viewport = viewport }
+    @MainActor @objc func fire() { viewport?.followPointer() }
 }

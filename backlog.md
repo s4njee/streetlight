@@ -147,7 +147,8 @@ real controllers.** Both viewers forward up to four controllers while they contr
 rumble. A DualSense becomes a DualSense when the host can present one, with gyro, light bar and
 battery, and on the Mac its touchpad (the C interface gained `sl_input_pad_*` and
 `sl_take_lights`; Android gained `padFeedback`). *Done when:* an Xbox pad and a DualSense work on
-both. *Left:* try each with real controllers; Android's touchpad.
+both. Android reads a DualSense's touchpad too since 2026-12-22, by taking Android's pointer; with a mouse
+connected it does so only while a game has the mouse. *Left:* try each with real controllers.
 
 **GAME-6 · On-screen controls for touch (M). Built 2026-12-22, not yet tried on a real screen.** Virtual sticks
 and buttons with editable layouts saved per game, plus gyro aiming from the phone.
@@ -161,8 +162,9 @@ on a KDE host that hides the pointer now locks the Linux viewer's pointer, which
 motion until the pointer reappears. The host reads this from KWin's cursor metadata, which it used
 to drop for a hidden pointer. Games in gamescope get a viewer-drawn pointer (gamescope G5).
 The Mac viewer now draws the host's pointer too and does the same, with Escape to let go.
-Same as WIN-505. *Left:* a real mouse-look game on KWin with the Linux and Mac viewers; the iPad
-and Android viewers draw no pointer of their own yet, so they can't tell a game took the mouse.
+Same as WIN-505. The iPad and Android viewers draw it too since 2026-12-22, and take a mouse or
+trackpad, or send a finger's motion as steps when there is none. iPadOS gives the mouse only to an app that
+fills the screen. *Left:* a real mouse-look game on KWin with each viewer.
 
 **GAME-8 · Frame pacing choices (M). Built 2026-12-22; measured with the Linux viewer.** Offer
 **Lowest latency** and **Smoothest**, and use variable refresh on viewers that support it.
@@ -192,7 +194,9 @@ in the viewer show that it's on. It goes off when control moves, the PC locks or
 it was told to use that one.
 
 **GAME-11 · HDR (L, blocked).** The encoder path exists, but KWin rejected 10-bit capture
-when last tested and gamescope's stream is 8-bit. Recheck on each KWin release.
+when last tested and gamescope's stream is 8-bit. Recheck on each KWin release with
+`scripts/hdr-smoke.sh`, which runs in a hidden KWin. Last checked with KWin 6.8.3 on 2026-12-22: still
+refused, and KWin's development source lists no 10-bit capture format either.
 
 **GAME-12 · Per-game profiles (S). Built 2026-12-22; tested live with the Linux viewer.** Remember
 resolution, frame rate, bitrate, codec and controller layout for each game.

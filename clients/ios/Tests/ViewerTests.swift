@@ -306,6 +306,16 @@ final class RemoteKeyboardTests: XCTestCase {
     }
 }
 
+@MainActor private final class FakeMouseLock: MouseLocking {
+    var moved: ((CGFloat, CGFloat) -> Void)?
+    var button: ((UInt8, Bool) -> Void)?
+    var scrolled: ((CGFloat, CGFloat) -> Void)?
+    var taken = false
+    var held: Bool { taken }
+    func take(in window: UIWindow) { taken = true }
+    func letGo() { taken = false }
+}
+
 private final class FakePeer: ViewerPeer, @unchecked Sendable {
     let pairing = DispatchSemaphore(value: 0)
     let starting = DispatchSemaphore(value: 0)
@@ -451,6 +461,11 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     func setGameSettings(_ app: String, _ new: GameSettings) throws { lock.withLock { settings[app] = new } }
     private var layouts: [String: TouchLayout] = [:]
     func touchLayout(_ app: String) -> TouchLayout { lock.withLock { layouts[app] ?? TouchLayout(controls: [.init(control: "a", x: -60, y: -60)]) } }
+    var hostPointer: HostPointer?
+    func pointer() -> HostPointer? { hostPointer }
+    func pointerImage(_ id: UInt32) -> PointerImage? {
+        PointerImage(id: id, rgba: Data(repeating: 255, count: 16), width: 2, height: 2, hotspot: .zero)
+    }
     func setTouchLayout(_ app: String, _ layout: TouchLayout?) throws { lock.withLock { layouts[app] = layout } }
     func apps() throws -> [RemoteApp] { lock.withLock { appList } }
     static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
@@ -830,6 +845,54 @@ final class ViewerSessionTests: XCTestCase {
         model.setForeground(true)
         model.shortcut(1)
         XCTAssertEqual(peer.capturedInput, [.key(42, true)])
+        model.disconnect()
+    }
+
+    /// The host's pointer is drawn over the picture, and a game that takes it takes this device's (GAME-7).
+    func testAGameTakesTheMouseUntilItsPointerShows() async {
+        let peer = FakePeer(paused: false)
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                         capabilities: .init(extensions: [], keyboard_mouse: true)))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        model.setForeground(true)
+        model.connect(address: "desktop.local")
+        let viewing = await until { model.phase == .viewing }
+        XCTAssertTrue(viewing)
+        let mouse = FakeMouseLock()
+        let view = ViewerViewport(video: VideoView(), mouse: mouse)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        window.addSubview(view)
+        view.frame = window.bounds
+        view.setPicture(pixels: CGSize(width: 1280, height: 720), zoom: .init(mode: .fit))
+        view.setControl(model)
+        view.layoutIfNeeded()
+        var host = HostPointer(x: 320, y: 180, source: CGSize(width: 1280, height: 720), shapeID: 7, visible: true, captured: false)
+        peer.hostPointer = host
+        view.followPointer()
+        XCTAssertEqual(view.drawnPointer, CGRect(x: 160, y: 90, width: 1, height: 1))
+
+        (host.visible, host.captured) = (false, true)
+        peer.hostPointer = host
+        view.followPointer()
+        XCTAssertFalse(view.taken, "Only while this device controls")
+        XCTAssertNil(view.drawnPointer)
+        model.toggleControl()
+        view.setControl(model)
+        view.followPointer()
+        XCTAssertTrue(view.taken && mouse.taken)
+        mouse.moved?(1.6, -2)
+        mouse.moved?(0.6, 0)
+        mouse.button?(0, true)
+        mouse.button?(0, false)
+        XCTAssertEqual(peer.capturedInput, [.move(1, -2), .move(1, 0), .button(0, true), .button(0, false)])
+
+        (host.visible, host.captured) = (true, false)
+        peer.hostPointer = host
+        view.followPointer()
+        XCTAssertFalse(view.taken || mouse.taken)
+        XCTAssertEqual(view.drawnPointer, CGRect(x: 160, y: 90, width: 1, height: 1))
+        view.removeFromSuperview()
         model.disconnect()
     }
 

@@ -87,7 +87,7 @@ Streetlight does it the other way round:
 | Controllers, with rumble† | ✅ | ✅ | ✅ | ✅ |
 | A DualSense as a DualSense, with gyro‡ | ✅ | ➖ | ✅ | ✅ |
 | A controller drawn on the screen, laid out for each game, with gyro aiming | ➖ | ✅ | ➖ | ✅ |
-| The mouse taken when a game takes it | ✅ | ➖ | ✅ | ➖ |
+| The mouse taken when a game takes it | ✅ | ✅ | ✅ | ✅ |
 | Start apps and games, with their pictures | ✅ | ✅ | ✅ | ✅ |
 | Clipboard with formatted text and pictures, chat | ✅ | ✅ | ✅ | ✅ |
 | Files each way, dropped on the stream, resumed after a dropout¶ | ✅ | ✅ | ✅ | ✅ |
