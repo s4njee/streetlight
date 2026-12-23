@@ -8,6 +8,7 @@ mod awake;
 mod curtain;
 mod held;
 mod kde;
+pub(crate) mod library;
 mod lock;
 mod notice;
 pub(crate) mod steam;

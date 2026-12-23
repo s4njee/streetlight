@@ -609,6 +609,18 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Games of Lutris, Heroic and RetroArch (GAME-1, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host library
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/game-library.sh              # under a minute; hidden KWin, made-up libraries, no real game
+```
+
+The tests read each launcher's files as its source code writes them. The script plays one game from
+each through a stand-in for the launcher and checks what it was started with, that a picture arrives,
+and that a game whose launcher is open is refused. No real Lutris, Heroic or RetroArch was run.
+
 ## Lowest latency or smoothest (GAME-8, 2026-12-22)
 
 ```bash

@@ -67,7 +67,7 @@ Streetlight does it the other way round:
 
 | Host | Shares | Needs |
 |---|---|---|
-| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers), on the viewer only if you like, and all input. A privacy screen turns the PC's own monitors off. A device you allow can unlock a locked PC | An AMD GPU with VA-API |
+| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the libraries of Steam, Lutris, Heroic and RetroArch, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers), on the viewer only if you like, and all input. A privacy screen turns the PC's own monitors off. A device you allow can unlock a locked PC | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 

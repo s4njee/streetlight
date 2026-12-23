@@ -154,7 +154,7 @@ pub(crate) fn banner(cache: &Path, id: u32) -> Option<Vec<u8>> {
         .find_map(|path| picture(&path))
 }
 
-fn picture(path: &Path) -> Option<Vec<u8>> {
+pub(super) fn picture(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > streetlight_proto::control::MAX_APP_ARTWORK as u64 {
         return None;

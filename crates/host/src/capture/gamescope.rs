@@ -135,7 +135,7 @@ pub fn command_line(command: &str, width: u32, height: u32, fps: u32, extra: &[S
 }
 
 /// One shell word, single-quoted
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -144,14 +144,27 @@ pub fn uses_steam(command: &str) -> bool {
     command.split_whitespace().map(|t| t.trim_matches(['\'', '"'])).any(|t| t == "steam" || t.ends_with("/steam"))
 }
 
-/// A process of ours named `steam`
-pub fn steam_running() -> bool {
+pub fn steam_running() -> bool { process_running("steam") }
+
+/// Whether a program of ours by this name is running. A script goes by its interpreter's name when
+/// `env` started it, so what the interpreter was given counts too.
+pub fn program_running(name: &str) -> bool {
+    let named = |arg: &[u8]| arg.rsplit(|b| *b == b'/').next() == Some(name.as_bytes());
+    any_process(|dir| std::fs::read(dir.join("cmdline")).is_ok_and(|line| line.split(|b| *b == 0).take(2).any(named)))
+        || process_running(name)
+}
+
+fn process_running(name: &str) -> bool {
+    any_process(|dir| std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim() == name))
+}
+
+fn any_process(found: impl Fn(&Path) -> bool) -> bool {
     let uid = unsafe { libc::getuid() };
     let Ok(dir) = std::fs::read_dir("/proc") else { return false };
     dir.flatten().any(|e| {
         e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
             && e.metadata().is_ok_and(|m| m.uid() == uid)
-            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "steam")
+            && found(&e.path())
     })
 }
 

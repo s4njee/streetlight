@@ -554,10 +554,10 @@ async fn service_unpair(State(host): ServiceHost, Path(fp): Path<String>) -> Sta
     }
 }
 
-/// The games imported from Steam, hidden ones included, for the page's library list.
+/// The games imported from Steam and the other launchers, hidden ones included, for the page's library list.
 async fn service_library(State(host): ServiceHost) -> Response {
     let hidden = host.settings().hidden_apps;
-    match tokio::task::spawn_blocking(crate::desktop::steam::apps).await {
+    match tokio::task::spawn_blocking(crate::desktop::library::apps).await {
         Ok(games) => Json(games.into_iter().map(|game| json!({
             "id": game.id, "name": game.name, "hidden": hidden.contains(&game.id),
         })).collect::<Vec<_>>()).into_response(),

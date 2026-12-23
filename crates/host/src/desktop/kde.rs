@@ -343,6 +343,8 @@ fn start_game(
             compositor: Compositor::Gamescope,
             gamescope_args: vec![],
         }
+    } else if let Some(spec) = super::library::command(&app.id) {
+        spec.map_err(anyhow::Error::msg)?
     } else {
         configured_games()
             .into_iter()
@@ -1657,7 +1659,7 @@ impl DesktopPlatform for Kde {
         }
         // Hidden on the host page: not listed, so viewers can't start them or fetch their art.
         let hidden = stored_settings().map(|settings| settings.hidden_apps).unwrap_or_default();
-        let mut apps = super::steam::apps();
+        let mut apps = super::library::apps();
         apps.retain(|app| !hidden.contains(&app.id));
         apps.extend(configured_games().into_iter().chain(kwin_apps()).map(|app| AppDetails {
             id: app.id,
@@ -1669,7 +1671,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn app_artwork(&self, app: &AppDetails) -> Option<Vec<u8>> {
-        super::steam::artwork(app)
+        super::library::artwork(app)
     }
 
     /// Games have their own display; KWin apps use the stream's.

@@ -102,13 +102,17 @@ protocol compatibility fixtures for v3 and v4.
 
 ## GAME: playing games
 
-**GAME-1 · Steam library with artwork (M). Steam part built 2026-12-20.** Import installed games automatically, with box
+**GAME-1 · Game library with artwork (M). Steam part built 2026-12-20; Lutris, Heroic and RetroArch
+2026-12-22, tested live with stand-ins.** Import installed games automatically, with box
 art, using the existing `AppDetails` message. Add Lutris, Heroic and emulators through the
 same importer. Steam part: WIN-502.
 *Built:* every viewer shows installed Steam games with their banners. The host sends them from
 Steam's local cache (extension 20, `APP_ARTWORK`), so viewers never contact Steam. The host
-page's **Game library** hides games. *Left:* Lutris, Heroic and emulators. None is installed on
-the test PC.
+page's **Game library** hides games. Installed games of Lutris, Heroic (Epic, GOG, Amazon, ZOOM and
+added by hand) and RetroArch's playlists join them, from a package or Flatpak, each with the picture
+its launcher already has. They run in gamescope through their launcher, which must not be open on the
+PC already. *Left:* the real launchers, as none is installed on the test PC. Emulators outside
+RetroArch keep no common list; add those games as commands.
 *Done when:* a fresh host lists installed games with no hand editing.
 
 **GAME-2 · Resume, quit and switch games (M). Built 2026-12-20.** Show what's running and offer **Resume**,
