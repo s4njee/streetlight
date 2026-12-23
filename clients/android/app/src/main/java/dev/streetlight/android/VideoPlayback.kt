@@ -113,6 +113,9 @@ internal class VideoPlayback : AutoCloseable {
         var pending: NativeSession.Packet? = null
         var pendingUnits: List<AnnexB.Nal>? = null
         var lastPts = 0L
+        // When to show the frames in the decoder, by their time stamps (GAME-8)
+        val due = HashMap<Long, Long>()
+        var showAt = -1L
         var lastMetrics = 0L
         val now = SystemClock.elapsedRealtime()
         var lastPacketAt = now
@@ -132,6 +135,7 @@ internal class VideoPlayback : AutoCloseable {
                     if (packet != null) {
                         worked = true
                         counts.received++
+                        showAt = if (packet.waitUs < 0) -1 else System.nanoTime() + packet.waitUs * 1000
                         lastPacketAt = time
                         if (packet.keyframeOrLost) {
                             val units = AnnexB.units(packet.bytes, spec.codec)
@@ -177,6 +181,8 @@ internal class VideoPlayback : AutoCloseable {
                             if (units == null) out.put(input.bytes.duplicate())
                             else AnnexB.withoutParameters(input.bytes, spec.codec, units, out)
                             lastPts = maxOf(lastPts + 1, input.receiveUs)
+                            if (due.size > 120) due.clear() // Frames the decoder never gave back
+                            if (showAt >= 0) due[lastPts] = showAt
                             decoder.queueInputBuffer(index, 0, out.position(), lastPts,
                                 if (input.keyframeOrLost) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                             pending = null
@@ -191,7 +197,9 @@ internal class VideoPlayback : AutoCloseable {
                         if (index >= 0) {
                             val render = live.get() && surface.isValid && bufferInfo.size != 0 &&
                                 bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
-                            decoder.releaseOutputBuffer(index, render)
+                            val showAtNs = due.remove(bufferInfo.presentationTimeUs)
+                            if (render && showAtNs != null) decoder.releaseOutputBuffer(index, showAtNs)
+                            else decoder.releaseOutputBuffer(index, render)
                             if (render) counts.decoded++
                             worked = true
                         } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

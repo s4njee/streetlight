@@ -50,8 +50,7 @@ impl MediaSink for Sink {
                 let decoded_us = now_us();
                 let Some(c) = self.client.upgrade() else { return };
                 c.report_decode((decoded_us - t0) as u32);
-                let captured_us = c.host_to_local_us(f.capture_us);
-                if self.mailbox.put(pic, decoded_us, captured_us) {
+                if self.mailbox.put(pic, decoded_us, f.capture_us, f.show_us) {
                     (self.wake)();
                 }
             }

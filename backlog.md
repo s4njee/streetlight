@@ -156,9 +156,15 @@ The Mac viewer now draws the host's pointer too and does the same, with Escape t
 Same as WIN-505. *Left:* a real mouse-look game on KWin with the Linux and Mac viewers; the iPad
 and Android viewers draw no pointer of their own yet, so they can't tell a game took the mouse.
 
-**GAME-8 · Frame pacing choices (M).** Offer **Lowest latency** and **Smoothest**, and use
-variable refresh on viewers that support it.
+**GAME-8 · Frame pacing choices (M). Built 2026-12-22; measured with the Linux viewer.** Offer
+**Lowest latency** and **Smoothest**, and use variable refresh on viewers that support it.
 *Done when:* frame-time jitter is measured in both modes.
+*Built:* every viewer has the choice. Smoothest has each frame wait as long after its capture as the
+slowest of the last few seconds took, 60 ms at most. With 6 ms of network jitter the Linux viewer's
+p95 frame-time error went from 16.7 ms to 0, for about 12 ms more delay (`scripts/frame-pacing.sh`).
+The Mac, iPad and Android viewers ask a variable-refresh screen for a rate that suits the stream. The
+Linux viewer sends each frame as it's ready, so the compositor's own setting decides.
+*Left:* the feel and the jitter on real Mac, iPad and Android screens, and on a variable-refresh one.
 
 **GAME-9 · Surround sound (M). Built 2026-12-21; tested on a sealed PipeWire.** Capture and protocol
 already carried 5.1 and 7.1. Each viewer now asks for what its speakers have and plays it. When the

@@ -17,6 +17,7 @@ targets:
       - path: ../apple/RemoteDisplays.swift
       - path: ../apple/AppLauncher.swift
       - path: ../apple/GameSettings.swift
+      - path: ../apple/FramePacing.swift
       - path: ../apple/SpeakerLayout.swift
       - path: ../apple/RichClipboard.swift
       - path: ../apple/FileJobs.swift
@@ -63,6 +64,7 @@ targets:
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSLocalNetworkUsageDescription: Streetlight finds and connects to desktops on your local network.
         NSBonjourServices: [_streetlight._udp]
+        CADisableMinimumFrameDurationOnPhone: true
         NSMicrophoneUsageDescription: While you turn the microphone on, Streetlight sends your voice to the desktop you control, for games and calls there.
         # Recordings (DESK-15) go in the app's Documents, which the Files app shows.
         UIFileSharingEnabled: true

@@ -646,6 +646,11 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                             onClick = { options = false; model.chooseQuality(preset) },
                         )
                     }
+                    HorizontalDivider(color = Rule)
+                    listOf(false to "Lowest latency", true to "Smoothest").forEach { (smooth, label) ->
+                        DropdownMenuItem(text = { Text(label + if (model.smooth == smooth) " (selected)" else "") },
+                            onClick = { options = false; model.chooseSmooth(smooth) })
+                    }
                     if (model.canChooseSmooth) {
                         HorizontalDivider(color = Rule)
                         VideoMode.entries.forEach { mode ->

@@ -94,6 +94,7 @@ Streetlight does it the other way round:
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
 | Play in one game together, each with a controller, from a KDE host*¶ | ✅ | ✅ | ✅ | ✅ |
 | Your microphone in the PC's games and calls, from a KDE host*‖ | ✅ | ✅ | ✅ | ✅ |
+| Frames as soon as they come, or a little later and evenly spaced | ✅ | ✅ | ✅ | ✅ |
 | Its own picture size, frame rate, bitrate, codec and controller layout for each game (⚙ in the app list) | ✅ | ✅ | ✅ | ✅ |
 | A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
 | Record the stream, with a red mark; a KDE host shows it§§ | ✅ | ✅ | ✅ | ✅ |

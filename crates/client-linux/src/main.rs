@@ -150,12 +150,16 @@ fn parse() -> Args {
                 Some("off") => settings::Privacy::Off, Some("blank") => settings::Privacy::Blank, Some("block") => settings::Privacy::Block,
                 _ => { eprintln!("--privacy expects blank, block or off"); std::process::exit(2) }
             }),
+            "--pacing" => a.overrides.pacing = Some(match it.next().as_deref() {
+                Some("latency") => core::Pacing::Latency, Some("smooth") => core::Pacing::Smooth,
+                _ => { eprintln!("--pacing expects latency or smooth"); std::process::exit(2) }
+            }),
             "--record" => a.record = it.next().map(std::path::PathBuf::from),
             "--layout" => a.layout = Some(it.next().as_deref().and_then(parse_layout).unwrap_or_else(|| {
                 eprintln!("--layout expects WxH+X+Y[@scale],… in this computer's desktop coordinates"); std::process::exit(2)
             })),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--ask-to-play-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--microphone] [--privacy blank|block]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--ask-to-play-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--microphone] [--privacy blank|block] [--pacing latency|smooth]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -463,10 +467,12 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let mailbox = view::FrameMailbox::new();
     let settings = settings::Settings::load();
     client.set_privacy_screen(args.overrides.privacy.unwrap_or(settings.privacy).mode());
+    client.set_pacing(args.overrides.pacing.unwrap_or(settings.pacing));
     view.set_follow_size(!args.monitors && settings.follows_window(&args.overrides));
     let overrides = args.overrides.clone().or_game(&args.app.as_deref().map(|app| client.game_profile(app)).unwrap_or_default());
     let mut req = settings.request(args.app, &overrides, native_mode(&window));
     let views: monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));
+    view::StreamView::tick(&views, &mailbox);
     let (v, mb) = (views.clone(), mailbox.clone());
     let mut target = display_target(&client, &req, args.display)?;
     // A host monitor for each of this computer's, each in a window of its own (DESK-7)

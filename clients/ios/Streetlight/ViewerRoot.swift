@@ -670,6 +670,11 @@ struct ViewerRoot: View {
                     }
                 }
             }
+            Picker("Frames", selection: $model.pacing) {
+                ForEach(FramePacing.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("framePacing")
             if model.canChooseHighMotion {
                 Button(model.pictureMode == .standard ? "Try 1080p at 60 fps (restarts video)" : "Use standard playback (restarts video)") {
                     model.selectPictureMode(model.pictureMode == .standard ? .highMotion : .standard)

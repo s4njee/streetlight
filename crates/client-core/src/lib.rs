@@ -18,6 +18,8 @@ pub mod discovery;
 pub mod ffi;
 pub mod store;
 pub mod games;
+mod pacing;
+pub use pacing::Pacing;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -92,6 +94,8 @@ pub struct VideoFrame {
     pub capture_us: u32,
     /// Local monotonic µs when the last needed packet arrived.
     pub received_us: u64,
+    /// When to show it, in the same time, or 0 for as soon as it's decoded (GAME-8)
+    pub show_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -226,6 +230,9 @@ pub struct Stats {
     pub network_latency_ms: f32,
     pub decode_ms: f32,
     pub queue_to_present_ms: f32,
+    /// How unevenly frames show: the average difference between a frame's time on screen and the
+    /// time between captures (GAME-8). 0 where the viewer can't tell when a frame showed.
+    pub frame_jitter_ms: f32,
     /// Legacy platform timing (retained for C ABI compatibility).
     pub present_ms: f32,
     pub rtt_ms: f32,
@@ -293,6 +300,8 @@ struct Shared {
     rtt_us: AtomicU32,
     play_delay: Mutex<Option<(u64, Duration)>>,
     decode_us: AtomicU32,
+    smooth: AtomicBool,
+    judder: Mutex<pacing::Judder>,
     present_us: AtomicU32,
     stopped: Mutex<Option<String>>,
     host_stopped: AtomicBool,
@@ -520,6 +529,8 @@ impl Client {
             rtt_us: AtomicU32::new(0),
             play_delay: Mutex::new(None),
             decode_us: AtomicU32::new(0),
+            smooth: AtomicBool::new(false),
+            judder: Default::default(),
             present_us: AtomicU32::new(0),
             stopped: Mutex::new(None),
             host_stopped: AtomicBool::new(false),
@@ -1389,14 +1400,21 @@ impl Client {
 
     pub fn report_decode_error(&self) { self.shared.stats.lock().unwrap().decode_errors += 1; }
 
-    /// `presented_us` is the actual compositor timestamp translated to the local clock.
-    pub fn report_presentation(&self, decoded_us: u64, capture_local_us: u64, presented_us: u64) {
+    /// Whether frames show as soon as they can or as evenly as they can (GAME-8), from the next
+    /// one on.
+    pub fn set_pacing(&self, pacing: Pacing) { self.shared.smooth.store(pacing == Pacing::Smooth, Ordering::Relaxed); }
+
+    /// `capture_us` is the frame's own, and `presented_us` the actual compositor timestamp
+    /// translated to the local clock.
+    pub fn report_presentation(&self, decoded_us: u64, capture_us: u32, presented_us: u64) {
+        let capture_local_us = self.host_to_local_us(capture_us);
         let queue_us = presented_us.saturating_sub(decoded_us);
         self.shared.present_us.store(queue_us.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         self.shared.stats.lock().unwrap().frames_presented += 1;
         let capture_to_present = self.clock_report().filter(|sample| sample.usable_for_one_way())
             .and_then(|_| presented_us.checked_sub(capture_local_us));
-        self.shared.latency.lock().unwrap().presented(queue_us, capture_to_present);
+        let uneven_us = self.shared.judder.lock().unwrap().presented(capture_us, presented_us);
+        self.shared.latency.lock().unwrap().presented(queue_us, capture_to_present, uneven_us);
     }
 
     pub fn latency_report(&self) -> latency::Report { self.shared.latency.lock().unwrap().drain() }
@@ -1428,6 +1446,7 @@ impl Client {
     pub fn stats(&self) -> Stats {
         let mut s = self.shared.stats.lock().unwrap().clone();
         s.decode_ms = self.shared.decode_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        s.frame_jitter_ms = self.shared.judder.lock().unwrap().average_ms();
         s.queue_to_present_ms = self.shared.present_us.load(Ordering::Relaxed) as f32 / 1000.0;
         s.present_ms = s.queue_to_present_ms;
         s.rtt_ms = self.shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
@@ -1940,6 +1959,8 @@ impl MediaReceiver {
         *shared.stats.lock().unwrap() = Stats::default();
         *shared.latency.lock().unwrap() = latency::Window::default();
         shared.decode_us.store(0, Ordering::Relaxed);
+        *shared.judder.lock().unwrap() = Default::default();
+        let mut pacer = pacing::Pacer::default();
         shared.present_us.store(0, Ordering::Relaxed);
         let sock = UdpSocket::bind(if host.is_ipv6() {
             "[::]:0"
@@ -2075,12 +2096,18 @@ impl MediaReceiver {
                                 } else if clock.is_none_or(|sample| !sample.usable_for_one_way()) {
                                     lat_avg = 0.0;
                                 }
+                                // A repeat of the last picture says nothing about motion.
+                                let show_us = if origin == FrameOrigin::Refresh || !shared.smooth.load(Ordering::Relaxed) { 0 } else {
+                                    let decode = match shared.decode_us.load(Ordering::Relaxed) { 0 => 8_000, us => us + us / 2 };
+                                    pacer.due(capture_us, received_us + u64::from(decode))
+                                };
                                 sink.video_with_context(VideoFrame {
                                     data,
                                     frame_number,
                                     keyframe,
                                     capture_us,
                                     received_us,
+                                    show_us,
                                 }, VideoContext {
                                     origin,
                                     frames_lost: video.stats.frames_lost,
@@ -2205,6 +2232,8 @@ mod media_tests {
             rtt_us: AtomicU32::new(0),
             play_delay: Mutex::new(None),
             decode_us: AtomicU32::new(0),
+            smooth: AtomicBool::new(false),
+            judder: Default::default(),
             present_us: AtomicU32::new(0),
             stopped: Mutex::new(None),
             host_stopped: AtomicBool::new(false),

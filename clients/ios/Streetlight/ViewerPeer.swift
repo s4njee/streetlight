@@ -264,6 +264,7 @@ protocol ViewerPeer: AnyObject, Sendable {
     /// Input with no picture (DESK-14): `armInput` lets it through.
     func startTrackpad() throws
     func setPrivacyScreen(_ mode: PrivacyScreen)
+    func setPacing(_ pacing: FramePacing)
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat
     /// The host's clipboard as formatted text, a picture or text: nil when it has nothing to copy.
     func copyClipboard(epoch: UInt64) throws -> ClipContent?
@@ -331,6 +332,7 @@ extension ViewerPeer {
     var supportsPen: Bool { false }
     func startTrackpad() throws { throw CoreError("This viewer has no trackpad.") }
     func setPrivacyScreen(_ mode: PrivacyScreen) {}
+    func setPacing(_ pacing: FramePacing) {}
     func resizeDisplay(_ size: (Int, Int)) throws -> ViewerFormat {
         throw CoreError("This viewer cannot resize the host's monitor.")
     }
@@ -526,6 +528,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
             throw CoreError(CoreClient.take(error) ?? "The desktop did not allow control.")
         }
     }
+    func setPacing(_ pacing: FramePacing) { sl_set_smooth(handle, pacing == .smooth) }
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     /// Whether the host can resize the stream's own monitor.
@@ -746,10 +749,10 @@ private let viewerConfigure: sl_configure_cb = { context, json in
     return media.configure(format)
 }
 
-private let viewerVideo: sl_video_cb = { context, bytes, count, frame, key, _ in
+private let viewerVideo: sl_video_cb = { context, bytes, count, frame, key, wait in
     guard let context, let bytes else { return }
     Unmanaged<ViewerMedia>.fromOpaque(context).takeUnretainedValue()
-        .submit(UnsafeBufferPointer(start: bytes, count: count), frame: frame, key: key)
+        .submit(UnsafeBufferPointer(start: bytes, count: count), frame: frame, key: key, wait: wait)
 }
 
 private let viewerAudio: sl_audio_cb = { context, bytes, count in

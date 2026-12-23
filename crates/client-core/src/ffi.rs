@@ -17,7 +17,7 @@ use streetlight_proto::control::{ChatAction, ClientCaps, ClipboardAction, Clipbo
 #[path = "file_ffi.rs"]
 mod file_ffi;
 
-pub type VideoCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, frame: u32, keyframe: bool, received_us: u64);
+pub type VideoCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, frame: u32, keyframe: bool, wait_us: u64);
 pub type AudioCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
 pub type ConfigureCb = extern "C" fn(ctx: *mut c_void, info_json: *const c_char) -> bool;
 
@@ -427,7 +427,7 @@ impl MediaSink for CSink {
     }
 
     fn video(&mut self, f: VideoFrame) {
-        (self.video)(self.ctx, f.data.as_ptr(), f.data.len(), f.frame_number, f.keyframe, f.received_us);
+        (self.video)(self.ctx, f.data.as_ptr(), f.data.len(), f.frame_number, f.keyframe, if f.show_us == 0 { 0 } else { f.show_us.saturating_sub(crate::now_us()) });
     }
     fn audio(&mut self, p: &[u8]) {
         (self.audio)(self.ctx, p.as_ptr(), p.len());
@@ -586,6 +586,16 @@ pub unsafe extern "C" fn sl_supports_privacy_screen(c: *const Client) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_set_privacy_screen(c: *const Client, mode: u8) {
     unsafe { &*c }.set_privacy_screen(crate::privacy_mode(mode));
+}
+
+/// Show frames as evenly as they were captured, rather than as soon as they can (GAME-8). Each then
+/// comes with how long to wait before it shows.
+///
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_smooth(c: *const Client, smooth: bool) {
+    unsafe { &*c }.set_pacing(if smooth { crate::Pacing::Smooth } else { crate::Pacing::Latency });
 }
 
 /// Whether the host shows that this viewer records (DESK-15).

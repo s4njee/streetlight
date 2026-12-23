@@ -703,6 +703,9 @@ async function showSettings() {
         sel("privacy", [["off", "Off"], ["blank", "Turn the PC's own monitors off"], ["block", "Also block the PC's keyboard and mouse"]])] : []),
       ...("hdr" in s ? [h("label", { for:"hdr" }, "HDR10 (requires host metadata and supported capture/display)"),
         h("input", {id:"hdr",type:"checkbox",checked:!!s.hdr,disabled:s.hdr_supported===false,onchange:e=>s.hdr=e.target.checked})] : []),
+      // GAME-8: how frames that arrive unevenly show
+      ...("pacing" in s ? [h("label", { for: "pacing" }, "Frames"),
+        sel("pacing", [["latency", "Lowest latency (show each as it comes)"], ["smooth", "Smoothest (wait a little, show them evenly)"]])] : []),
       h("label", { for: "fec_percent" }, "Error correction"),
       sel("fec_percent", [[0, "Off (wired only)"], [10, "10 %"], [20, "20 %"], [35, "35 % (Wi-Fi)"], [50, "50 %"]]),
       h("label", { for: "pace_mbps" }, "Packet pacing"),

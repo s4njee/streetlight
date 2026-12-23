@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn times_follow_the_host_s_clock_through_its_wrap() {
-        let frame = |capture: u32, received: u64| VideoFrame { data: vec![], frame_number: 0, keyframe: true, capture_us: capture, received_us: received };
+        let frame = |capture: u32, received: u64| VideoFrame { data: vec![], frame_number: 0, keyframe: true, capture_us: capture, received_us: received, show_us: 0 };
         let mut clock = Clock::new(&frame(u32::MAX - 10_000, 1_000_000));
         assert_eq!(clock.video(&frame(u32::MAX - 10_000, 1_000_000)), 0);
         assert_eq!(clock.video(&frame(6_666, 1_020_000)), 16_667, "across the wrap");
@@ -802,8 +802,7 @@ mod tests {
         let delta = annex_b(&[&[0x41, 0x9A, 0x02]]);
         let context = VideoContext::default();
         let frame = |n: u32, data: &Vec<u8>, keyframe| VideoFrame {
-            data: data.clone(), frame_number: n, keyframe, capture_us: 5_000_000 + n * 16_667, received_us: 9_000_000 + u64::from(n) * 16_667,
-        };
+            data: data.clone(), frame_number: n, keyframe, capture_us: 5_000_000 + n * 16_667, received_us: 9_000_000 + u64::from(n) * 16_667, show_us: 0 };
         recording.video(&info, &frame(0, &delta, false), &context);
         recording.audio(&[0xFC, 1], 9_000_500);
         for n in 1..=120 {
@@ -856,7 +855,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut recording = Recording::start(path.clone()).unwrap();
         let key = annex_b(&[SPS, PPS, &[0x65, 0x88]]);
-        let frame = |n: u32| VideoFrame { data: key.clone(), frame_number: n, keyframe: true, capture_us: 1 + n * 16_667, received_us: u64::from(n) * 16_667 };
+        let frame = |n: u32| VideoFrame { data: key.clone(), frame_number: n, keyframe: true, capture_us: 1 + n * 16_667, received_us: u64::from(n) * 16_667, show_us: 0 };
         let context = VideoContext::default();
         let (small, large) = (info(Codec::H264, 2), StreamInfo { width: 1920, height: 1080, ..info(Codec::H264, 2) });
         recording.video(&small, &frame(1), &context);

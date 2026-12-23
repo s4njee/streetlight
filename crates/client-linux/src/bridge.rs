@@ -564,11 +564,13 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
         }
     }
     client.set_privacy_screen(settings.privacy.mode());
+    client.set_pacing(settings.pacing);
     view.set_follow_size(spread.is_none() && !watch && app.is_none() && settings.follows_window(&overrides));
     // A watcher's controllers go through when it's let in to play; the core lets nothing else.
     client.set_local_input_enabled((!view_only || watch) && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
     let views: crate::monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));
+    StreamView::tick(&views, &mailbox);
     let (v, mb) = (views.clone(), mailbox.clone());
     let expected = client.clone();
     let relative = !matches!(target, Some(core::DisplayTarget::All));

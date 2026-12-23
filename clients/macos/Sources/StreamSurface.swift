@@ -93,6 +93,8 @@ struct VideoSurface: NSViewRepresentable {
     let actualPixels: Bool
     var pointer: PointerSource? = nil
     var relativeAllowed = true
+    /// How frames show (GAME-8)
+    var pacing = FramePacing.latency
     /// The view's size in pixels whenever it changes
     var onSize: ((Int, Int) -> Void)? = nil
     /// Files dropped on the stream: whether they were taken (DESK-4). Nil takes no drops.
@@ -108,6 +110,7 @@ struct VideoSurface: NSViewRepresentable {
         view.onSize = onSize
         view.onDrop = onDrop
         view.setVideo(media, width: info.width, height: info.height)
+        view.pacing = (pacing, info.fps)
         view.control = control
         view.actualPixels = actualPixels
         view.pointerSource = pointer
@@ -231,8 +234,19 @@ final class StreamNSView: NSView {
         super.viewWillMove(toWindow: newWindow)
     }
 
+    private let refresh = RefreshRate()
+    /// How frames show, and the stream's rate: a variable-refresh screen is asked for one that suits
+    /// them (GAME-8).
+    var pacing: (FramePacing, Int)? { didSet { if oldValue.map({ $0.0 != pacing?.0 || $0.1 != pacing?.1 }) ?? true { askForRate() } } }
+
+    private func askForRate() {
+        guard let (pacing, fps) = pacing, let screen = window?.screen else { return refresh.stop() }
+        refresh.ask(for: pacing.refreshRate(fps: fps, highest: screen.maximumFramesPerSecond)) { displayLink(target: $0, selector: $1) }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        askForRate()
         guard let window else { return }
         if fillScreen != nil { DispatchQueue.main.async { [weak self] in self?.fill() } }
         window.acceptsMouseMovedEvents = true

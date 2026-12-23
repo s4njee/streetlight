@@ -8,7 +8,8 @@
 typedef struct SLClient SLClient;
 typedef bool (*sl_configure_cb)(void *ctx, const char *info_json);
 
-typedef void (*sl_video_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t frame, bool keyframe, uint64_t received_us);
+// wait_us: how long from now to show the frame, or 0 for as soon as it's decoded (sl_set_smooth).
+typedef void (*sl_video_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t frame, bool keyframe, uint64_t wait_us);
 typedef void (*sl_audio_cb)(void *ctx, const uint8_t *data, size_t len);
 
 void sl_string_free(char *s);
@@ -31,6 +32,7 @@ char *sl_apps_json(const SLClient *c, char **err);
 char *sl_app_session_json(const SLClient *c, const char *quit, char **err);
 // This viewer's settings for a game (GAME-12): size [w,h], fps, bitrate_kbps, codec, pads
 // ("standard", "buttons", "sticks" or "both"). One left out is as for everything else.
+void sl_set_smooth(const SLClient *c, bool smooth);
 char *sl_game_settings_json(const SLClient *c, const char *app);
 bool sl_set_game_settings(const SLClient *c, const char *app, const char *json, char **err);
 intptr_t sl_app_artwork(const SLClient *c, const char *id, uint8_t *out, size_t capacity, char **err);

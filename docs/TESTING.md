@@ -609,6 +609,29 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Lowest latency or smoothest (GAME-8, 2026-12-22)
+
+```bash
+cargo test -p streetlight-client-core pacing
+cargo test -p streetlight-client frames_keep
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/frame-pacing.sh              # about a minute; hidden KWins, vkcube, delay on a private loopback
+```
+
+The script delays each packet 8 ms give or take 6. "Frame-time error" is how much the time between two
+frames on screen differs from the time between their captures, from KWin's own presentation times on
+a 60 Hz virtual screen.
+
+| Stream | Mode | Error, median | Error, p95 | Decoded to shown, median |
+|---|---|---|---|---|
+| 720p30 | Lowest latency | 0.00 ms | 16.67 ms | 10.9 ms |
+| 720p30 | Smoothest | 0.00 ms | 0.00 ms | 21.5 ms |
+| 720p60 | Lowest latency | 0.00 ms | 16.67 ms | 10.4 ms |
+| 720p60 | Smoothest | 0.00 ms | 0.00 ms | 22.8 ms |
+
+`frame_jitter_ms` in the viewer's `--report json` is the average of the last 120. The Mac, iPad and
+Android viewers are built with the same timing; no jitter was measured on their screens.
+
 ## Settings for each game (GAME-12, 2026-12-22)
 
 ```bash

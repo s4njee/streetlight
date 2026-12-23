@@ -764,6 +764,15 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_appSession(
     })
 }
 
+/// Frames as evenly as they were captured, rather than as soon as they can show (GAME-8)
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_smooth(env: JNIEnv, _: JObject, handle: jlong, smooth: jboolean) {
+    call(env, (), |_| {
+        lookup(handle)?.peer()?.set_pacing(if smooth != 0 { streetlight_client_core::Pacing::Smooth } else { streetlight_client_core::Pacing::Latency });
+        Ok(())
+    })
+}
+
 /// This device's settings for a game (GAME-12); `settings` replaces them first, when given.
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_gameSettings(env: JNIEnv, _: JObject, handle: jlong, app: JString, settings: JString) -> jstring {

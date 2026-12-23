@@ -1,5 +1,7 @@
 package dev.streetlight.android
 
+import android.view.Display
+import android.hardware.display.DisplayManager
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -262,6 +264,18 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         private set
     // The app the next stream asks for. A new connection clears it: a reconnect never relaunches one.
     private var wantedApp: String? = null
+
+    /** Whether frames that arrive unevenly show evenly, or as soon as they can (GAME-8) */
+    var smooth by mutableStateOf(prefs.getBoolean("smooth", false))
+        private set
+
+    fun chooseSmooth(on: Boolean) {
+        smooth = on
+        prefs.edit().putBoolean("smooth", on).apply()
+        askForRate()
+        val peer = session ?: return
+        viewModelScope.launch { runCatching { peer.smooth(on) } }
+    }
 
     /** What this device remembers for the host's games (GAME-12), by app id */
     var gameSettings by mutableStateOf<Map<String, GameSettings>>(emptyMap())
@@ -544,6 +558,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         var lastFailure: Exception? = null
         val app = wantedApp
         peer.privacyScreen(privacy)
+        peer.smooth(smooth)
         for ((index, plan) in plans.withIndex()) {
             if (session !== peer) return
             val result = try {
@@ -1246,6 +1261,19 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         attachIfReady()
     }
 
+    /** The screen's highest refresh rate for the lowest latency, and otherwise one that shows every frame for the same time (GAME-8). */
+    private fun askForRate() {
+        val output = surface?.takeIf { it.isValid } ?: return
+        val fps = stream?.fps ?: return
+        if (Build.VERSION.SDK_INT < 30) return
+        val screen = getApplication<Application>().getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        val highest = screen.supportedModes.maxOf { it.refreshRate }
+        runCatching {
+            output.setFrameRate(if (smooth) fps.toFloat() else highest,
+                if (smooth) Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE else Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        }
+    }
+
     private fun attachIfReady() {
         val peer = session ?: return
         val info = stream ?: return
@@ -1255,6 +1283,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val version = ++surfaceVersion
         metrics = VideoMetrics(firstFrameMs = metrics.firstFrameMs)
         attachedAt = SystemClock.elapsedRealtime()
+        askForRate()
         playback.attach(peer, info, output, requestedAt, { next ->
             main.post {
                 if (session === peer && version == surfaceVersion) {

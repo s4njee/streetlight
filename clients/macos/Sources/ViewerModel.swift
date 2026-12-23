@@ -70,6 +70,8 @@ final class ViewerModel: ObservableObject {
     /// Where the video view gets the host's pointer, for streams this Mac draws it on
     var pointerSource: PointerSource? { info?.cursor_metadata == true ? peer : nil }
     @Published private(set) var quality: UInt32 = 20_000
+    /// How frames that arrive unevenly show (GAME-8)
+    @Published var pacing = FramePacing.kept { didSet { FramePacing.kept = pacing; peer?.setPacing(pacing) } }
     @Published var muted = false { didSet { if phase == .viewing { media?.setMuted(muted) } } }
     /// The host's apps, when this Mac may start them, and the one on screen (nil: the desktop).
     @Published private(set) var apps: [RemoteApp] = []
@@ -401,8 +403,10 @@ final class ViewerModel: ObservableObject {
         // A game's request already has the bitrate it wants.
         let kbps = request.app == nil ? quality : 20_000
         let privacy = virtualDisplay ? privacy : .off
+        let pacing = pacing
         work.async { [weak self] in
             peer.setPrivacyScreen(privacy)
+            peer.setPacing(pacing)
             if let previous { withExtendedLifetime(previous) { peer.stop() } }
             let result = Result {
                 let list = listDisplays ? try peer.displays() : nil

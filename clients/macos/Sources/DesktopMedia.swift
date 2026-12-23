@@ -68,7 +68,7 @@ final class DesktopMedia: @unchecked Sendable {
         return true
     }
 
-    func video(_ bytes: UnsafeBufferPointer<UInt8>, keyframe: Bool) {
+    func video(_ bytes: UnsafeBufferPointer<UInt8>, keyframe: Bool, wait: UInt64 = 0) {
         guard let codec else { return }
         // Each layer decodes the frame for itself.
         let ready = outputsLock.withLock { outputs }.filter { output in
@@ -88,7 +88,7 @@ final class DesktopMedia: @unchecked Sendable {
         }
         guard let format else { requestRecovery(); return }
         let data = AnnexB.sample(bytes, ranges: ranges, codec: codec)
-        guard !data.isEmpty, let sample = Self.makeSample(data, format, keyframe) else {
+        guard !data.isEmpty, let sample = Self.makeSample(data, format, keyframe, wait: wait) else {
             for output in ready { output.needKeyframe = true }
             requestRecovery()
             return
@@ -116,7 +116,7 @@ final class DesktopMedia: @unchecked Sendable {
         return (video.0, player?.decodedPackets ?? 0, video.1)
     }
 
-    private static func makeSample(_ data: Data, _ format: CMVideoFormatDescription, _ key: Bool) -> CMSampleBuffer? {
+    private static func makeSample(_ data: Data, _ format: CMVideoFormatDescription, _ key: Bool, wait: UInt64) -> CMSampleBuffer? {
         var block: CMBlockBuffer?
         let size = data.count
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
@@ -128,15 +128,18 @@ final class DesktopMedia: @unchecked Sendable {
         guard copied == noErr else { return nil }
         var sized = size
         var sample: CMSampleBuffer?
+        let timings = wait > 0 ? [FramePacing.timing(wait: wait)] : []
         guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block,
-            formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+            formatDescription: format, sampleCount: 1, sampleTimingEntryCount: timings.count, sampleTimingArray: timings,
             sampleSizeEntryCount: 1, sampleSizeArray: &sized, sampleBufferOut: &sample) == noErr,
             let sample else { return nil }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) {
             // Use the original CF dictionary rather than bridging a copied Swift dictionary.
             let first = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            if wait == 0 {
+                CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            }
             if !key {
                 CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
                                      Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())

@@ -9,8 +9,8 @@ const VIDEO_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_LIMIT: usize = 24;
 const AUDIO_PACKET_BYTES: usize = 4096;
 
-/// The first four signed 64-bit values of the shared little-endian buffer.
-pub(crate) const HEADER_BYTES: usize = 32;
+/// The first five signed 64-bit values of the shared little-endian buffer.
+pub(crate) const HEADER_BYTES: usize = 40;
 pub(crate) const NO_PACKET: i32 = 0;
 pub(crate) const STALE: i32 = -1;
 pub(crate) const RESIZE: i32 = -2;
@@ -105,7 +105,7 @@ impl Media {
             let bytes = packet.as_deref().unwrap_or_default();
             (
                 bytes,
-                [bytes.len() as i64, i64::from(packet.is_none()), 0, 0],
+                [bytes.len() as i64, i64::from(packet.is_none()), 0, 0, 0],
             )
         } else {
             let Some(packet) = q.video.front() else {
@@ -118,6 +118,8 @@ impl Media {
                     i64::from(packet.keyframe),
                     i64::from(packet.frame_number),
                     packet.received_us as i64,
+                    // How long from now to show it, or -1 for as soon as it's decoded (GAME-8)
+                    if packet.show_us == 0 { -1 } else { packet.show_us.saturating_sub(streetlight_client_core::now_us()) as i64 },
                 ],
             )
         };
@@ -149,6 +151,7 @@ mod tests {
             data: vec![0x42; size],
             capture_us: 0,
             received_us: 123,
+            show_us: 0,
         }
     }
 
@@ -178,7 +181,7 @@ mod tests {
         let mut header = [0; HEADER_BYTES];
         assert_eq!(media.poll(5, &mut header, false), RESIZE);
         assert_eq!(i64::from_le_bytes(header[..8].try_into().unwrap()), 33);
-        assert_eq!(media.poll(5, &mut [0; 80], false), 65);
+        assert_eq!(media.poll(5, &mut [0; 80], false), 73);
         media.reset(6);
         media.push_video(5, frame(true, 2, 33));
         assert_eq!(media.poll(5, &mut header, false), STALE);
@@ -257,7 +260,7 @@ impl AudioDecoder {
             .map(|s| i64::from(s.unsigned_abs()))
             .max()
             .unwrap_or(0);
-        let meta = [(samples * 2) as i64, i64::from(payload.is_empty()), peak, 0];
+        let meta = [(samples * 2) as i64, i64::from(payload.is_empty()), peak, 0, 0];
         for (bytes, field) in output[..HEADER_BYTES].chunks_exact_mut(8).zip(meta) {
             bytes.copy_from_slice(&field.to_le_bytes());
         }

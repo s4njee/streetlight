@@ -171,6 +171,8 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     }
 
     /// DESK-8, for the next streams; one that can't have it fails to start.
+    func setPacing(_ pacing: FramePacing) { sl_set_smooth(handle, pacing == .smooth) }
+
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 
     func start(_ request: StreamRequest, media: DesktopMedia, target: RemoteDisplayTarget? = nil) throws -> StreamInfo {
@@ -421,10 +423,10 @@ private let configureMedia: sl_configure_cb = { context, json in
     return Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue().configure(info)
 }
 
-private let receiveVideo: sl_video_cb = { context, bytes, count, _, keyframe, _ in
+private let receiveVideo: sl_video_cb = { context, bytes, count, _, keyframe, wait in
     guard let context, let bytes, count > 0 else { return }
     let media = Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue()
-    media.video(UnsafeBufferPointer(start: bytes, count: count), keyframe: keyframe)
+    media.video(UnsafeBufferPointer(start: bytes, count: count), keyframe: keyframe, wait: wait)
 }
 
 private let receiveAudio: sl_audio_cb = { context, bytes, count in

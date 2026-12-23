@@ -99,6 +99,10 @@ final class ViewerModel: ObservableObject {
     /// While the PC is locked: that the picture is paused, or that its password may be typed
     @Published private(set) var lockMessage: String?
     @Published private(set) var quality = ViewerQuality.balanced
+    /// How frames that arrive unevenly show (GAME-8)
+    @Published var pacing = FramePacing.kept {
+        didSet { FramePacing.kept = pacing; current?.peer?.setPacing(pacing); media?.view.show(pacing, fps: pictureMode.fps) }
+    }
     @Published private(set) var controlArmed = false
     /// This device watches, and its controllers play (GAME-13)
     @Published private(set) var playsAlong = false
@@ -400,6 +404,8 @@ final class ViewerModel: ObservableObject {
         clearPicture()
         let media = ViewerMedia(codec: codec, pictureMode: pictureMode) { [weak attempt] in attempt?.peer?.requestKeyframe() }
         self.media = media
+        media.view.show(pacing, fps: pictureMode.fps)
+        attempt.peer?.setPacing(pacing)
         phase = .starting
         firstNegotiation = DispatchTime.now().uptimeNanoseconds
         let hasDisplaySelection = hasDisplaySelection

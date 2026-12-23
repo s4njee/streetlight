@@ -143,6 +143,9 @@ struct ViewerWindow: View {
                         Button("Balanced · up to 10 Mbps") { model.selectQuality(10_000) }
                         Button("Sharp · up to 20 Mbps") { model.selectQuality(20_000) }
                     }
+                    Picker("Frames", selection: $model.pacing) {
+                        ForEach(FramePacing.allCases) { Text($0.label).tag($0) }
+                    }
                     Section("Send shortcut to host") {
                         Button("Escape") { model.sendShortcut([1]) }
                         Button("Alt–Tab") { model.sendShortcut([56, 15]) }
@@ -284,7 +287,7 @@ struct ViewerWindow: View {
     @ViewBuilder private var detail: some View {
         if let info = model.info, let media = model.media, model.phase == .viewing {
             VideoSurface(input: model.input, media: media, info: info, control: model.control, actualPixels: model.actualPixels,
-                         pointer: model.pointerSource, relativeAllowed: model.target != .all,
+                         pointer: model.pointerSource, relativeAllowed: model.target != .all, pacing: model.pacing,
                          onSize: { model.viewResized(width: $0, height: $1) },
                          onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil,
                          tile: model.spread.flatMap { spread in spread.tiles.first.map { ($0, spread.screens[0]) } }) { model.focused = $0 }

@@ -3,8 +3,8 @@ import CoreMedia
 import UIKit
 
 /// Feeds compressed HEVC/H.264 access units straight into AVSampleBufferDisplayLayer,
-/// which decodes on the hardware decoder and shows each frame immediately (no
-/// presentation-timestamp scheduling, so no added buffering).
+/// which decodes on the hardware decoder and shows each frame immediately, with no added
+/// buffering, or after the wait it came with (GAME-8).
 final class VideoView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
     var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
@@ -17,6 +17,19 @@ final class VideoView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private let refresh = RefreshRate()
+    private var wanted: (FramePacing, Int)?
+
+    /// Asks a variable-refresh screen for the rate that suits the stream (GAME-8).
+    func show(_ pacing: FramePacing, fps: Int) { wanted = (pacing, fps); askForRate() }
+
+    override func didMoveToWindow() { super.didMoveToWindow(); askForRate() }
+
+    private func askForRate() {
+        guard let (pacing, fps) = wanted, let screen = window?.windowScene?.screen else { return refresh.stop() }
+        refresh.ask(for: pacing.refreshRate(fps: fps, highest: screen.maximumFramesPerSecond)) { CADisplayLink(target: $0, selector: $1) }
+    }
 }
 
 final class VideoRenderer {
@@ -53,7 +66,7 @@ final class VideoRenderer {
     }
 
     /// Called on the media thread with one Annex-B access unit.
-    func submit(_ au: UnsafeBufferPointer<UInt8>, frame: UInt32? = nil, keyframe: Bool) {
+    func submit(_ au: UnsafeBufferPointer<UInt8>, frame: UInt32? = nil, keyframe: Bool, wait: UInt64 = 0) {
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             onFailure()
             renderer.flush()
@@ -111,15 +124,15 @@ final class VideoRenderer {
         var sample: CMSampleBuffer?
         var size = count
         sequence += 1
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: sequence, timescale: 60),
-                                        decodeTimeStamp: .invalid)
+        var timing = wait > 0 ? FramePacing.timing(wait: wait)
+            : CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: sequence, timescale: 60), decodeTimeStamp: .invalid)
         guard CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
                                         sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
                                         sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
               let sample else { onFailure(); recover(); return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary],
            let a = attachments.first {
-            a[kCMSampleAttachmentKey_DisplayImmediately] = true
+            if wait == 0 { a[kCMSampleAttachmentKey_DisplayImmediately] = true }
             if !keyframe { a[kCMSampleAttachmentKey_NotSync] = true }
         }
         renderer.enqueue(sample)

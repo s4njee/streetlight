@@ -7,6 +7,7 @@ pub(crate) struct Window {
     decode: VecDeque<u64>,
     queue_to_present: VecDeque<u64>,
     capture_to_present: VecDeque<u64>,
+    uneven: VecDeque<u64>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -23,6 +24,8 @@ pub struct Report {
     pub decode: Percentiles,
     pub queue_to_present: Percentiles,
     pub capture_to_present: Percentiles,
+    /// Between two frames on screen, against between their captures (GAME-8)
+    pub frame_time_error: Percentiles,
 }
 
 fn push(samples: &mut VecDeque<u64>, us: u64) {
@@ -41,13 +44,15 @@ fn drain(samples: &mut VecDeque<u64>) -> Percentiles {
 impl Window {
     pub(crate) fn received(&mut self, us: u64) { push(&mut self.capture_to_complete, us); }
     pub(crate) fn decoded(&mut self, us: u64) { push(&mut self.decode, us); }
-    pub(crate) fn presented(&mut self, queue_us: u64, total_us: Option<u64>) {
+    pub(crate) fn presented(&mut self, queue_us: u64, total_us: Option<u64>, uneven_us: Option<u64>) {
         push(&mut self.queue_to_present, queue_us);
         if let Some(us) = total_us { push(&mut self.capture_to_present, us); }
+        if let Some(us) = uneven_us { push(&mut self.uneven, us); }
     }
     pub(crate) fn drain(&mut self) -> Report {
         Report { capture_to_complete: drain(&mut self.capture_to_complete), decode: drain(&mut self.decode),
-            queue_to_present: drain(&mut self.queue_to_present), capture_to_present: drain(&mut self.capture_to_present) }
+            queue_to_present: drain(&mut self.queue_to_present), capture_to_present: drain(&mut self.capture_to_present),
+            frame_time_error: drain(&mut self.uneven) }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Client stream preferences (shared shape with the web UI's settings form).
 
 use serde::{Deserialize, Serialize};
-use streetlight_client_core::{Codec, ColorSpace, DisplayRequest, StreamRequest};
+use streetlight_client_core::{Codec, ColorSpace, DisplayRequest, Pacing, StreamRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +17,7 @@ pub struct Settings {
     pub pace_mbps: u32,
     pub virtual_display: bool,
     pub privacy: Privacy,
+    pub pacing: Pacing,
 }
 
 /// The privacy screen (DESK-8): the host's own monitors go dark during a stream.
@@ -48,6 +49,7 @@ impl Default for Settings {
             pace_mbps: 0,
             virtual_display: true,
             privacy: Privacy::Off,
+            pacing: Pacing::Latency,
         }
     }
 }
@@ -61,6 +63,7 @@ pub struct Overrides {
     pub hdr: Option<bool>,
     pub virtual_display: Option<bool>,
     pub privacy: Option<Privacy>,
+    pub pacing: Option<Pacing>,
 }
 
 impl Overrides {

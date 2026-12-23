@@ -29,6 +29,7 @@ internal object RustBindings {
     external fun apps(handle: Long): String
     external fun artwork(handle: Long, id: String): ByteArray?
     external fun appSession(handle: Long, quit: String?): String
+    external fun smooth(handle: Long, smooth: Boolean)
     external fun gameSettings(handle: Long, app: String, settings: String?): String
     external fun stats(handle: Long): String
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
@@ -162,6 +163,9 @@ internal class NativeSession {
     suspend fun artwork(id: String): ByteArray? = operation { RustBindings.artwork(it, id) }
     /** The game the host keeps running; with [quit], quits that app first. */
     suspend fun appSession(quit: String? = null): HostGame? = operation { HostGame.parse(RustBindings.appSession(it, quit)) }
+
+    /** Frames show as evenly as they were captured, rather than as soon as they can (GAME-8) */
+    suspend fun smooth(on: Boolean) = operation { RustBindings.smooth(it, on) }
 
     /** This device's settings for one of the host's games (GAME-12); [settings] replaces them first */
     suspend fun gameSettings(app: String, settings: GameSettings? = null): GameSettings =
@@ -300,7 +304,7 @@ internal class NativeSession {
 
     fun reader(streamGeneration: Long, audio: Boolean = false): Reader = Reader(streamGeneration, audio)
 
-    internal data class Packet(val bytes: ByteBuffer, val keyframeOrLost: Boolean, val frameNumber: Long, val receiveUs: Long)
+    internal data class Packet(val bytes: ByteBuffer, val keyframeOrLost: Boolean, val frameNumber: Long, val receiveUs: Long, val waitUs: Long)
 
     /** Single consumer. Packet bytes are valid only until the next poll on this reader. */
     internal inner class Reader(private val token: Long, private val audio: Boolean) {
@@ -321,7 +325,7 @@ internal class NativeSession {
             val payload = buffer.asReadOnlyBuffer()
             payload.position(HEADER)
             payload.limit(written)
-            return Packet(payload.slice(), buffer.getLong(8) != 0L, buffer.getLong(16), buffer.getLong(24))
+            return Packet(payload.slice(), buffer.getLong(8) != 0L, buffer.getLong(16), buffer.getLong(24), buffer.getLong(32))
         }
     }
 
@@ -348,7 +352,7 @@ internal class NativeSession {
 
     private companion object {
         val workers = Executors.newCachedThreadPool()
-        const val HEADER = 32
+        const val HEADER = 40
         const val MAX_PACKET_BYTES = 8 * 1024 * 1024
         const val RESIZE = -2
     }

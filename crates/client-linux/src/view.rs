@@ -164,23 +164,70 @@ pub fn yuv_texture(yuv: crate::decode::YuvFrame, color: &gdk::ColorState) -> Opt
     Some(builder.build())
 }
 
+struct Ready {
+    picture: Picture,
+    decoded_us: u64,
+    capture_us: u32,
+    /// When to show it, or 0 for at once (GAME-8)
+    show_us: u64,
+}
+
+/// How many frames wait for their turn at most. The decoder has two more pictures to spare, for
+/// the screen. The Raspberry Pi's has little memory for them.
+pub fn most_waiting() -> usize { if crate::drm::has_request_decoder() { 2 } else { 6 } }
+
 pub struct FrameMailbox {
-    slot: Mutex<Option<(Picture, u64, u64)>>,
+    waiting: Mutex<VecDeque<Ready>>,
+    most: usize,
+    /// The capture time of the frame on screen, and the refresh it went into
+    shown: Mutex<Beat>,
+}
+
+/// Which refresh a frame goes into: as long after the one before it as their captures were apart,
+/// while that is close to the time the frame is due. Going by its due time alone, a frame due near a
+/// refresh would go now into that one and now into the next.
+#[derive(Default)]
+struct Beat { last: Option<(u32, u64)> }
+
+impl Beat {
+    /// Whether a frame shows in the refresh at `tick`, with one every `interval`.
+    fn is_due(&self, capture_us: u32, due_us: u64, tick: u64, interval: u64) -> bool {
+        let slack = interval / 4;
+        let at = self.last.map(|(capture, shown)| shown + u64::from(capture_us.wrapping_sub(capture)))
+            .filter(|at| (due_us.saturating_sub(slack)..=due_us + interval + slack).contains(at)).unwrap_or(due_us);
+        tick + slack >= at
+    }
 }
 
 impl FrameMailbox {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { slot: Mutex::new(None) })
+        Arc::new(Self { waiting: Default::default(), most: most_waiting(), shown: Default::default() })
     }
 
-    /// Called from the media thread. Replaces any not-yet-shown frame (never queues).
-    /// Returns true if the UI needs to be woken.
-    pub fn put(&self, f: Picture, decoded_us: u64, capture_local_us: u64) -> bool {
-        self.slot.lock().unwrap().replace((f, decoded_us, capture_local_us)).is_none()
+    /// Called from the media thread. A frame to show at once replaces any not yet shown, and the UI
+    /// needs to be woken for it if this returns true. One for later waits its turn, which
+    /// [`StreamView::tick`] watches for.
+    pub fn put(&self, picture: Picture, decoded_us: u64, capture_us: u32, show_us: u64) -> bool {
+        let mut waiting = self.waiting.lock().unwrap();
+        let empty = waiting.is_empty();
+        if show_us == 0 { waiting.clear(); } else if waiting.len() >= self.most { waiting.pop_front(); }
+        waiting.push_back(Ready { picture, decoded_us, capture_us, show_us });
+        show_us == 0 && empty
     }
 
-    fn take(&self) -> Option<(Picture, u64, u64)> {
-        self.slot.lock().unwrap().take()
+    /// The newest frame, if it's one to show at once.
+    fn take(&self) -> Option<Ready> {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.back().is_some_and(|ready| ready.show_us == 0).then(|| waiting.drain(..).next_back())?
+    }
+
+    /// The frame for the refresh at `tick`; any due before it are too late to show.
+    fn take_due(&self, tick: u64, interval: u64) -> Option<Ready> {
+        let (mut waiting, mut beat) = (self.waiting.lock().unwrap(), self.shown.lock().unwrap());
+        let mut found = None;
+        while waiting.front().is_some_and(|ready| beat.is_due(ready.capture_us, ready.show_us, tick, interval)) { found = waiting.pop_front(); }
+        if let Some(ready) = &found { beat.last = Some((ready.capture_us, tick)); }
+        found
     }
 }
 
@@ -223,8 +270,8 @@ pub struct StreamView {
     lock_automatic: Cell<bool>,
     /// The user let go of an automatic lock: don't take it again until the host shows its pointer.
     capture_declined: Cell<bool>,
-    queued_timing: RefCell<Option<(u64, u64)>>,
-    painted_timings: RefCell<VecDeque<(i64, u64, u64)>>,
+    queued_timing: RefCell<Option<(u64, u32)>>,
+    painted_timings: RefCell<VecDeque<(i64, u64, u32)>>,
     pub on_escape: RefCell<Option<Box<dyn Fn()>>>,
     /// Opens the clipboard and chat panel. While it's open the stream takes no local input.
     pub on_panel: RefCell<Option<Box<dyn Fn()>>>,
@@ -480,16 +527,36 @@ impl StreamView {
     /// a stream of several monitors the others' windows too (DESK-7). The first reports when it
     /// was presented.
     pub fn present_all(views: &[Rc<StreamView>], mailbox: &FrameMailbox) {
-        let Some((picture, decoded_us, capture_local_us)) = mailbox.take() else { return };
+        if let Some(ready) = mailbox.take() { Self::present(views, ready); }
+    }
+
+    /// Shows waiting frames as they come due, each in the refresh nearest its time (GAME-8), for as
+    /// long as the mailbox lives.
+    pub fn tick(views: &Rc<RefCell<Vec<Rc<StreamView>>>>, mailbox: &Arc<FrameMailbox>) {
+        let Some(root) = views.borrow().first().map(|view| view.root.clone()) else { return };
+        let (views, mailbox) = (Rc::downgrade(views), Arc::downgrade(mailbox));
+        root.add_tick_callback(move |_, clock| {
+            let (Some(views), Some(mailbox)) = (views.upgrade(), mailbox.upgrade()) else { return glib::ControlFlow::Break };
+            let interval = clock.refresh_info(clock.frame_time()).0.max(1) as u64;
+            let since = glib::monotonic_time().saturating_sub(clock.frame_time()).max(0) as u64;
+            if let Some(ready) = mailbox.take_due(streetlight_client_core::now_us().saturating_sub(since), interval) {
+                Self::present(&views.borrow(), ready);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn present(views: &[Rc<StreamView>], ready: Ready) {
+        let Ready { picture, decoded_us, capture_us, .. } = ready;
         let Some(first) = views.first() else { return };
         if first.client.borrow().is_none() { return; }
         let Some(tex) = first.texture(picture) else { return };
         for (i, view) in views.iter().enumerate() {
-            view.show(&tex, (i == 0).then_some((decoded_us, capture_local_us)));
+            view.show(&tex, (i == 0).then_some((decoded_us, capture_us)));
         }
     }
 
-    fn show(&self, tex: &gdk::Texture, timing: Option<(u64, u64)>) {
+    fn show(&self, tex: &gdk::Texture, timing: Option<(u64, u32)>) {
         if self.client.borrow().is_none() { return; }
         if self.pixel_mode.get() || self.tile.get().is_some() { self.pixels.update(Some(tex)); }
         else { self.picture.set_paintable(Some(tex)); }
@@ -1031,6 +1098,22 @@ impl StreamView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frames_keep_their_beat_when_due_near_a_refresh() {
+        // 60 fps on a 60 Hz screen, due within a hair of the refresh, now before it and now after
+        let mut beat = Beat::default();
+        let (mut tick, mut shown) = (1_000_000u64, Vec::new());
+        for n in 0..200u32 {
+            let due = 1_000_000 + u64::from(n) * 16_667 + if n % 3 == 0 { 4_600 } else { 3_700 };
+            while !beat.is_due(n * 16_667, due, tick, 16_667) { tick += 16_667; }
+            beat.last = Some((n * 16_667, tick));
+            shown.push(tick);
+        }
+        assert!(shown.windows(2).all(|w| w[1] - w[0] == 16_667));
+        // Far from its due time, a frame begins a new beat.
+        assert!(!beat.is_due(200 * 16_667, tick + 100_000, tick + 16_667, 16_667));
+    }
+
     #[test]
     fn a_monitor_s_tile_fills_its_window() {
         let tile = Tile { x: 1920, y: 200, width: 1920, height: 1080 };

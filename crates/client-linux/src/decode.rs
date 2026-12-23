@@ -165,7 +165,7 @@ impl Decoder {
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
             (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST as c_int;
             (*ctx).thread_count = 1;
-            (*ctx).extra_hw_frames = 4;
+            (*ctx).extra_hw_frames = crate::view::most_waiting() as c_int + 2;
             let r = ff::avcodec_open2(ctx, dec, ptr::null_mut());
             if r < 0 {
                 let mut c = ctx;

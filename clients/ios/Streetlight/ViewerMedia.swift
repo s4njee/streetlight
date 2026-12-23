@@ -63,9 +63,9 @@ final class ViewerMedia: @unchecked Sendable {
         audio.drain()
     }
 
-    func submit(_ buffer: UnsafeBufferPointer<UInt8>, frame: UInt32, key: Bool) {
+    func submit(_ buffer: UnsafeBufferPointer<UInt8>, frame: UInt32, key: Bool, wait: UInt64 = 0) {
         guard isActive else { return }
-        video.submit(buffer, frame: frame, keyframe: key)
+        video.submit(buffer, frame: frame, keyframe: key, wait: wait)
     }
 
     var errorCount: Int { lock.withLock { failures } }
