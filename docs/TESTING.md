@@ -1031,7 +1031,7 @@ cd clients/android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
 
 ## DualSense controllers (GAME-4, 2026-12-21)
 
-Not yet run live: it needs `/dev/uhid`, which the updated `packaging/60-streetlight-uinput.rules` grants.
+The live check, run on 2026-12-22, needs `/dev/uhid`, which the updated `packaging/60-streetlight-uinput.rules` grants.
 
 ```bash
 cargo test -p streetlight-proto dualsense                     # reports, calibration, output reports
@@ -1049,7 +1049,8 @@ scripts/dualsense.sh                                          # needs /dev/uhid 
 | Service: pad events need the controller grant; light bars reach the viewer once, renewals don't repeat, stale streams can't set them | Pass |
 | Viewer: every report becomes motion, the rest only on change | Pass |
 | The host's controller read back through hidraw, and Steam-style writes coming back (ignored test) | Not run |
-| `scripts/dualsense.sh`: a stand-in DualSense through the Linux viewer and host, read by SDL 3 | Not run |
+| `scripts/dualsense.sh`: a stand-in DualSense through the Linux viewer and host, read by SDL 3: gyro, accelerometer, buttons, stick, charge; its light bar and rumble come back | Pass |
+| Steam Input with a real DualSense | Not run |
 
 ## High refresh rates (GAME-3, 2026-12-20)
 

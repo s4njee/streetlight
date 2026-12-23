@@ -42,7 +42,11 @@ int main(int argc, char **argv) {
                 bool down = false;
                 float x, y, pressure;
                 SDL_GetGamepadTouchpadFinger(p, 0, 0, &down, &x, &y, &pressure);
-                const char *serial = SDL_GetGamepadSerial(p);
+                // Written 02-53-… when SDL asked the controller, 02:53:… when it asked the kernel
+                char text[64] = "";
+                const char *known = SDL_GetGamepadSerial(p), *serial = known ? text : NULL;
+                if (known) SDL_strlcpy(text, known, sizeof text);
+                for (char *c = text; *c; c++) if (*c == ':') *c = '-';
                 printf("PAD %s \"%s\" %d gyro=%.3f,%.3f,%.3f accel=%.3f,%.3f,%.3f south=%d up=%d lx=%d battery=%d%% touch=%d\n",
                        serial ? serial : "-", SDL_GetGamepadName(p), (int)SDL_GetGamepadType(p), g[0], g[1], g[2], a[0], a[1], a[2],
                        SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_SOUTH), SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_DPAD_UP),

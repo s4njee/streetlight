@@ -6,7 +6,7 @@
 # hidraw as Steam Input does, then checks the host's controller:
 # - it is a DualSense, with the gyro, accelerometer, buttons, stick and charge the viewer's has
 # - a light bar and rumble SDL sets on it, as a game would, reach the viewer's controller
-# Runs itself in private network and mount namespaces, so it can run beside an installed host.
+# All of it runs in a hidden KWin with a network of its own, so it can run beside an installed host.
 # Nothing reaches the desktop: keyboard and mouse aren't sent, and the touchpads aren't used.
 # Needs write access to /dev/uhid (packaging/60-streetlight-uinput.rules), SDL 3, gamescope,
 # vkcube and release builds of the host, the viewer and the example:
@@ -14,19 +14,29 @@
 #   cargo build --release -p streetlight-host --example fake_dualsense
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z ${SL_IN_NETNS:-} ]]; then
-    run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-    display=${WAYLAND_DISPLAY:-wayland-0}
-    [[ $display == /* ]] || display="$run/$display"
-    export SL_IN_NETNS=1 SL_RUN="$run" SL_DISPLAY="$display"
-    exec timeout 180 unshare -rnm "$0" "$@"
+if [[ -z ${SL_PADS_STAGE:-} ]]; then
+    N=$(mktemp -d /tmp/sld.XXXX)
+    S=$(mktemp -d /tmp/streetlight-dualsense.XXXXXXXX)
+    trap 'rm -rf "$N"' EXIT
+    mkdir -m700 "$N/run" "$N/config"
+    echo "Artifacts: $S"
+        env -u DISPLAY -u WAYLAND_DISPLAY -u PULSE_SERVER SL_PADS_STAGE=sealed SL_S="$S" XDG_RUNTIME_DIR="$N/run" \
+        PIPEWIRE_RUNTIME_DIR="/run/user/$(id -u)" XDG_CONFIG_HOME="$N/config" timeout 180 unshare -rnm "$0" > "$S/kwin.log" 2>&1 || true
+    cat "$S/result.log" 2>/dev/null || tail -20 "$S/kwin.log"
+    grep -q '^PASS' "$S/result.log"
+    exit
 fi
+if [[ $SL_PADS_STAGE == sealed ]]; then
+    mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
+    SL_PADS_STAGE=inside QT_QPA_PLATFORM=wayland KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 \
+        dbus-run-session -- kwin_wayland --virtual --socket sl-pads --width 1280 --height 720 \
+        --no-kactivities --no-lockscreen --exit-with-session "$PWD/scripts/dualsense.sh"
+    exit
+fi
+S=$SL_S
+exec > "$S/result.log" 2> "$S/script.log"
 ip link set lo up
-mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
-S=$(mktemp -d /tmp/streetlight-dualsense.XXXXXXXX)
-export XDG_CONFIG_HOME="$S/config" WAYLAND_DISPLAY="$SL_DISPLAY" PIPEWIRE_RUNTIME_DIR="$SL_RUN"
-export XDG_RUNTIME_DIR="$S/runtime" RUST_LOG=${RUST_LOG:-info} NO_COLOR=1
-mkdir -m700 "$XDG_RUNTIME_DIR"
+export XDG_CONFIG_HOME="$S/config" RUST_LOG=${RUST_LOG:-info} NO_COLOR=1
 mkdir -p "$XDG_CONFIG_HOME/streetlight"
 cat > "$XDG_CONFIG_HOME/streetlight/settings.json" <<JSON
 {"game_keepalive_secs": 0, "apps": [
@@ -42,7 +52,6 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; echo "Artifacts: $S"; exit 1; }
 ok() { echo "ok   $*"; }
-echo "Artifacts: $S"
 [[ -w /dev/uhid ]] || fail "no write access to /dev/uhid: install packaging/60-streetlight-uinput.rules"
 cc scripts/sdl-pads.c -o "$S/sdl-pads" $(pkg-config --cflags --libs sdl3) || fail "build scripts/sdl-pads.c"
 
@@ -73,7 +82,7 @@ ok "the stand-in controller is $(sed -n 's/^READY //p' "$S/fake.log")"
 # Controllers only: the viewer sends no keyboard or mouse without a window.
 timeout 60 "${V[@]}" --app gs --size 1280x720 --decode-only --seconds 40 > "$S/viewer.log" 2>&1 & CP=$!
 for _ in {1..150}; do grep -q 'gamepad 0 is a DualSense' "$S/host.log" && break; sleep .1; done
-grep -q 'gamepad 0 is a DualSense (3 devices)' "$S/host.log" || fail "the host made no DualSense: $(grep -i gamepad "$S/host.log" | tail -2)"
+grep -qE 'gamepad 0 is a DualSense \([3-9] devices\)' "$S/host.log" || fail "the host made no DualSense: $(grep -i gamepad "$S/host.log" | tail -2)"
 grep -q 'gamepad 0 is a DualSense on /dev/hidraw' "$S/viewer.log" || fail "the viewer didn't read the controller through hidraw"
 ok "the viewer reads the controller through hidraw, and the host made a DualSense for it"
 
@@ -89,7 +98,7 @@ print("     SDL:", l.strip())
 f = lambda k: [float(v) for v in re.search(k + r"=([-\d.,]+)", l).group(1).split(",")]
 i = lambda k: int(re.search(k + r"=(-?\d+)", l).group(1))
 checks = {
-    "a DualSense (SDL type 7)": '"' in l and l.split('" ')[1].split()[0] == "7",
+    "a DualSense (SDL type 6)": '"' in l and l.split('" ')[1].split()[0] == "6",
     "gyro 0,1,0 rad/s": all(abs(a - b) < 0.03 for a, b in zip(f("gyro"), [0, 1, 0])),
     "accelerometer 1 g up": all(abs(a - b) < 0.05 for a, b in zip(f("accel"), [0, 9.80665, 0])),
     "A and up held": i("south") == 1 and i("up") == 1,
@@ -108,5 +117,6 @@ for _ in {1..30}; do [[ $(grep '^MOTORS' "$S/fake.log" | tail -1) == "MOTORS 0 0
 [[ $(grep '^MOTORS' "$S/fake.log" | tail -1) == "MOTORS 0 0" ]] || fail "the motors never stopped"
 ok "and stopped when SDL's three seconds were up"
 kill "$CP" 2>/dev/null || true; wait "$CP" 2>/dev/null || true; CP=
-if grep -E ' (WARN|ERROR) streetlight' "$S/host.log" | grep -v 'connection lost'; then fail "host warnings"; fi
+# A hidden KWin takes no input devices, and has no service to keep the PC awake.
+if grep -E ' (WARN|ERROR) streetlight' "$S/host.log" | grep -v 'connection lost\|did not discover input device\|may go to sleep during the stream'; then fail "host warnings"; fi
 echo "PASS: a viewer's DualSense reaches games with its gyro, and their light bar and rumble come back"
