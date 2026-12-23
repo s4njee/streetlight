@@ -621,6 +621,9 @@ The tests read each launcher's files as its source code writes them. The script 
 each through a stand-in for the launcher and checks what it was started with, that a picture arrives,
 and that a game whose launcher is open is refused. No real Lutris, Heroic or RetroArch was run.
 
+`scripts/viewer-apps.sh` passes again with the changed library (2026-12-22). It had failed since DESK-13, because in its
+private network it could not ask the lock screen. It now runs in a hidden KWin.
+
 ## Lowest latency or smoothest (GAME-8, 2026-12-22)
 
 ```bash

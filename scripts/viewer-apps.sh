@@ -1,20 +1,36 @@
 #!/usr/bin/env bash
 # The Linux viewer's app list against `streetlight-host serve` (GAME-1): installed Steam games are
 # listed with their banners from Steam's local cache, sent by the host, and a game hidden on the
-# host page is neither listed nor pictured. Runs itself in a private network namespace, so it can
-# run beside an installed host. Launches nothing: the viewer reports through session chat over a
-# view-only desktop stream, and sends no input.
-# Needs a KDE Wayland session, release builds of the host and the webview viewer, and at least
-# two installed Steam games.
+# host page is neither listed nor pictured. Runs in a hidden KWin with a D-Bus, a PipeWire and a
+# network of its own, so it can run beside an installed host. Launches nothing: the viewer reports through
+# session chat over a view-only desktop stream, and sends no input.
+# Needs KWin, release builds of the host and the webview viewer, and at least two installed Steam games.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z ${SL_IN_NETNS:-} ]]; then
-    run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-    display=${WAYLAND_DISPLAY:-wayland-0}
-    [[ $display == /* ]] || display="$run/$display"
-    export SL_IN_NETNS=1 SL_RUN="$run" SL_DISPLAY="$display"
-    exec timeout 170 unshare -rn "$0" "$@"
+if [[ -z ${SL_APPS_STAGE:-} ]]; then
+    H=$(mktemp -d /tmp/slg.XXXX)
+    trap 'rm -rf "$H"' EXIT
+    mkdir -m700 "$H/run"
+    env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$H/run" SL_APPS_STAGE=sealed SL_APPS_RESULT="$H/result.log" \
+        timeout 170 unshare -rnm "$0" > "$H/kwin.log" 2>&1 || true
+    cat "$H/result.log" 2>/dev/null || tail -20 "$H/kwin.log"
+    grep -qx 'exit 0' "$H/result.log"
+    exit
 fi
+if [[ $SL_APPS_STAGE == sealed ]]; then
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+    pipewire & PW=$!
+    trap 'kill $PW $WP 2>/dev/null || true' EXIT
+    WP=
+    for _ in {1..50}; do [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break; sleep .1; done
+    wireplumber & WP=$!
+    env -u DBUS_SESSION_BUS_ADDRESS SL_APPS_STAGE=inside QT_QPA_PLATFORM=wayland KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 \
+        dbus-run-session -- kwin_wayland --virtual --socket sl-apps --width 1280 --height 720 \
+        --no-kactivities --exit-with-session "$PWD/scripts/viewer-apps.sh"
+    exit
+fi
+exec > "$SL_APPS_RESULT" 2>&1
+SL_RUN=$XDG_RUNTIME_DIR SL_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 ip link set lo up
 S=$(mktemp -d /tmp/streetlight-apps.XXXXXXXX)
 export XDG_CONFIG_HOME="$S/config" WAYLAND_DISPLAY="$SL_DISPLAY" PIPEWIRE_RUNTIME_DIR="$SL_RUN"
@@ -25,6 +41,7 @@ N=$(mktemp -d /tmp/sl-view.XXXXXX)
 mkdir -m700 "$N/run" "$N/config"
 HP= CP=
 cleanup() {
+    echo "exit $?"
     for p in "$CP" "$HP"; do [[ -n $p ]] && { kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; }; done
     rm -rf "$N"
 }
@@ -151,5 +168,6 @@ check("the games with a cached banner have pictures, and only they", pictured ==
 PY
 wait "$CP" || true; CP=
 grep -q 'bad bridge message' "$S/ui.log" && { echo "FAIL: bridge errors"; exit 1; }
-if grep -E 'WARN|ERROR' "$S/host.log"; then echo "FAIL: the host logged warnings"; exit 1; fi
+# The hidden desktop has no power service to keep awake.
+if grep -E 'WARN|ERROR' "$S/host.log" | grep -v 'PowerManagement'; then echo "FAIL: the host logged warnings"; exit 1; fi
 echo "PASS: app list with artwork and hiding in the Linux viewer"
