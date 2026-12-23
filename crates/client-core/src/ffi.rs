@@ -607,6 +607,15 @@ pub unsafe extern "C" fn sl_record_status(c: *const Client) -> *mut c_char {
     unsafe { &*c }.recording().map_or(ptr::null_mut(), |now| out_string(serde_json::to_string(&now).expect("serializable status")))
 }
 
+/// What to tell the person here while the PC is locked (DESK-13): that the picture is paused, or
+/// that they may type its password. NULL while it's open. Free with `sl_string_free`.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_lock_message(c: *const Client) -> *mut c_char {
+    unsafe { &*c }.pc_lock().message().map_or(ptr::null_mut(), |message| out_string(message.to_owned()))
+}
+
 /// Whether more than one viewer can see this host's stream (DESK-6).
 /// # Safety
 /// `c` must remain a live client through this call.

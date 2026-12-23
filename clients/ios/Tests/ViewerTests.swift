@@ -343,6 +343,9 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     // More than one viewer (DESK-6)
     private var busyHost = false
     private var currentRoom: ViewerRoom?
+    private var currentLock: String?
+    var lockMessage: String? { lock.withLock { currentLock } }
+    func setLock(_ message: String?) { lock.withLock { currentLock = message } }
     private var roomCalls: [String] = []
     func setBusy(_ busy: Bool) { lock.withLock { busyHost = busy } }
     func setRoom(_ room: ViewerRoom) { lock.withLock { currentRoom = room } }
@@ -879,6 +882,12 @@ final class ViewerSessionTests: XCTestCase {
         let following = await until { owner.room?.asking.count == 1 }
         XCTAssertTrue(following)
         XCTAssertEqual(controller.roomRequests.first, "follow")
+        controller.setLock("The PC is locked.")
+        let locked = await until { owner.lockMessage == "The PC is locked." }
+        XCTAssertTrue(locked)
+        controller.setLock(nil)
+        let opened = await until { owner.lockMessage == nil }
+        XCTAssertTrue(opened)
         owner.answer(owner.room!.asking[0], allow: false)
         let answered = await until { controller.roomRequests.contains("answer 5 false") }
         XCTAssertTrue(answered)

@@ -289,11 +289,15 @@ the first stroke. The iPad's pencil has no eraser end, so a double tap or the Er
 gamescope a pen is a mouse. *Left:* no real pen and no drawing program has been tried; it isn't offered
 while a stream shows all displays at once; the Linux and Mac viewers send no pen.
 
-**DESK-13 · Locked and signed-out computers (XL).** Streaming covers only a signed-in,
-unlocked session. This is the biggest gap for unattended use and needs a security design
-first. Currently outside plan-desktop.md. *Done first (2026-12-22):* while the PC is locked, a KDE host
-starts and quits no apps for viewers, and refuses the clipboard and new files. A game already on screen
-and a file transfer already approved go on. If the host can't tell, it treats the PC as locked.
+**DESK-13 · Locked and signed-out computers (XL). Built 2026-12-22, for a KDE host.** A device with **Connect
+while locked** (off for every device, needs control) sees the lock screen and types the PC's password there.
+Only characters, Shift, Backspace and Enter get through, and after two tries that don't unlock, that device waits 15
+minutes. Every other viewer's picture pauses and it is told why. Sound, apps, the clipboard and new files are closed
+to everyone while the PC is locked, and if the host can't tell, it counts as locked. The PC locks again when the
+device that unlocked it leaves. For a PC that restarts, the user turns on automatic sign-in and the host page's
+**Start locked**: Plasma locks as it starts, and the host takes no viewer before it has seen the lock.
+*Left:* the outside review (TRUST-5) before it ships; a real lock screen, a real restart and real devices; the disk's
+encryption password and the sign-in screen itself can't be reached; Mac and Windows hosts.
 
 **DESK-14 · Phone as trackpad and keyboard (S). Done 2026-12-22.** A saved computer has **Trackpad** in
 the Android app, and **Use as trackpad and keyboard** in the iPhone and iPad app (hold the computer, or swipe

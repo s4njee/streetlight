@@ -90,6 +90,8 @@ struct Shared {
     epoch: Option<u64>,
     generation: u64,
     idr_requests: u64,
+    /// While the PC is locked, the viewers that still get its picture (DESK-13)
+    lock: Option<std::collections::BTreeSet<u64>>,
     /// Datagrams the probe thread has looked at, for tests
     checked: u64,
 }
@@ -156,6 +158,7 @@ impl MediaServer {
             epoch: None,
             generation: 0,
             idr_requests: 0,
+            lock: None,
             checked: 0,
         }));
         // Small queue: if the network can't keep up we drop rather than build latency.
@@ -209,6 +212,11 @@ impl MediaServer {
     /// Stop sending to one viewer; the stream goes on for the others.
     pub fn unwatch(&self, id: u64) {
         self.shared.lock().unwrap().viewers.remove(&id);
+    }
+
+    /// While the PC is locked (`Some`), nobody gets sound, and only these viewers its picture.
+    pub fn set_lock(&self, viewers: Option<std::collections::BTreeSet<u64>>) {
+        self.shared.lock().unwrap().lock = viewers;
     }
 
     /// The viewers the stream goes to.
@@ -349,6 +357,7 @@ fn send_loop(
             }
             senders.retain(|id, sender| s.viewers.get(id).is_some_and(|d| d.keys.key == sender.key));
             s.viewers.iter().filter(|(_, d)| !is_audio || d.audio)
+                .filter(|(id, _)| s.lock.as_ref().is_none_or(|viewers| !is_audio && viewers.contains(id)))
                 .filter_map(|(&id, d)| d.peer.map(|peer| (id, d.keys.clone(), peer))).collect()
         };
         if targets.is_empty() { continue; }

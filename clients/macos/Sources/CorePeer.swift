@@ -257,6 +257,8 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
     func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
+    /// What to tell the person here while the PC is locked (DESK-13)
+    var lockMessage: String? { Self.take(sl_lock_message(handle)) }
     /// The room as the host last said
     var viewers: ViewerRoom? { Self.take(sl_viewers_json(handle)).flatMap { try? Self.decode(ViewerRoom.self, $0) } }
     /// The size of the stream being received, which changes when a watched stream goes on at another

@@ -40,6 +40,11 @@ pub struct Settings {
     /// How long a desktop stream's own monitors, and their windows, wait for a viewer whose
     /// connection dropped (DESK-1). Zero lets them go at once.
     pub reconnect_grace_secs: u32,
+    /// Lock the PC again when the device that unlocked it leaves (DESK-13).
+    pub lock_after_remote: bool,
+    /// The desktop starts locked, for a PC that signs in by itself: Plasma's `LockOnStart`. The
+    /// host lets no device in before it has seen the lock.
+    pub start_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +98,8 @@ impl Default for Settings {
             surround_sink: true,
             private_audio: false,
             reconnect_grace_secs: 90,
+            lock_after_remote: true,
+            start_locked: false,
         }
     }
 }

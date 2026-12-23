@@ -1046,6 +1046,7 @@ mod tests {
             apps: false,
             wake: false,
             curtain: false,
+            unlock: false,
         });
         let server = quinn::Endpoint::server(net::desktop_server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = server.local_addr().unwrap();
@@ -1119,7 +1120,7 @@ mod tests {
     async fn connect(state: Arc<AppState>, id: u64, trusted: bool) -> (quinn::Endpoint, quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let client_id = identity();
         if trusted {
-            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), certificate_der: Vec::new(), paired_at: 0, permissions: Permissions::legacy(), gamepad: false, apps: false, wake: false, curtain: false });
+            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), certificate_der: Vec::new(), paired_at: 0, permissions: Permissions::legacy(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false });
         }
         let server = quinn::Endpoint::server(net::server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();

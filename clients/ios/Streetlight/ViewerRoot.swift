@@ -551,6 +551,13 @@ struct ViewerRoot: View {
 
     private var statusStrip: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let message = model.lockMessage {
+                Label(message, systemImage: "lock.fill")
+                    .font(.subheadline)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("lockMessage")
+            }
             if let notice = model.pictureNotice {
                 Label(notice, systemImage: "info.circle")
                     .font(.footnote)

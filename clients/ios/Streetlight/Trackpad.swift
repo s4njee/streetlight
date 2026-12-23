@@ -10,6 +10,7 @@ final class TrackpadModel: ObservableObject {
     @Published private(set) var state = State.connecting
     @Published private(set) var held = Set<UInt16>()
     @Published private(set) var typing = false
+    @Published private(set) var lockMessage: String?
     private(set) var typesText = false
     private let backend: ViewerBackend
     private let work = DispatchQueue(label: "dev.streetlight.ios.trackpad", qos: .userInitiated)
@@ -57,6 +58,8 @@ final class TrackpadModel: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                 guard let self, self.current === attempt else { return }
                 if let reason = attempt.peer?.stopReason { return self.end(reason) }
+                let lock = attempt.peer?.lockMessage
+                if lock != self.lockMessage { self.lockMessage = lock }
             }
         }
     }
@@ -72,6 +75,7 @@ final class TrackpadModel: ObservableObject {
         watch = nil
         held.removeAll()
         typing = false
+        lockMessage = nil
         if state == .live { state = .connecting }
         guard let attempt = current else { return }
         current = nil
@@ -301,6 +305,7 @@ struct TrackpadScreen: View {
                     }
                 case .live:
                     toolbar
+                    if let message = model.lockMessage { Label(message, systemImage: "lock.fill").font(.subheadline) }
                     TrackpadArea(model: model)
                         .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
                     Text("Tap to click, with two fingers to right-click. Slide two fingers to scroll, and hold to drag.")

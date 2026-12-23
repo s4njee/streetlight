@@ -11,12 +11,13 @@ use crate::capture::layout::{self, AbsMap, Rect};
 use crate::capture::virtual_output::{self, CursorMode, ScreencastHandle, Source};
 use crate::config::{App, Compositor, Settings};
 use crate::encode::{Encoder, EncoderConfig};
+use crate::input::lock::LockKeys;
 use crate::input::{GamescopeInput, Injector, OutputTarget, PadFeedback, SharedTarget};
 use crate::app::RunningApp;
 use crate::clipboard::DesktopClipboard;
 use crate::placement::{self, Placement};
 use crate::video::{VideoConfig, VideoPipeline};
-use streetlight_host_core::desktop::{DesktopPlatform, Service, StreamFormat};
+use streetlight_host_core::desktop::{DesktopPlatform, LockKey, Service, StreamFormat};
 use streetlight_proto::control::{
     AppDetails, ClipboardAction, ClipboardReply, Codec, CurtainMode, DisplayInfo, DisplayList,
     DisplayTarget, InputEvent,
@@ -52,6 +53,11 @@ pub fn hardware_encode_profiles(render_node: &str) -> Result<Vec<VideoProfile>> 
 pub struct Kde {
     /// Viewers recording, shown on the desktop (DESK-15)
     notices: super::notice::Notices,
+    lock: Arc<super::lock::Watch>,
+    /// Typing on the lock screen, while a viewer does
+    lock_keys: Arc<Mutex<Option<LockKeys>>>,
+    /// `settings.lock_after_remote`
+    lock_again: AtomicBool,
     output: String,
     /// The output's size in pixels.
     pub size: (u32, u32),
@@ -444,6 +450,9 @@ impl Kde {
         );
         Ok(Self {
             notices: Default::default(),
+            lock: super::lock::Watch::start(),
+            lock_keys: Default::default(),
+            lock_again: AtomicBool::new(true),
             output,
             size: (size.0 & !1, size.1 & !1),
             render_node: render_node.into(),
@@ -481,6 +490,7 @@ impl Kde {
     pub fn apply(&self, settings: &Settings) {
         self.embed_cursor.store(settings.embed_cursor, Ordering::Relaxed);
         *self.rc_mode.lock().unwrap() = settings.rc_mode.clone();
+        self.lock_again.store(settings.lock_after_remote, Ordering::Relaxed);
         *self.keep_game.lock().unwrap() = Duration::from_secs(settings.game_keepalive_secs.into());
         *self.keep_desk.lock().unwrap() = Duration::from_secs(settings.reconnect_grace_secs.into());
     }
@@ -654,6 +664,12 @@ impl Kde {
     /// Called once the service exists, so captures can deliver frames to it.
     pub fn attach(&self, service: &Arc<Service>) {
         let _ = self.service.set(Arc::downgrade(service));
+        let (service, input, keys) = (Arc::downgrade(service), self.input.clone(), self.lock_keys.clone());
+        self.lock.on_change(move |locked| {
+            // Keys held on the desktop aren't held on the lock screen, nor the other way round.
+            if locked { input.lock().unwrap().release(); } else { *keys.lock().unwrap() = None; }
+            if let Some(service) = service.upgrade() { service.lock_changed(); }
+        });
     }
 
     fn service(&self) -> Option<Arc<Service>> {
@@ -1460,7 +1476,50 @@ fn strip_ansi(line: &str) -> String {
 
 impl DesktopPlatform for Kde {
     fn locked(&self) -> bool {
-        super::curtain::behind_lock()
+        self.lock.locked()
+    }
+
+    fn supports_unlock(&self) -> bool {
+        self.window.is_none()
+    }
+
+    fn type_on_lock(&self, key: LockKey) -> Result<bool, String> {
+        let mut keys = self.lock_keys.lock().unwrap();
+        self.lock.settle();
+        // It may have been unlocked while this waited.
+        if !self.lock.locked() { return Ok(true); }
+        let typed = match &mut *keys {
+            Some(keys) => keys.press(key),
+            none => LockKeys::connect().and_then(|keys| none.insert(keys).press(key)),
+        };
+        if typed.is_err() { *keys = None; }
+        typed.map_err(|error| format!("{error:#}"))
+    }
+
+    fn opened(&self, viewer: Option<&str>) {
+        super::lock::note_unlocked_remotely(viewer.is_some());
+        if let Some(viewer) = viewer {
+            self.notices.say(format!("{viewer} unlocked this PC"), "It used the password, through Streetlight.");
+        }
+    }
+
+    fn tries_used_up(&self, viewer: &str) {
+        self.notices.say(format!("{viewer} typed two passwords that didn't unlock this PC"),
+            "Streetlight lets it try again after 15 minutes.");
+    }
+
+    fn locks_after(&self, lost: bool) -> Option<Duration> {
+        // A viewer that changes its settings starts another stream at once.
+        let short = Duration::from_secs(10);
+        self.lock_again.load(Ordering::Relaxed)
+            .then(|| if lost { (*self.keep_desk.lock().unwrap()).max(short) } else { short })
+    }
+
+    fn lock(&self) {
+        match super::lock::lock_session() {
+            Ok(()) => super::lock::note_unlocked_remotely(false),
+            Err(error) => tracing::error!("could not lock the PC again: {error:#}"),
+        }
     }
 
     fn supports_input_only(&self) -> bool {

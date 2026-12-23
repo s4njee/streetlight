@@ -96,6 +96,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var codec = ViewerCodec.h264
     @Published private(set) var pictureMode = ViewerPictureMode.standard
     @Published private(set) var motionNotice: String?
+    /// While the PC is locked: that the picture is paused, or that its password may be typed
+    @Published private(set) var lockMessage: String?
     @Published private(set) var quality = ViewerQuality.balanced
     @Published private(set) var controlArmed = false
     @Published private(set) var heldKeys = Set<UInt16>()
@@ -600,6 +602,8 @@ final class ViewerModel: ObservableObject {
                 }
                 let audioStatus = media.audio.status
                 if audioStatus != self.audioStatus { self.audioStatus = audioStatus }
+                let lock = attempt.peer?.lockMessage
+                if lock != self.lockMessage { self.lockMessage = lock }
                 if self.hasViewers, let peer = attempt.peer {
                     if let now = peer.viewers, now != self.room { self.noteRoom(now) }
                     // The stream this device watches went on at another size, under new keys; the
@@ -1094,6 +1098,7 @@ final class ViewerModel: ObservableObject {
         hasPicture = false
         format = nil
         network = nil
+        lockMessage = nil
         grant = nil
         firstFrameMS = nil
         presented = nil

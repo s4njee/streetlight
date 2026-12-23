@@ -57,6 +57,9 @@ internal class RemotePad(private val scope: CoroutineScope) {
         private set
     var typesText = false
         private set
+    /** What to tell the person while the PC is locked (DESK-13) */
+    var lockMessage by mutableStateOf<String?>(null)
+        private set
     private var session: NativeSession? = null
     private var generation = 0L
     private var work: Job? = null
@@ -85,7 +88,9 @@ internal class RemotePad(private val scope: CoroutineScope) {
                 check(live) { "${host.label} gave this device no control." }
                 while (true) {
                     delay(500)
-                    peer.stats().optString("stop_reason").takeIf { it.isNotEmpty() && it != "null" }?.let { error(it) }
+                    val stats = peer.stats()
+                    stats.optString("stop_reason").takeIf { it.isNotEmpty() && it != "null" }?.let { error(it) }
+                    lockMessage = if (stats.isNull("lock")) null else stats.getString("lock")
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -100,6 +105,7 @@ internal class RemotePad(private val scope: CoroutineScope) {
 
     private fun end() {
         live = false
+        lockMessage = null
         session?.cancel()
         session = null
         generation = 0
@@ -270,6 +276,7 @@ internal fun RemotePadScreen(pad: RemotePad, modifier: Modifier, retry: () -> Un
             Text(it, color = MaterialTheme.colorScheme.error)
             TextButton(onClick = retry) { Text("Try again") }
         }
+        pad.lockMessage?.let { Text(it) }
         if (pad.live) {
             Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { view?.keyboard?.show() }) { Text("Keyboard") }

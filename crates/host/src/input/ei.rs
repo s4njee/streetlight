@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result};
@@ -114,6 +114,7 @@ pub struct EiSender {
     wake: UnixStream,
     thread: Option<JoinHandle<()>>,
     ready: mpsc::Receiver<()>,
+    layout: Arc<Mutex<(String, u32)>>,
 }
 
 impl EiSender {
@@ -130,19 +131,24 @@ impl EiSender {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();
         let name = name.to_owned();
+        let layout = Arc::<Mutex<(String, u32)>>::default();
+        let told = layout.clone();
         let thread = std::thread::Builder::new().name("libei".into()).spawn(move || {
-            match run(&ctx, &rx, &wake_rx, wants, &ready_tx) {
+            match run(&ctx, &rx, &wake_rx, wants, &ready_tx, &told) {
                 Ok(()) => tracing::debug!("libei {name}: done"),
                 Err(e) => tracing::info!("libei {name}: {e:#}"),
             }
         })?;
-        Ok(Self { tx: Some(tx), wake, thread: Some(thread), ready })
+        Ok(Self { tx: Some(tx), wake, thread: Some(thread), ready, layout })
     }
 
     /// Waits until the server has a device that takes this input; false when it has none.
     pub fn ready(&self, timeout: std::time::Duration) -> bool {
         self.ready.recv_timeout(timeout).is_ok()
     }
+
+    /// The keymap of the server's keyboard, as text, and the number of the layout in use
+    pub fn layout(&self) -> (String, u32) { self.layout.lock().unwrap().clone() }
 
     /// False once the connection has ended
     pub fn send(&mut self, ev: Ev) -> bool {
@@ -171,7 +177,7 @@ struct Device {
     emulating: bool,
 }
 
-fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream, wants: &[&str], ready: &mpsc::Sender<()>) -> Result<()> {
+fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream, wants: &[&str], ready: &mpsc::Sender<()>, layout: &Mutex<(String, u32)>) -> Result<()> {
     let mut serial = 0u32;
     let mut sequence = 0u32;
     let mut connection: Option<ei::Connection> = None;
@@ -244,6 +250,15 @@ fn run(ctx: &ei::Context, rx: &mpsc::Receiver<Ev>, wake: &UnixStream, wants: &[&
                         tracing::info!("libei: device ready ({} interfaces)", dev.interfaces.len());
                         if wants.iter().any(|i| dev.interfaces.contains_key(*i)) { let _ = ready.send(()); }
                     }
+                    ei::Event::Keyboard(_, ei::keyboard::Event::Keymap { size, keymap, .. }) => {
+                        use std::os::unix::fs::FileExt;
+                        let mut text = vec![0; size as usize];
+                        match std::fs::File::from(keymap).read_exact_at(&mut text, 0) {
+                            Ok(()) => layout.lock().unwrap().0 = String::from_utf8_lossy(&text).trim_end_matches('\0').to_owned(),
+                            Err(error) => tracing::warn!("libei: the keyboard layout can't be read: {error}"),
+                        }
+                    }
+                    ei::Event::Keyboard(_, ei::keyboard::Event::Modifiers { group, .. }) => layout.lock().unwrap().1 = group,
                     ei::Event::Device(_, ei::device::Event::Paused { serial: s }) => {
                         serial = s;
                         dev.emulating = false;

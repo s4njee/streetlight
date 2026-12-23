@@ -51,6 +51,9 @@ pub const RECORDING_NOTICE: u16 = 25;
 /// The host types any text (DESK-11): `InputEvent::Text`, for on-screen keyboards, dictation, emoji
 /// and scripts that aren't on the PC's keyboard.
 pub const TEXT_INPUT: u16 = 26;
+/// The host tells a viewer whether the PC is locked, and what it may do then (DESK-13):
+/// `HostMsg::Lock`, only after `ClientMsg::FollowLock`.
+pub const LOCK_NOTICE: u16 = 47991;
 /// The most UTF-8 bytes in one `InputEvent::Text`, which fits a `Scoped` body.
 pub const MAX_TYPED_TEXT: usize = 48;
 
@@ -281,6 +284,8 @@ pub enum ClientMsg {
     GiveControl { id: u64 },
     /// `RECORDING_NOTICE`: this viewer starts or stops saving the stream. Not answered.
     Recording(bool),
+    /// `LOCK_NOTICE`: send this viewer `HostMsg::Lock` as the PC locks and unlocks. Answered with one.
+    FollowLock,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +313,36 @@ pub enum HostMsg {
     AppSession(Option<AppSession>),
     /// `MULTI_VIEWER`: who is in the stream, and who asks.
     Viewers(ViewerRoom),
+    /// `LOCK_NOTICE`
+    Lock(PcLock),
+}
+
+/// The PC's lock, as one viewer finds it (DESK-13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcLock {
+    pub locked: bool,
+    /// This viewer sees the lock screen. Otherwise its picture is paused.
+    pub shown: bool,
+    /// It may type the password
+    pub types: bool,
+    /// It has handed in too many that didn't unlock the PC, and has to wait
+    pub waits: bool,
+    /// The last character it typed isn't on the PC's keyboard
+    pub unknown_character: bool,
+}
+
+impl PcLock {
+    /// What to tell the person at the viewer, if anything.
+    pub fn message(&self) -> Option<&'static str> {
+        Some(match self {
+            Self { locked: false, .. } => return None,
+            Self { shown: false, .. } => "The PC is locked. The stream goes on when someone unlocks it.",
+            Self { waits: true, .. } => "Two passwords didn't unlock the PC. This device can't try again for 15 minutes.",
+            Self { types: false, .. } => "The PC is locked.",
+            Self { unknown_character: true, .. } => "That character isn't on the PC's keyboard layout, so it wasn't typed.",
+            _ => "The PC is locked. Type its password, then press Enter.",
+        })
+    }
 }
 
 /// One viewer of a stream (DESK-6).
@@ -957,6 +992,20 @@ mod desktop_tests {
         assert_eq!(encode(&ClientMsg::Recording(true))[4], 29);
         let Ok(ClientMsg::Recording(on)) = decode::<ClientMsg>(&encode(&ClientMsg::Recording(false))[4..]) else { panic!("not a notice") };
         assert!(!on);
+    }
+
+    #[test]
+    fn the_lock_comes_last_and_says_what_the_viewer_may_do() {
+        assert_eq!(encode(&ClientMsg::FollowLock)[4], 30);
+        let lock = PcLock { locked: true, shown: true, types: true, ..Default::default() };
+        let encoded = encode(&HostMsg::Lock(lock));
+        assert_eq!(encoded[4], 20);
+        let Ok(HostMsg::Lock(back)) = decode::<HostMsg>(&encoded[4..]) else { panic!("not a lock") };
+        assert_eq!(back, lock);
+        assert!(PcLock::default().message().is_none());
+        assert!(lock.message().unwrap().contains("Type its password"));
+        assert!(PcLock { shown: false, types: false, ..lock }.message().unwrap().contains("someone unlocks it"));
+        assert!(PcLock { waits: true, ..lock }.message().unwrap().contains("15 minutes"));
     }
 
     #[test]

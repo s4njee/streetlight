@@ -67,7 +67,7 @@ Streetlight does it the other way round:
 
 | Host | Shares | Needs |
 |---|---|---|
-| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers), on the viewer only if you like, and all input. A privacy screen turns the PC's own monitors off | An AMD GPU with VA-API |
+| **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the Steam library, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers), on the viewer only if you like, and all input. A privacy screen turns the PC's own monitors off. A device you allow can unlock a locked PC | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 
@@ -150,7 +150,7 @@ screen, 4K60 on the Pi takes 39.5 ms (p95). Bursts of lost packets still show.
 
 There are no ready-made packages yet, so you build from source with a current stable Rust.
 
-**On the KDE PC**, with the development packages for FFmpeg, PipeWire and VA-API:
+**On the KDE PC**, with the development packages for FFmpeg, PipeWire, VA-API and libxkbcommon:
 
 ```bash
 git clone https://github.com/s4njee/streetlight.git && cd streetlight
@@ -350,6 +350,7 @@ scripts/surround-sink.sh                                # the temporary surround
 scripts/reconnect-desk.sh                               # a stream's monitor and windows kept through a dropout
 scripts/resize-desk.sh                                  # a stream's monitor resized with its windows on it
 scripts/privacy-desk.sh                                 # the privacy screen and its way out, in a hidden KWin
+scripts/lock-desk.sh                                    # unlocking from a viewer, with a made-up password, in a hidden KWin
 scripts/text-desk.sh                                    # accents, Japanese, emoji and corrections typed, in a hidden KWin
 ```
 

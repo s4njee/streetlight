@@ -20,7 +20,23 @@ The Linux host management page is loopback-only and token protected. It uses the
 
 On the Mac, sharing starts off. Closing **Share this Mac**, choosing **Stop sharing**, or losing the active unlocked desktop shuts down the host. **Open Streetlight at sign-in** is opt-in and does not start sharing. On Linux, the host runs only after someone explicitly starts the process or enables its user service. **Pause sharing** disconnects viewers and rejects capture and pairing while keeping the local management page available. Stop the host process to release its listeners.
 
-**While a KDE PC is locked,** no viewer can start or quit apps, use the clipboard or begin a file transfer, whatever its grants. A viewer still sees the lock screen. A game already on screen and a transfer already approved go on.
+## A locked or restarted PC
+
+This is for KDE hosts (DESK-13). While the PC is locked, no viewer can start or quit apps, use the clipboard, begin a file transfer or hear the PC, whatever its grants. A game already on screen and a transfer already approved go on. If the host can't tell whether the PC is locked, it treats it as locked.
+
+**Connect while locked** is a permission on the host's page, off for every device, and it needs **Control**. A device with it sees the lock screen and can type the PC's password there. Characters, Shift, Backspace and Enter are all that reach the PC. A device without it is told that the PC is locked, can't start a stream, and a stream it already has pauses until the PC is open. Give it only to devices that lock themselves.
+
+- The password goes to Plasma's own lock screen, which checks it. Streetlight doesn't store or log it.
+- After two tries that don't unlock the PC, that device waits 15 minutes. You can always unlock at the PC.
+- When a device unlocks the PC, the PC shows a notification, and it locks again when the device leaves, once the time to reconnect has passed. **Lock this PC again when the device that unlocked it leaves** turns that off.
+
+**After a restart** nothing can connect until someone is signed in, because the host runs in the desktop. To reach the PC then:
+
+1. Turn on **Start locked** on the host's page. Plasma then locks the desktop as it starts, and the host takes no device before it has seen the lock.
+2. Turn on automatic sign-in yourself; the page has the steps for LightDM, SDDM and Plasma Login Manager.
+3. Restart once while you are at the PC, and check that it comes up locked.
+
+Automatic sign-in without **Start locked** leaves the PC open to anyone at it, and the page warns about it. A disk's encryption password still has to be typed at the PC, and KWallet may ask for its own.
 
 ## Privacy screen
 

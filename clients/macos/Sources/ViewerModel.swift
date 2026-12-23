@@ -73,6 +73,8 @@ final class ViewerModel: ObservableObject {
     /// Who else is in the stream, and who asks (DESK-6)
     @Published private(set) var room: ViewerRoom?
     @Published private(set) var roomMessage: String?
+    /// While the PC is locked: that the picture is paused, or that its password may be typed
+    @Published private(set) var lockMessage: String?
 
     let input = RemoteInput()
     /// Files to and from the host, kept through a reconnect (DESK-4)
@@ -576,6 +578,8 @@ final class ViewerModel: ObservableObject {
             access = now
             files.accessChanged(send: canSendFiles, receive: canReceiveFiles)
         }
+        let lock = peer.lockMessage
+        if lock != lockMessage { lockMessage = lock }
         guard capabilities?.multiViewer == true else { return }
         if let now = peer.viewers, now != room { noteRoom(now) }
         // The stream this Mac watches went on at another size, under new keys.
@@ -739,6 +743,7 @@ final class ViewerModel: ObservableObject {
         clipboardMessage = nil
         room = nil
         roomMessage = nil
+        lockMessage = nil
         media = nil
         pin = nil
         phase = .idle

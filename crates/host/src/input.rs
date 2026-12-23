@@ -5,6 +5,7 @@
 pub mod dualsense;
 pub mod ei;
 pub mod pen;
+pub mod lock;
 pub mod text;
 
 use std::collections::HashMap;

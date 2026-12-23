@@ -316,6 +316,7 @@ fn dump(args: Args) -> Result<()> {
         println!("recording: {}", path.display());
     }
     let mut room = None;
+    let mut lock = None;
     // Without a window there's no keyboard or mouse, but controllers still go to the host.
     let pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { session::spawn_gamepads(Arc::downgrade(&client), pads.clone()); }
@@ -324,6 +325,8 @@ fn dump(args: Args) -> Result<()> {
         if args.report_json { println!("{}", serde_json::to_string(&client.stats())?); }
         else { print_stats(&client); }
         if args.latency && second.is_multiple_of(5) { println!("LATENCY {}", serde_json::to_string(&client.latency_report())?); }
+        let now = client.pc_lock().message();
+        if now != lock { println!("lock: {}", now.unwrap_or("the PC is open")); lock = now; }
         // Who is in the stream, as it changes (DESK-6)
         if let Some(now) = client.viewers().filter(|now| room.as_ref() != Some(now)) {
             let names: Vec<String> = now.viewers.iter().map(|v| format!("{}{}{}", v.name, if v.control { " (control)" } else { "" }, if v.you { " (you)" } else { "" })).collect();

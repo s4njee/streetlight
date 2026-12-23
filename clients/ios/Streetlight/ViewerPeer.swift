@@ -271,6 +271,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat
     /// Others can ask this device to watch only while it follows the room.
     func followViewers() throws -> ViewerRoom
+    /// What to tell the person here while the PC is locked (DESK-13)
+    var lockMessage: String? { get }
     var viewers: ViewerRoom? { get }
     func askControl() throws -> ViewerRoom
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom
@@ -288,6 +290,7 @@ extension ViewerPeer {
     func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat {
         throw CoreError("This viewer cannot watch another's stream.")
     }
+    var lockMessage: String? { nil }
     func followViewers() throws -> ViewerRoom { throw CoreError("This viewer cannot see other viewers.") }
     var viewers: ViewerRoom? { nil }
     func askControl() throws -> ViewerRoom { throw CoreError("This viewer cannot ask for control.") }
@@ -537,6 +540,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         guard let json = CoreClient.take(call(&error)) else { throw CoreError(CoreClient.take(error) ?? "The desktop didn't answer.") }
         return try decodeViewer(ViewerRoom.self, json)
     }
+    var lockMessage: String? { CoreClient.take(sl_lock_message(handle)) }
     func followViewers() throws -> ViewerRoom { try room { sl_follow_viewers(handle, $0) } }
     var viewers: ViewerRoom? { CoreClient.take(sl_viewers_json(handle)).flatMap { try? decodeViewer(ViewerRoom.self, $0) } }
     func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }

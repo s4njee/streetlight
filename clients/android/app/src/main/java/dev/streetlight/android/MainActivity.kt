@@ -621,6 +621,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             Text(info?.label.orEmpty(), maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = Muted, style = MaterialTheme.typography.labelMedium)
+            model.lockMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             model.videoNotice?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = Muted, style = MaterialTheme.typography.labelSmall) }
             Text(when {

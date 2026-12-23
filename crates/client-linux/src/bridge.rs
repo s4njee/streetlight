@@ -70,6 +70,10 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
     }
     webview.load_html(INDEX_HTML, Some("streetlight://app/"));
     view.root.add_overlay(&webview);
+    // Over the stream while the PC is locked (DESK-13)
+    let lock = gtk4::Label::builder().halign(gtk4::Align::Center).valign(gtk4::Align::Start).margin_top(24).wrap(true)
+        .css_classes(["osd", "toolbar"]).can_target(false).visible(false).build();
+    view.root.add_overlay(&lock);
 
     let v2 = view.clone();
     *view.on_escape.borrow_mut() = Some(Box::new(move || {
@@ -106,7 +110,7 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
     });
 
     // Watch for the host ending the stream / dropping the connection.
-    glib::timeout_add_local(Duration::from_millis(500), || {
+    glib::timeout_add_local(Duration::from_millis(500), move || {
         let reason = UI.with(|u| {
             let u = u.borrow();
             let u = u.as_ref()?;
@@ -117,6 +121,9 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
             end_stream(Some(r));
         }
         follow_room();
+        let message = UI.with(|u| u.borrow().as_ref().filter(|u| u.session.is_some()).and_then(|u| u.client.as_ref()?.pc_lock().message()));
+        lock.set_visible(message.is_some());
+        lock.set_label(message.unwrap_or_default());
         glib::ControlFlow::Continue
     });
 }

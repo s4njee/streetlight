@@ -8,6 +8,7 @@ mod awake;
 mod curtain;
 mod held;
 mod kde;
+mod lock;
 mod notice;
 pub(crate) mod steam;
 mod window;
@@ -21,6 +22,7 @@ use streetlight_proto::control::Permissions;
 use crate::config::{Settings, config_dir};
 use streetlight_proto::transfer::Failure;
 pub use kde::{Kde, hardware_encode_profiles};
+pub use lock::SignIn;
 
 /// The service, its platform and the host's settings.
 pub struct Host {
@@ -36,6 +38,7 @@ impl Host {
     /// (`~/.config/streetlight`). Must not run inside a Tokio runtime: the service has its own.
     pub fn open(settings: Settings) -> Result<Self> {
         let kde = Arc::new(Kde::probe(&settings.render_node).map(|kde| kde.configure(&settings))?);
+        lock::lock_at_start(settings.start_locked, settings.lock_after_remote)?;
         let config = config(&settings, &kde)?;
         let service = Arc::new(Service::open(config, kde.clone())?);
         // With the ports ours, no other host of this user is streaming.
@@ -54,6 +57,9 @@ impl Host {
     /// returns whether the rest needs the host restarted.
     pub fn save_settings(&self, next: Settings) -> std::io::Result<bool> {
         let mut current = self.settings.lock().unwrap();
+        if next.start_locked != current.start_locked {
+            lock::set_start_locked(next.start_locked).map_err(std::io::Error::other)?;
+        }
         next.save()?;
         self.kde.apply(&next);
         let restart = restart_settings(&next) != self.opened;

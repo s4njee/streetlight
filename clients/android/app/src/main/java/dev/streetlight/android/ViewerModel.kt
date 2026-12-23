@@ -169,6 +169,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var preferred by mutableStateOf(VideoCodec.AVC)
         private set
     val preferHevc get() = preferred == VideoCodec.HEVC
+    /** What to tell the person while the PC is locked (DESK-13) */
+    var lockMessage by mutableStateOf<String?>(null)
+        private set
     var videoNotice by mutableStateOf<String?>(null)
         private set
     val canChooseSmooth get() = sharedVideo.any { it.mode == VideoMode.SMOOTH }
@@ -910,6 +913,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         stream = null
         metrics = VideoMetrics()
         liveDelivery = null
+        lockMessage = null
         error = null
         phase = Phase.Starting
     }
@@ -924,6 +928,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val stats = peer.stats()
                     if (session !== peer) break
+                    lockMessage = if (phase == Phase.Viewing && !stats.isNull("lock")) stats.getString("lock") else null
                     if (phase == Phase.Viewing) {
                         liveDelivery = stats.optJSONObject("stats")?.let(DeliveryStats::parse)
                         if (multiViewer && stats.isNull("stop_reason")) followRoom(peer)

@@ -342,7 +342,8 @@ impl Session {
     fn stats(&self) -> Result<Value> {
         let peer = self.peer()?;
         Ok(
-            json!({ "stats": peer.stats(), "stop_reason": peer.stopped_reason(), "reconnectable": peer.reconnectable() }),
+            json!({ "stats": peer.stats(), "stop_reason": peer.stopped_reason(), "reconnectable": peer.reconnectable(),
+                "lock": peer.pc_lock().message() }),
         )
     }
 

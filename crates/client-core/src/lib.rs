@@ -42,7 +42,7 @@ use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD
     RICH_CLIPBOARD_TAG};
 use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
-pub use streetlight_proto::control::{CurtainMode, RoomViewer, ViewerAsk, ViewerRoom};
+pub use streetlight_proto::control::{CurtainMode, PcLock, RoomViewer, ViewerAsk, ViewerRoom};
 pub use streetlight_proto::display_layout::{DisplayLayout, Tile, VirtualMonitor};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
@@ -245,6 +245,7 @@ enum Cmd {
     StartInputOnly { reply: oneshot::Sender<Result<u64>> },
     /// `ClientMsg::Recording`: tell the host (DESK-15)
     Recording(bool),
+    FollowLock,
     /// `ClientMsg::Watch`, answered once the viewer in control does (DESK-6).
     Watch { request: StreamRequest, full_chroma: bool, reply: oneshot::Sender<Result<StreamInfo>> },
     /// A message the host answers with the room (DESK-6).
@@ -293,6 +294,8 @@ struct Shared {
     probes: AtomicU32,
     /// The viewers of the stream, as the host last told it (DESK-6)
     room: Mutex<Option<ViewerRoom>>,
+    /// The PC's lock, as the host last told it (DESK-13)
+    lock: Mutex<control::PcLock>,
     /// Saving the stream as it arrives (DESK-15)
     recording: Mutex<Option<record::Recording>>,
     /// The size of the stream being received; it changes when a watched stream goes on at another
@@ -501,6 +504,7 @@ impl Client {
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
+            lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
         });
@@ -1042,8 +1046,19 @@ impl Client {
         };
         *self.media.lock().unwrap() = Some(rx);
         self.shared.streaming.store(true, Ordering::Release);
+        self.follow_lock();
         Ok(())
     }
+
+    fn follow_lock(&self) {
+        if self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::LOCK_NOTICE)) {
+            let _ = self.cmd.send(Cmd::FollowLock);
+        }
+    }
+
+    /// Whether the PC is locked, and what this viewer may do then (DESK-13). Kept up to date while
+    /// there's a stream or an input-only session.
+    pub fn pc_lock(&self) -> control::PcLock { *self.shared.lock.lock().unwrap() }
 
     /// Reserve the paired desktop for input and granted clipboard exchange without media.
     /// The caller can arm input once its local input-capture source is active.
@@ -1067,6 +1082,7 @@ impl Client {
         self.shared.cursor_epoch.store(epoch, Ordering::Release);
         self.shared.scoped_input.store(true, Ordering::Release);
         self.shared.input_only.store(true, Ordering::Release);
+        self.follow_lock();
         Ok(epoch)
     }
 
@@ -1421,6 +1437,7 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
         }
         HostMsg::SessionAccess(access) => *shared.permissions.lock().unwrap() = Some(access.supported()),
         HostMsg::Viewers(room) => *shared.room.lock().unwrap() = Some(room),
+        HostMsg::Lock(lock) => *shared.lock.lock().unwrap() = lock,
         HostMsg::Error(e) => tracing::warn!("host error: {e}"),
         other => tracing::debug!("unsolicited {other:?}"),
     }
@@ -1435,7 +1452,7 @@ enum Expect { Other, Room, Started, Stopped }
 async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expect: Expect) -> Result<HostMsg> {
     loop {
         match rx.recv().await.context("connection closed")? {
-            m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_)) => unsolicited(m, shared),
+            m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_) | HostMsg::Lock(_)) => unsolicited(m, shared),
             m @ HostMsg::Viewers(_) if expect != Expect::Room => unsolicited(m, shared),
             // Stopping anyway
             HostMsg::StreamStarted(_) if expect == Expect::Stopped => {}
@@ -1646,6 +1663,7 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared
             shared.stats.lock().unwrap().idr_requests += 1;
         },
         Cmd::SetBitrate(kbps) => net::send_msg(tx, &ClientMsg::SetBitrate { kbps }).await?,
+        Cmd::FollowLock => net::send_msg(tx, &ClientMsg::FollowLock).await?,
         Cmd::Recording(on) => net::send_msg(tx, &ClientMsg::Recording(on)).await?,
         Cmd::VideoQuality { epoch, kbps, fps, play } => {
             let msg = if play { ClientMsg::SetPlayVideoQuality { epoch, bitrate_kbps: kbps, fps } }
@@ -2046,6 +2064,7 @@ mod media_tests {
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
+            lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
         })

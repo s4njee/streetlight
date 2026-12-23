@@ -29,6 +29,10 @@ pub use crate::transfer::SessionFiles;
 pub use files_unavailable::SessionFiles;
 use streetlight_proto::transfer::{self, Direction as FileDirection, Failure as FileFailure};
 
+#[path = "desktop_lock.rs"]
+mod lock;
+pub use lock::{LockKey, types_character};
+
 #[cfg(feature = "desktop-ffi")]
 #[path = "desktop_ffi.rs"]
 mod ffi;
@@ -52,6 +56,21 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// The desktop is behind its lock screen, or might be. Viewers then start and quit no apps, and
     /// reach neither the clipboard nor new files (DESK-13). Asked at each of those.
     fn locked(&self) -> bool { false }
+    /// Whether a viewer can type on the lock screen. After a change of [`Self::locked`], such a
+    /// platform calls [`Service::lock_changed`].
+    fn supports_unlock(&self) -> bool { false }
+    /// Types on the lock screen. False when the PC's keyboard layout doesn't have the character.
+    /// Never log or keep what is typed: it is a password.
+    fn type_on_lock(&self, _key: LockKey) -> Result<bool, String> { Ok(true) }
+    /// The PC has been unlocked, by this viewer if by one.
+    fn opened(&self, _viewer: Option<&str>) {}
+    /// This viewer has handed in as many wrong passwords as it may for now.
+    fn tries_used_up(&self, _viewer: &str) {}
+    /// How long after the device that unlocked the PC has left, or dropped out (`lost`), the PC locks
+    /// again; `None` leaves it open.
+    fn locks_after(&self, _lost: bool) -> Option<Duration> { None }
+    /// Locks the PC.
+    fn lock(&self) {}
     /// Begin capturing for `epoch` in `format`. Encoded video goes to [`Service::video`] and
     /// 48 kHz PCM in `format.audio_channels` (when `format.audio`) to [`Service::pcm`],
     /// both with this epoch.
@@ -451,6 +470,7 @@ pub fn full_chroma_fps(width: u32, height: u32, fps: u32) -> u32 {
 struct KeptFiles { viewer: String, files: Arc<SessionFiles>, since: Instant }
 
 struct State {
+    lock: lock::Locking,
     platform: Arc<dyn DesktopPlatform>,
     config: Config,
     identity: Identity,
@@ -521,6 +541,7 @@ impl State {
                 auxiliary_only = Some(effective);
             }
             next[index].permissions = effective;
+            next[index].unlock &= effective.view && effective.control;
             next[index].gamepad = gamepad;
             next[index].apps = apps;
             next[index].wake = wake;
@@ -643,11 +664,13 @@ impl State {
             && !self.closed.load(Ordering::Acquire) && self.control_enabled.load(Ordering::Acquire))
         else { return };
         let (epoch, scoped, input_only) = (s.epoch, s.scoped, s.video.is_none());
+        let (fingerprint, client) = (s.fingerprint.clone(), s.client.clone());
         let Some((control, gamepad)) = self.trust.lock().unwrap().iter().find(|device| device.fingerprint == s.fingerprint)
             .map(|device| (device.permissions.control, device.gamepad)) else { return };
         drop(session);
         if !control { return };
         let Some(event) = event.for_epoch(scoped.then_some(epoch)) else { return };
+        if self.platform.locked() { return self.type_password(&fingerprint, &client, &event); }
         let keyboard_or_mouse = matches!(event, InputEvent::Key { .. } | InputEvent::MouseAbs { .. } | InputEvent::MouseMove { .. }
             | InputEvent::MouseButton { .. } | InputEvent::Scroll { .. })
             || matches!(&event, InputEvent::Text(text) if self.platform.supports_text() && streetlight_proto::control::valid_typed_text(text));
@@ -711,6 +734,7 @@ impl Host for State {
         extensions.push(MULTI_VIEWER);
         if self.platform.supports_text() { extensions.push(streetlight_proto::control::TEXT_INPUT); }
         if self.platform.supports_pen() { extensions.push(streetlight_proto::control::PEN_INPUT); }
+        if self.platform.supports_unlock() { extensions.push(streetlight_proto::control::LOCK_NOTICE); }
         if self.platform.shows_recording() { extensions.push(streetlight_proto::control::RECORDING_NOTICE); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
@@ -906,24 +930,31 @@ impl Host for State {
     fn stop(&self, owner: u64) {
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Stopped);
+        self.apply_if_locked();
+        self.lock_after_leaving(false);
     }
     fn disconnected(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
         self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Disconnected);
+        self.apply_if_locked();
+        self.lock_after_leaving(false);
     }
     fn lost(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
         self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Lost);
+        self.apply_if_locked();
+        self.lock_after_leaving(true);
     }
     fn start_input_only(&self, owner: u64, client: String, fingerprint: &str, peer: SocketAddr) -> Result<(u64, Permissions)> {
         let _gate = self.lifecycle.lock().unwrap();
         ensure!(self.platform.supports_input_only(), "input-only sessions are not supported");
         ensure!(!self.paused.load(Ordering::Acquire), "sharing is paused on the host");
         let saved = self.input_only_access(fingerprint).context("this device is not allowed to control the desktop")?;
+        self.ensure_unlocked_for(fingerprint)?;
         let access = Permissions::basic(true, true, false)
             .with_clipboard(saved, self.platform.clipboard_available());
         self.claim_session(owner, fingerprint)?;
@@ -1036,6 +1067,8 @@ impl Host for State {
         self.recorded(owner, on.then(|| viewer.to_owned()));
     }
 
+    fn pc_lock(&self, owner: u64) -> streetlight_proto::control::PcLock { self.lock_as_seen_by(owner) }
+
     fn viewer_stream(&self, owner: u64) -> Option<StreamInfo> {
         let session = self.session.lock().unwrap();
         let s = session.as_ref().filter(|s| s.ready)?;
@@ -1131,6 +1164,7 @@ impl Host for State {
                 }
             }
         }
+        self.apply_if_locked();
         self.pairing.notify();
         Ok(())
     }
@@ -1142,6 +1176,7 @@ impl Host for State {
             let s = session.as_mut().filter(|s| s.owner == owner).context("only the viewer in control can give control")?;
             self.hand_off(s, to)?;
         }
+        self.apply_if_locked();
         self.pairing.notify();
         Ok(())
     }
@@ -1312,6 +1347,7 @@ impl State {
             Some(self.platform.app_details().into_iter().find(|app| app.id == id)
                 .with_context(|| format!("app {id:?} is not installed or available"))?)
         } else { None };
+        self.ensure_unlocked_for(fingerprint)?;
         let app_limits = app.as_ref().and_then(|app| self.platform.app_capture_limits(app));
         if app_limits.is_some() {
             ensure!(app.as_ref().is_some_and(|app| self.platform.app_capture_supports_color(app, req.color)),
@@ -1455,6 +1491,7 @@ impl State {
             session.ready = true;
         }
         self.platform.session_ready(epoch, peer);
+        self.apply_if_locked();
         self.pairing.notify();
         Ok((StreamInfo { codec, color: req.color, width, height, fps, media_port: self.media.port,
             key, token, cursor_metadata, audio_channels, audio_sample_rate: 48_000 }, granted))
@@ -1675,13 +1712,15 @@ impl Service {
                 .map_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok())
             .flatten();
         let control = config.control;
-        let state = Arc::new(State { config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
+        let state = Arc::new(State { lock: Default::default(), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
             session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });
+        let _ = state.lock.service.set(Arc::downgrade(&state));
+        state.apply_lock();
         runtime.spawn(control::serve(state.clone(), endpoint.clone()));
         Ok(Self { endpoint, state, runtime: Some(runtime), discovery })
     }
@@ -1692,6 +1731,7 @@ impl Service {
         self.endpoint.close(0u32.into(), b"sharing stopped on host");
         let _gate = self.state.lifecycle.lock().unwrap();
         self.state.stop_locked(None, SessionEnd::Shutdown);
+        self.state.lock_before_stopping();
     }
 
     /// Pauses or resumes sharing. Pausing ends every connection and stream, and refuses pairing
@@ -1703,6 +1743,7 @@ impl Service {
             state.pairing.disconnect_all(b"sharing paused on host");
             let _gate = state.lifecycle.lock().unwrap();
             state.stop_locked(None, SessionEnd::Stopped);
+            state.lock_after_leaving(false);
         }
         state.pairing.notify();
     }

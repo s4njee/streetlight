@@ -15,7 +15,7 @@ use streetlight_proto::pair::{self, PairSide};
 use streetlight_proto::transfer;
 use streetlight_proto::video_caps::{VideoProfile, common_sdr};
 use streetlight_proto::control::VIDEO_CAPABILITIES;
-use streetlight_proto::control::{MULTI_VIEWER, ViewerRoom};
+use streetlight_proto::control::{LOCK_NOTICE, MULTI_VIEWER, PcLock, ViewerRoom};
 use tokio::sync::{Semaphore, oneshot, watch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +35,9 @@ pub struct PairedClient {
     pub wake: bool,
     #[serde(default)]
     pub curtain: bool,
+    /// "Connect while locked": see the PC's lock screen and type its password there (DESK-13)
+    #[serde(default)]
+    pub unlock: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -222,6 +225,8 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn recording(&self, _owner: u64, _viewer: &str, _on: bool) {}
     /// The room as connection `owner` sees it.
     fn viewer_room(&self, _owner: u64) -> ViewerRoom { ViewerRoom::default() }
+    /// The PC's lock as connection `owner` finds it.
+    fn pc_lock(&self, _owner: u64) -> PcLock { PcLock::default() }
     /// The stream connection `owner` views, under its own keys.
     fn viewer_stream(&self, _owner: u64) -> Option<StreamInfo> { None }
     /// Asks the viewer in control to let `ask.owner` watch. The answer comes on the receiver.
@@ -316,6 +321,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut curtain = false;
     let mut input_only = false;
     let mut multi_viewer = false;
+    let mut lock_notice = false;
     if desktop {
         let s = state.clone();
         let capabilities = tokio::task::spawn_blocking(move || s.capabilities()).await?;
@@ -333,6 +339,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         wake_relay = capabilities.extensions.contains(&streetlight_proto::control::WAKE_RELAY);
         curtain = capabilities.extensions.contains(&streetlight_proto::control::CURTAIN);
         input_only = capabilities.extensions.contains(&streetlight_proto::control::INPUT_ONLY);
+        lock_notice = capabilities.extensions.contains(&LOCK_NOTICE);
         multi_viewer = capabilities.extensions.contains(&MULTI_VIEWER);
         if capabilities.extensions.contains(&VIDEO_CAPABILITIES) {
             encoder_profiles = state.hardware_video_profiles();
@@ -355,6 +362,8 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     }));
     let mut changes = state.pairing().subscribe();
     let mut following = false;
+    // The lock as this viewer was last told, once it asked to be (DESK-13)
+    let mut sent_lock: Option<PcLock> = None;
     let (mut sent_room, mut sent_stream): (Option<ViewerRoom>, Option<[u8; 16]>) = (None, None);
     let offer = move |p: Permissions, guest: bool, guest_chat: bool| p.supported().with_clipboard(p, clipboard && !guest)
         .with_chat(p, chat && (!guest || guest_chat)).with_files(p, files && !guest);
@@ -380,7 +389,16 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         }
         let msg = tokio::select! {
             msg = inbox.recv() => msg,
-            Ok(()) = changes.changed(), if following => {
+            Ok(()) = changes.changed(), if following || sent_lock.is_some() => {
+                if let Some(sent) = sent_lock.as_mut() {
+                    let (state, owner) = (state.clone(), id);
+                    let lock = tokio::task::spawn_blocking(move || state.pc_lock(owner)).await?;
+                    if *sent != lock {
+                        *sent = lock;
+                        net::send_msg(&mut tx, &HostMsg::Lock(lock)).await?;
+                    }
+                }
+                if !following { continue; }
                 // The stream under new keys, or its end; what this viewer may do; the room.
                 match (state.viewer_stream(id), sent_stream) {
                     (Some(info), sent) if sent != Some(info.token) => {
@@ -592,6 +610,13 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
             ClientMsg::Recording(on) => {
                 state.recording(id, &name, on);
                 continue;
+            }
+            ClientMsg::FollowLock if !lock_notice => HostMsg::Error("this host doesn't tell of its lock".into()),
+            ClientMsg::FollowLock => {
+                let (state, owner) = (state.clone(), id);
+                let lock = tokio::task::spawn_blocking(move || state.pc_lock(owner)).await?;
+                sent_lock = Some(lock);
+                HostMsg::Lock(lock)
             }
             ClientMsg::FollowViewers => {
                 following = true;
@@ -824,7 +849,7 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
             state.remember(PairedClient { name: prompt.client_name, fingerprint: prompt.fingerprint,
                 certificate_der: certificate.to_vec(),
                 paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false })?;
+                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false })?;
         }
         net::send_msg(tx, &HostMsg::PairResult { ok: true, mac: key.mac(pair::HOST_ID, peer_fp, &host_fp) }).await?;
         Ok(Some(PairGrant { remember: approval.remember, guest_chat: approval.guest_chat }))

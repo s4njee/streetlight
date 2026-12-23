@@ -104,7 +104,7 @@ url = "http://127.0.0.1:47990/api/"
 status = json.load(urllib.request.urlopen(urllib.request.Request(url + "status", headers=head)))
 device = (status.get("clients") or status.get("devices"))[0]
 urllib.request.urlopen(urllib.request.Request(url + "clients/" + device["fingerprint"], method="PUT", headers=head,
-    data=json.dumps({**device["permissions"], "curtain": True, "apps": True}).encode()))
+    data=json.dumps({**device["permissions"], "curtain": True, "apps": True, "unlock": True}).encode()))
 PY
 
 viewer missing --app no-such-app --seconds 2

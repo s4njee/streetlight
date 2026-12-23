@@ -281,6 +281,13 @@ struct ViewerWindow: View {
                          onDrop: model.canSendFiles ? { model.files.dropped($0) } : nil,
                          tile: model.spread.flatMap { spread in spread.tiles.first.map { ($0, spread.screens[0]) } }) { model.focused = $0 }
                 .background(Color.black)
+                .overlay(alignment: .top) {
+                    if let message = model.lockMessage {
+                        Label(message, systemImage: "lock.fill").font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(.regularMaterial, in: Capsule()).padding(.top, 14).allowsHitTesting(false)
+                    }
+                }
                 .overlay(alignment: .topLeading) { if let recording = model.recording { RecordingMark(status: recording) } }
                 .overlay(alignment: .bottom) {
                     if model.recording == nil, let note = model.recordingNote {

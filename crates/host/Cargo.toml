@@ -31,6 +31,7 @@ reis = { version = "0.7.1", default-features = false }
 socket2 = "0.6"
 serde_json = "1"
 evdev = "0.13"
+xkbcommon = { version = "0.8", default-features = false }
 opus = "0.4"
 axum = "0.8"
 rust-embed = "8"

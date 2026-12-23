@@ -6,7 +6,7 @@
 use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use streetlight_client_core::{Client, ClientCaps, Codec, ColorSpace, ConnectOptions, DisplayRequest, MediaSink, StreamRequest, VideoFrame};
-use streetlight_host_core::desktop::{Config, DesktopPlatform, Service, StreamFormat};
+use streetlight_host_core::desktop::{Config, DesktopPlatform, LockKey, Service, StreamFormat};
 use streetlight_proto::control::{AppDetails, ChatAction, ChatReply, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, DisplayInfo, DisplayList, DisplayTarget, InputEvent, Permissions, WakeRelayReply, WakeTarget};
 
 #[derive(Default)]
@@ -14,6 +14,11 @@ struct Fake {
     sound_channels: std::sync::atomic::AtomicU8,
     has_apps: AtomicBool,
     locked: AtomicBool,
+    /// Typed on the lock screen; Enter as a line break
+    password: Mutex<String>,
+    used_up: Mutex<Vec<String>>,
+    locks_after: Mutex<Option<Duration>>,
+    opened: Mutex<Vec<Option<String>>>,
     launched: Mutex<Vec<String>>,
     kept: Mutex<Option<String>>,
     started: Mutex<Vec<(u64, StreamFormat)>>,
@@ -52,6 +57,21 @@ struct Fake {
 
 impl DesktopPlatform for Fake {
     fn locked(&self) -> bool { self.locked.load(Ordering::Relaxed) }
+    fn supports_unlock(&self) -> bool { true }
+    fn type_on_lock(&self, key: LockKey) -> Result<bool, String> {
+        self.password.lock().unwrap().push(match key {
+            LockKey::Char('é') => return Ok(false),
+            LockKey::Char(c) => c,
+            LockKey::Key { down: true, .. } => 'k',
+            LockKey::Key { .. } => return Ok(true),
+            LockKey::Enter => '\n',
+        });
+        Ok(true)
+    }
+    fn opened(&self, viewer: Option<&str>) { self.opened.lock().unwrap().push(viewer.map(str::to_owned)); }
+    fn tries_used_up(&self, viewer: &str) { self.used_up.lock().unwrap().push(viewer.to_owned()); }
+    fn locks_after(&self, _lost: bool) -> Option<Duration> { *self.locks_after.lock().unwrap() }
+    fn lock(&self) { self.locked.store(true, Ordering::Relaxed); }
     fn audio_channels(&self) -> u8 { self.sound_channels.load(Ordering::Relaxed).max(2) }
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
         self.started.lock().unwrap().push((epoch, format.clone()));
@@ -1689,4 +1709,98 @@ fn a_second_viewer_watches_asks_for_control_and_keeps_the_stream() {
     assert!(typed(&b, 35));
     b.stop();
     wait("the stream's end", || fake.stopped.lock().unwrap().len() == 1);
+}
+
+#[test]
+fn a_locked_pc_shows_and_takes_its_password_only_from_a_device_allowed_to() {
+    let fake = Arc::new(Fake { text: true.into(), ..Default::default() });
+    let (service, _host_dir, viewer_dir, fingerprint) = paired(&fake, |config| config.audio = true);
+    let lock = |locked| { fake.locked.store(locked, Ordering::Relaxed); service.lock_changed(); };
+    let connected = || connect(service.port(), viewer_dir.path());
+    let request = StreamRequest { display: DisplayRequest { width: 1280, height: 720, fps: 60, scale: 1.0, virtual_display: false },
+        codec: Codec::H264, color: ColorSpace::Sdr709, bitrate_kbps: 5000, fec_percent: 20, pace_mbps: 0, max_shard_bytes: 1200, app: None };
+    let frames = Arc::new(AtomicU64::new(0));
+    let sends = |arrives: bool, what: &str| {
+        let (before, started) = (frames.load(Ordering::Relaxed), Instant::now());
+        while started.elapsed() < Duration::from_millis(if arrives { 5000 } else { 400 }) && frames.load(Ordering::Relaxed) == before {
+            let epoch = fake.started.lock().unwrap().last().unwrap().0;
+            service.video(epoch, b"frame".to_vec(), true, streetlight_proto::now_us() as u32);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(frames.load(Ordering::Relaxed) > before, arrives, "{what}");
+    };
+
+    // Without the right: the picture pauses with the lock, and nothing typed arrives.
+    assert!(!service.status().devices[0].unlock, "off until someone at the PC allows it");
+    let client = connected();
+    client.start(request.clone(), Count(frames.clone())).unwrap();
+    sends(true, "an open PC's picture");
+    lock(true);
+    wait("the viewer to hear of the lock", || client.pc_lock().locked);
+    assert!(!client.pc_lock().shown && !client.pc_lock().types);
+    std::thread::sleep(Duration::from_millis(100));
+    sends(false, "no picture behind the lock");
+    client.send_input(InputEvent::Text("secret\n".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    lock(false);
+    wait("the lock to go", || !client.pc_lock().locked);
+    sends(true, "the picture goes on");
+    assert_eq!(*fake.opened.lock().unwrap(), [None], "nobody's viewer unlocked it");
+    assert!(fake.password.lock().unwrap().is_empty() && fake.input.lock().unwrap().is_empty());
+    client.stop();
+    lock(true);
+    let refused = connected().start(request.clone(), Count(frames.clone())).unwrap_err();
+    assert!(refused.to_string().contains("Connect while locked"), "{refused}");
+
+    // With it: the lock screen, and a password's keys but no others.
+    service.set_device_unlock(&fingerprint, true).unwrap();
+    client.start(request.clone(), Count(frames.clone())).unwrap();
+    wait("the right to type", || client.pc_lock().types);
+    sends(true, "the lock screen");
+    client.send_input(InputEvent::MouseMove { dx: 5, dy: 5 });
+    client.send_input(InputEvent::Key { code: 125, down: true });
+    client.send_input(InputEvent::Key { code: 30, down: true });
+    client.send_input(InputEvent::Text("bé".into()));
+    wait("the character the PC doesn't have", || client.pc_lock().unknown_character);
+    client.send_input(InputEvent::Text("c\n".into()));
+    wait("the first try", || fake.password.lock().unwrap().ends_with('\n'));
+    assert_eq!(*fake.password.lock().unwrap(), "kbc\n");
+    assert!(!client.pc_lock().waits);
+
+    // The second try is the last, for a new connection too.
+    client.send_input(InputEvent::Text("d\ne\n".into()));
+    wait("the wait", || client.pc_lock().waits);
+    assert_eq!(*fake.password.lock().unwrap(), "kbc\nd\n");
+    assert_eq!(fake.used_up.lock().unwrap().len(), 1);
+    client.stop();
+    let client = connected();
+    client.start(request.clone(), Count(frames.clone())).unwrap();
+    wait("the wait again", || client.pc_lock().waits);
+    client.send_input(InputEvent::Text("f\n".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(*fake.password.lock().unwrap(), "kbc\nd\n");
+
+    // The one that unlocked it leaves: the PC locks again, unless it comes back in time.
+    *fake.locks_after.lock().unwrap() = Some(Duration::from_millis(600));
+    lock(false);
+    assert_eq!(*fake.opened.lock().unwrap().last().unwrap(), fake.used_up.lock().unwrap().first().cloned(), "by the viewer that typed");
+    client.stop();
+    client.start(request.clone(), Count(frames.clone())).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!fake.locked.load(Ordering::Relaxed), "it came back");
+    client.stop();
+    wait("the PC to lock again", || fake.locked.load(Ordering::Relaxed));
+
+    // Someone at the PC unlocks it, so it stays open.
+    service.lock_changed();
+    std::thread::sleep(Duration::from_millis(50));
+    client.start(request, Count(frames.clone())).unwrap();
+    lock(false);
+    client.stop();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!fake.locked.load(Ordering::Relaxed));
+
+    // Taking control from the device takes this too.
+    service.set_device_policy(&fingerprint, Some(Permissions::basic(true, false, false))).unwrap();
+    assert!(!service.status().devices[0].unlock);
 }

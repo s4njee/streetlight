@@ -22,6 +22,8 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use streetlight_proto::control::CurtainMode;
 
+use super::lock::{lock_session, locked};
+
 /// Why a viewer's stream ends when someone at the PC ends the privacy screen.
 pub(super) const ENDED_AT_PC: &str = "the privacy screen was ended at the PC";
 /// How long after that no viewer may start one again, or longer while the PC stays locked.
@@ -266,38 +268,6 @@ impl Chord {
     }
 }
 
-fn screen_saver(method: &str) -> Result<Value> {
-    bus(&["call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", method])
-}
-
-fn locked() -> bool {
-    screen_saver("GetActive").is_ok_and(|reply| reply["data"][0].as_bool() == Some(true))
-}
-
-/// Whether the desktop is behind its lock, or might be: only a session without a lock screen
-/// counts as open when it doesn't answer.
-pub(super) fn behind_lock() -> bool {
-    might_be_locked(&screen_saver("GetActive"))
-}
-
-fn might_be_locked(reply: &Result<Value>) -> bool {
-    match reply {
-        Ok(reply) => reply["data"][0].as_bool() != Some(false),
-        Err(error) => !error.to_string().contains("not provided by any .service files"),
-    }
-}
-
-/// Locks the session, and waits for the lock to show.
-fn lock_session() -> Result<()> {
-    screen_saver("Lock")?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !locked() {
-        ensure!(Instant::now() < deadline, "the session did not lock");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(())
-}
-
 impl Displays {
     fn hide(&mut self, arrange: &mut Command) -> Result<()> {
         let active = outputs(true)?;
@@ -477,12 +447,14 @@ fn streetlight_input(sysfs: &Path) -> bool {
         && matches!(id("product"), Some(1..=3))
 }
 
-fn bus(args: &[&str]) -> Result<Value> {
+pub(super) fn bus(args: &[&str]) -> Result<Value> {
     let output = command(
         Command::new("busctl")
             .args(["--user", "--timeout=2s", "--json=short"])
             .args(args),
     )?;
+    // A call that answers nothing prints nothing.
+    if output.trim_ascii().is_empty() { return Ok(Value::Null); }
     Ok(serde_json::from_slice(&output)?)
 }
 
@@ -534,16 +506,6 @@ mod tests {
         chord.key("event2", KeyCode::KEY_ESC, false);
         chord.key("event1", KeyCode::KEY_LEFTALT, false);
         assert!(!chord.key("event1", KeyCode::KEY_ESC, true), "Alt was let go");
-    }
-
-    #[test]
-    fn only_a_session_that_says_so_or_has_no_lock_screen_counts_as_open() {
-        assert!(!might_be_locked(&Ok(serde_json::json!({"type": "b", "data": [false]}))));
-        assert!(might_be_locked(&Ok(serde_json::json!({"type": "b", "data": [true]}))));
-        assert!(might_be_locked(&Ok(serde_json::json!({}))));
-        assert!(might_be_locked(&Err(anyhow::anyhow!("\"busctl\": Call failed: Connection timed out"))));
-        assert!(!might_be_locked(&Err(anyhow::anyhow!(
-            "\"busctl\": Call failed: The name org.freedesktop.ScreenSaver was not provided by any .service files"))));
     }
 
     #[test]

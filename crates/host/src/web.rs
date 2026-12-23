@@ -399,6 +399,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/sharing", post(service_sharing))
         .route("/api/viewer/disconnect", post(service_disconnect))
         .route("/api/settings", get(service_settings).put(service_save_settings))
+        .route("/api/sign-in", get(service_sign_in))
         .route("/api/library", get(service_library))
         .route("/api/game/quit", post(service_quit_game))
         .fallback(get(static_file).with_state(token))
@@ -448,10 +449,10 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
         "pending": pending,
         "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
             "paired_at": d.paired_at, "permissions": d.permissions, "gamepad": d.gamepad, "apps": d.apps,
-            "curtain": d.curtain })).collect::<Vec<_>>(),
+            "curtain": d.curtain, "unlock": d.unlock })).collect::<Vec<_>>(),
         // The grants beyond `permissions` this host offers
         "grants": { "gamepad": host.kde.accepts_gamepads(), "apps": host.kde.supports_apps(),
-            "curtain": host.kde.supports_curtain() },
+            "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock() },
         "clipboard_available": s.clipboard_available,
         "files_available": s.files_available,
         "sharing": s.sharing,
@@ -519,15 +520,20 @@ struct DevicePolicy {
     gamepad: Option<bool>,
     apps: Option<bool>,
     curtain: Option<bool>,
+    /// "Connect while locked" (DESK-13)
+    unlock: Option<bool>,
 }
 
 async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(policy): Json<DevicePolicy>) -> StatusCode {
     let Some(device) = host.service.status().devices.into_iter().find(|d| d.fingerprint == fp) else {
         return StatusCode::NOT_FOUND;
     };
-    let result = tokio::task::spawn_blocking(move || host.service.set_device_extended_grants(&fp, policy.permissions,
-        policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), device.wake,
-        policy.curtain.unwrap_or(device.curtain))).await;
+    let result = tokio::task::spawn_blocking(move || {
+        host.service.set_device_extended_grants(&fp, policy.permissions,
+            policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), device.wake,
+            policy.curtain.unwrap_or(device.curtain))?;
+        host.service.set_device_unlock(&fp, policy.unlock.unwrap_or(device.unlock))
+    }).await;
     match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -551,6 +557,14 @@ async fn service_library(State(host): ServiceHost) -> Response {
         Ok(games) => Json(games.into_iter().map(|game| json!({
             "id": game.id, "name": game.name, "hidden": hidden.contains(&game.id),
         })).collect::<Vec<_>>()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// How the PC signs in: whether by itself, and through which program.
+async fn service_sign_in() -> Response {
+    match tokio::task::spawn_blocking(crate::desktop::SignIn::read).await {
+        Ok(sign_in) => Json(sign_in).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

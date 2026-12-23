@@ -113,9 +113,26 @@
       <label for="adaptive_bitrate">Adapt bitrate to network</label><input id="adaptive_bitrate" type="checkbox" style="justify-self:start">
       <label for="embed_cursor">Draw cursor in video</label><input id="embed_cursor" type="checkbox" style="justify-self:start">
       <label for="private_audio">Play sound on the viewer only, not at this PC</label><input id="private_audio" type="checkbox" style="justify-self:start">
+      <label for="lock_after_remote">Lock this PC again when the device that unlocked it leaves</label><input id="lock_after_remote" type="checkbox" style="justify-self:start">
+      <label for="start_locked">Start locked: Plasma locks the desktop as it starts, and devices connect only after that</label><input id="start_locked" type="checkbox" style="justify-self:start">
       <label for="game_keepalive_secs">Keep a game running after its viewer leaves (seconds, 0 to quit at once)</label><input id="game_keepalive_secs" type="number" min="0" max="86400" step="30">
       <span></span><div class="row"><button class="primary">Save</button><span id="savemsg" class="muted"></span></div>
     </form>
+  </section>
+
+  <section id="sign-in">
+    <h2>After a restart</h2>
+    <p id="sign-in-warning" role="alert" style="color:var(--bad)" hidden>This PC signs in by itself and starts open: anyone at it can use it after a restart. Turn on Start locked above.</p>
+    <p id="sign-in-note" class="muted"></p>
+    <details>
+      <summary>Reach this PC after it restarts</summary>
+      <p class="muted">Streetlight runs inside your desktop, so nothing can connect until you are signed in. This PC can sign in by itself and lock at once. You then unlock it from a device allowed to connect while it is locked. The disk's own encryption password, if there is one, still has to be typed at the PC, and KWallet may ask for its password.</p>
+      <ol>
+        <li>Turn on Start locked above and save. Do this first.</li>
+        <li id="sign-in-step"></li>
+        <li>Allow “Connect while locked” for your device above, then restart this PC while you are at it and check that it comes up locked.</li>
+      </ol>
+    </details>
   </section>
 
   <section>
@@ -371,14 +388,15 @@ async function refresh() {
     if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
     // Grants beyond permissions, on hosts that have them; controllers also need control.
     const extra = {};
-    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"]]) {
+    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"], ["unlock", "Connect while locked"]]) {
       if (s.grants?.[key]) { grants.push([key, name]); extra[key] = !!c[key]; }
     }
     const current = {...rules, ...extra};
     for (const [key, name] of grants) {
       const label = document.createElement("label"), input = document.createElement("input");
       input.type = "checkbox"; input.checked = !!current[key];
-      input.disabled = (key !== "view" && !rules.view) || (key === "gamepad" && !rules.control);
+      input.disabled = (key !== "view" && !rules.view) || (["gamepad", "unlock"].includes(key) && !rules.control);
+      if (key === "unlock") label.title = "While this PC is locked, the device sees the lock screen and can type the password there, and nothing else. Without this, its picture pauses.";
       input.onchange = async () => {
         const next = {...current, [key]:input.checked};
         await api("/api/clients/" + c.fingerprint, { method: "PUT", body: JSON.stringify(next) });
@@ -448,11 +466,28 @@ async function loadLibrary() {
   }));
 }
 
+// How the PC signs in, and what to change for it to do so by itself (DESK-13)
+const signInSteps = {
+  lightdm: "As an administrator, set autologin-user to your user name and autologin-session to plasma under [Seat:*] in /etc/lightdm/lightdm.conf. On Arch and CachyOS, your user must also be in the group autologin.",
+  sddm: "Have this PC sign in by itself: System Settings, Colors & Themes, Login Screen (SDDM), Behavior, Automatically log in.",
+  plasmalogin: "Have this PC sign in by itself: turn on automatic login for your user on the Login Screen page of System Settings.",
+};
+async function loadSignIn() {
+  let how;
+  try { how = await api("/api/sign-in"); } catch { how = null; }
+  $("sign-in").hidden = !how?.manager;
+  if (!how?.manager) return;
+  $("sign-in-warning").hidden = !how.automatic || settings.start_locked;
+  text($("sign-in-note"), how.automatic ? (settings.start_locked ? "This PC signs in by itself and starts locked." : "")
+    : "This PC waits for someone to sign in at it after a restart.");
+  text($("sign-in-step"), signInSteps[how.manager] || `Turn on automatic sign-in in ${how.manager}'s settings.`);
+}
+
 async function loadSettings() {
   settings = await api("/api/settings");
   savedCommands = commands();
   for (const k of ["host_name", "render_node", "max_bitrate_kbps", "rc_mode", "game_keepalive_secs"]) $(k).value = settings[k];
-  $("private_audio").checked = settings.private_audio;
+  for (const k of ["private_audio", "lock_after_remote", "start_locked"]) $(k).checked = settings[k];
   $("embed_cursor").checked = settings.embed_cursor;
   $("adaptive_bitrate").checked = settings.adaptive_bitrate;
   renderApps();
@@ -468,6 +503,7 @@ async function saveSettings() {
   savedCommands = commands();
   text($("savemsg"), saved?.restart ? "Saved. Restart the host to apply the name, GPU and bitrate settings." : "Saved.");
   renderApps();
+  loadSignIn();
 }
 
 $("settings").onsubmit = e => {
@@ -477,7 +513,7 @@ $("settings").onsubmit = e => {
   settings.max_bitrate_kbps = +$("max_bitrate_kbps").value;
   settings.rc_mode = $("rc_mode").value;
   settings.game_keepalive_secs = Math.max(0, Math.min(86400, Math.round(+$("game_keepalive_secs").value || 0)));
-  settings.private_audio = $("private_audio").checked;
+  for (const k of ["private_audio", "lock_after_remote", "start_locked"]) settings[k] = $(k).checked;
   settings.embed_cursor = $("embed_cursor").checked;
   settings.adaptive_bitrate = $("adaptive_bitrate").checked;
   saveSettings();
@@ -492,7 +528,7 @@ $("addapp").onclick = () => {
   saveSettings();
 };
 
-loadSettings().then(loadLibrary);
+loadSettings().then(loadLibrary).then(loadSignIn);
 refresh();
 setInterval(refresh, 1000);
 </script>

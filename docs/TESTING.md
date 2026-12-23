@@ -656,6 +656,33 @@ PipeWire with a null sink for the PC's speakers.
 | Mac (`build.sh --checks`), the iPad app and its tests for the simulator, Android with its tests and lint | Built |
 | Real monitors, a real keyboard grabbed and Ctrl+Alt+Shift+Esc typed on it; the Mac, iPad and Android viewers with a host | Not run |
 
+## Locked and restarted PCs (DESK-13, 2026-12-22)
+
+```bash
+cargo test -p streetlight-host-core --features desktop --test desktop_service locked
+cargo build --release -p streetlight-host -p streetlight-client-core --bin streetlight-host --example lock_probe
+scripts/lock-desk.sh                 # about a minute, all in a hidden KWin
+```
+
+`scripts/lock-desk.sh` locks a hidden KDE desktop that has a made-up password and its own PAM files, so the real password
+is never checked and the real session is never locked. It won't run without them.
+
+| Check | Result |
+|---|---|
+| With Start locked on, a desktop that starts open is locked before the host listens | Pass |
+| A device without the right can't connect; one with it sees the lock screen | Pass |
+| A wrong password reaches PAM and the PC stays locked; the right one opens it | Pass |
+| The PC locks again when the device leaves, and when a host killed with the PC open starts again | Pass |
+| After two wrong ones, the right one isn't tried, the viewer is told, and the PC stays locked | Pass |
+| Without the right, a stream pauses when the PC locks | Pass |
+| The host's log has no password | Pass |
+| The page's setting changes Plasma's | Pass |
+| Passwords on the us, de, fr and us+de layouts turn into the right keys | Pass (unit test) |
+| The host page's settings, warning and steps, with made-up data | Pass |
+| Mac (`build.sh --checks`), Android with its lint | Built |
+| iPad unit tests, with the lock message coming and going | Pass, but the older rich clipboard test fails, as before |
+| A real lock screen, a real restart with automatic sign-in, and real devices | Not run |
+
 ## Private sound (DESK-9, 2026-12-22)
 
 ```bash

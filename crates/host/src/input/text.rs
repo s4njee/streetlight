@@ -17,15 +17,29 @@ const WAIT: Duration = Duration::from_secs(3);
 /// connectToEIS's bit for a keyboard, which text comes with
 const KEYBOARD: i32 = 1;
 
-pub struct TextSender {
+pub struct TextSender(KwinInput);
+
+impl TextSender {
+    /// Waits up to a few seconds for KWin; an error when it takes no text.
+    pub fn connect() -> Result<Self> {
+        KwinInput::connect("KWin's text", &["ei_text"]).map(Self).context("this KWin takes no text (it needs 6.8 or newer)")
+    }
+
+    /// False once KWin has ended the connection
+    pub fn type_text(&mut self, text: &str) -> bool {
+        events(text).into_iter().all(|ev| self.0.send(ev))
+    }
+}
+
+/// A connection to KWin's libei server
+pub(super) struct KwinInput {
     ei: EiSender,
     /// KWin ends the libei connection when the D-Bus one that asked for it goes.
     _bus: oneshot::Sender<()>,
 }
 
-impl TextSender {
-    /// Waits up to a few seconds for KWin; an error when it takes no text.
-    pub fn connect() -> Result<Self> {
+impl KwinInput {
+    pub(super) fn connect(name: &str, wants: &'static [&'static str]) -> Result<Self> {
         let (bus, dropped) = oneshot::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("sl-text".into()).spawn(move || {
@@ -44,15 +58,16 @@ impl TextSender {
             if let Err(error) = opened { tracing::warn!("typing text: {error}"); }
         })?;
         let socket = rx.recv().context("the text connection ended")??;
-        let ei = EiSender::over(socket, "KWin's text", &["ei_text"])?;
-        anyhow::ensure!(ei.ready(WAIT), "this KWin takes no text (it needs 6.8 or newer)");
+        let ei = EiSender::over(socket, name, wants)?;
+        anyhow::ensure!(ei.ready(WAIT), "KWin has no device for it");
         Ok(Self { ei, _bus: bus })
     }
 
     /// False once KWin has ended the connection
-    pub fn type_text(&mut self, text: &str) -> bool {
-        events(text).into_iter().all(|ev| self.ei.send(ev))
-    }
+    pub(super) fn send(&mut self, ev: Ev) -> bool { self.ei.send(ev) }
+
+    /// The keyboard's layouts as KWin has them, and which one is in use
+    pub(super) fn layout(&self) -> (String, u32) { self.ei.layout() }
 }
 
 async fn open() -> Result<(zbus::Connection, UnixStream)> {
