@@ -31,6 +31,8 @@ use streetlight_proto::transfer::{self, Direction as FileDirection, Failure as F
 
 #[path = "desktop_lock.rs"]
 mod lock;
+#[path = "desktop_play.rs"]
+mod play;
 pub use lock::{LockKey, types_character};
 
 #[cfg(feature = "desktop-ffi")]
@@ -51,7 +53,8 @@ pub enum SessionEnd {
 ///
 /// Methods may be called on any thread. `start` and `stop` run under the service's lifecycle
 /// lock: never call [`Service::halt`] or drop the service from inside a callback. `input` and
-/// `clipboard` run with no service lock held.
+/// `clipboard` run with no lock held that another call of the service needs, except that a
+/// controller's `input` calls come one at a time.
 pub trait DesktopPlatform: Send + Sync + 'static {
     /// The desktop is behind its lock screen, or might be. Viewers then start and quit no apps, and
     /// reach neither the clipboard nor new files (DESK-13). Asked at each of those.
@@ -383,6 +386,8 @@ struct Session {
     watchers: Vec<Watcher>,
     /// Viewers asking the one in control to watch, or for control
     asks: Vec<Ask>,
+    /// Watchers that play, and whose each controller is (GAME-13)
+    play: play::Play,
 }
 
 /// What a viewer of a stream brings: where it is and what it can play (DESK-6).
@@ -471,6 +476,10 @@ struct KeptFiles { viewer: String, files: Arc<SessionFiles>, since: Instant }
 
 struct State {
     lock: lock::Locking,
+    /// Held while a controller event goes to the platform. Take it before the session's lock.
+    pad_gate: Mutex<()>,
+    /// Connections that asked to be told who plays
+    play_followers: Mutex<BTreeSet<u64>>,
     platform: Arc<dyn DesktopPlatform>,
     config: Config,
     identity: Identity,
@@ -519,7 +528,7 @@ impl State {
             let effective = permissions.supported().with_clipboard(permissions, self.platform.clipboard_available())
                 .with_files(permissions, self.config.files);
             let previous_gamepad = next[index].gamepad;
-            let gamepad = gamepad.unwrap_or(previous_gamepad) && effective.view && effective.control;
+            let gamepad = gamepad.unwrap_or(previous_gamepad) && effective.view;
             let apps = apps.unwrap_or(next[index].apps) && effective.view && self.platform.supports_apps();
             let wake = wake.unwrap_or(next[index].wake) && effective.view && self.platform.supports_wake_relay();
             let curtain = curtain.unwrap_or(next[index].curtain) && effective.view && self.platform.supports_curtain();
@@ -659,14 +668,18 @@ impl State {
     }
 
     fn handle_input(&self, owner: u64, event: InputEvent) {
+        let gamepad = match &event {
+            InputEvent::Scoped { body, .. } => streetlight_proto::control::decode::<InputEvent>(body).is_ok_and(|event| event.is_gamepad()),
+            event => event.is_gamepad(),
+        };
+        if gamepad { return self.handle_gamepad(owner, event); }
         let session = self.session.lock().unwrap();
         let Some(s) = session.as_ref().filter(|s| s.owner == owner && s.ready && s.access.control
             && !self.closed.load(Ordering::Acquire) && self.control_enabled.load(Ordering::Acquire))
         else { return };
         let (epoch, scoped, input_only) = (s.epoch, s.scoped, s.video.is_none());
         let (fingerprint, client) = (s.fingerprint.clone(), s.client.clone());
-        let Some((control, gamepad)) = self.trust.lock().unwrap().iter().find(|device| device.fingerprint == s.fingerprint)
-            .map(|device| (device.permissions.control, device.gamepad)) else { return };
+        let control = self.trust.lock().unwrap().iter().any(|device| device.fingerprint == s.fingerprint && device.permissions.control);
         drop(session);
         if !control { return };
         let Some(event) = event.for_epoch(scoped.then_some(epoch)) else { return };
@@ -678,8 +691,7 @@ impl State {
             if keyboard_or_mouse { self.platform.input_only(epoch, event); }
         } else if keyboard_or_mouse
             || (matches!(event, InputEvent::Touch { .. }) && self.platform.supports_touch())
-            || (matches!(event, InputEvent::Pen(_)) && self.platform.supports_pen())
-            || (gamepad && self.platform.accepts_gamepads() && event.is_gamepad()) {
+            || (matches!(event, InputEvent::Pen(_)) && self.platform.supports_pen()) {
             self.platform.input(epoch, event);
         }
     }
@@ -732,6 +744,7 @@ impl Host for State {
         if virtual_display && self.platform.resizes_displays() { extensions.push(streetlight_proto::control::RESIZE_DISPLAY); }
         if self.platform.supports_h264_444() { extensions.push(streetlight_proto::control::H264_444); }
         extensions.push(MULTI_VIEWER);
+        if self.platform.accepts_gamepads() { extensions.push(streetlight_proto::control::CO_OP); }
         if self.platform.supports_text() { extensions.push(streetlight_proto::control::TEXT_INPUT); }
         if self.platform.supports_pen() { extensions.push(streetlight_proto::control::PEN_INPUT); }
         if self.platform.supports_unlock() { extensions.push(streetlight_proto::control::LOCK_NOTICE); }
@@ -935,6 +948,7 @@ impl Host for State {
     }
     fn disconnected(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
+        self.play_followers.lock().unwrap().remove(&owner);
         self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Disconnected);
@@ -943,6 +957,7 @@ impl Host for State {
     }
     fn lost(&self, owner: u64) {
         self.followers.lock().unwrap().remove(&owner);
+        self.play_followers.lock().unwrap().remove(&owner);
         self.recorded(owner, None);
         let _gate = self.lifecycle.lock().unwrap();
         self.stop_locked(Some(owner), SessionEnd::Lost);
@@ -968,7 +983,7 @@ impl Host for State {
         *self.session.lock().unwrap() = Some(Session {
             owner, epoch, ready: false, scoped: true, client, fingerprint: fingerprint.into(), video: None,
             access, chat: ChatRoom::new(false), files: self.files_for(fingerprint, access),
-            offered: access, seat: None, watchers: Vec::new(), asks: Vec::new(),
+            offered: access, seat: None, watchers: Vec::new(), asks: Vec::new(), play: Default::default(),
         });
         if self.input_only_access(fingerprint).is_none() {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
@@ -1067,6 +1082,11 @@ impl Host for State {
         self.recorded(owner, on.then(|| viewer.to_owned()));
     }
 
+    fn follow_players(&self, owner: u64) { self.play_followers.lock().unwrap().insert(owner); }
+    fn players(&self, owner: u64) -> streetlight_proto::control::Players { self.players_as_seen_by(owner) }
+    fn ask_to_play(&self, owner: u64) -> Result<()> { self.ask_to_play_with(owner) }
+    fn let_play(&self, owner: u64, id: u64, play: bool) -> Result<()> { self.set_playing(owner, id, play) }
+
     fn pc_lock(&self, owner: u64) -> streetlight_proto::control::PcLock { self.lock_as_seen_by(owner) }
 
     fn viewer_stream(&self, owner: u64) -> Option<StreamInfo> {
@@ -1164,6 +1184,7 @@ impl Host for State {
                 }
             }
         }
+        self.settle_pads();
         self.apply_if_locked();
         self.pairing.notify();
         Ok(())
@@ -1176,6 +1197,7 @@ impl Host for State {
             let s = session.as_mut().filter(|s| s.owner == owner).context("only the viewer in control can give control")?;
             self.hand_off(s, to)?;
         }
+        self.settle_pads();
         self.apply_if_locked();
         self.pairing.notify();
         Ok(())
@@ -1464,7 +1486,7 @@ impl State {
         let granted = self.grant(access, audio_enabled);
         let seat = Seat::new(peer, caps, codec == Codec::H264444, &req);
         *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted),
-            offered: access, seat: Some(seat), watchers: Vec::new(), asks: Vec::new() });
+            offered: access, seat: Some(seat), watchers: Vec::new(), asks: Vec::new(), play: Default::default() });
         if let Err(reason) = started {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
             bail!("{reason}");
@@ -1555,6 +1577,7 @@ impl State {
             seat, audio: s.access.audio, scoped: std::mem::replace(&mut s.scoped, new.scoped),
         };
         s.owner = new.owner;
+        s.play_after_handoff(old.owner, self.play_followers.lock().unwrap().contains(&old.owner));
         s.seat = Some(new.seat);
         s.files.close();
         s.access = self.grant(s.offered, new.audio);
@@ -1580,6 +1603,7 @@ impl State {
             if (s.watchers.len(), s.asks.len()) != before {
                 self.media.unwatch(owner);
                 drop(session);
+                self.settle_pads();
                 self.pairing.notify();
             }
             return true;
@@ -1596,6 +1620,7 @@ impl State {
         s.watchers.retain(|w| w.owner != owner);
         self.media.unwatch(owner);
         drop(session);
+        self.settle_pads();
         self.pairing.notify();
         true
     }
@@ -1712,7 +1737,7 @@ impl Service {
                 .map_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok())
             .flatten();
         let control = config.control;
-        let state = Arc::new(State { lock: Default::default(), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
+        let state = Arc::new(State { lock: Default::default(), pad_gate: Mutex::new(()), play_followers: Mutex::default(), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
             session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
@@ -1854,6 +1879,8 @@ impl Service {
             let fp = state.session.lock().unwrap().as_ref().filter(|s| {
                 s.access.control || enabled && state.device_permissions(&s.fingerprint).is_some_and(|p| p.control)
             }).map(|s| s.fingerprint.clone());
+            if !enabled { state.stop_players(); }
+            state.pairing.notify();
             if let Some(fp) = fp { state.pairing.disconnect_peer(&fp, b"access changed"); }
         }
     }
@@ -1865,35 +1892,24 @@ impl Service {
         Some(VideoControls { bitrate_kbps: state.bitrate.load(Ordering::Acquire), fps: state.fps.load(Ordering::Acquire), keyframe: state.force_idr.swap(false, Ordering::AcqRel) })
     }
 
-    /// Exchange force feedback only with the current controller owner.
+    /// Force feedback for the PC's controller `id`, to the viewer that has it.
     pub fn gamepad_rumble(&self, epoch: u64, id: u8, low: u16, high: u16, duration_ms: u16) -> bool {
         use streetlight_proto::cursor::{Datagram, GamepadRumble};
         let serial = self.state.rumble_serial.fetch_add(1, Ordering::Relaxed);
-        self.gamepad_datagram(epoch, id, Datagram::GamepadRumble(GamepadRumble { epoch, id, low, high, duration_ms: duration_ms.min(5000), serial }))
+        self.gamepad_datagram(epoch, id, |id| Datagram::GamepadRumble(GamepadRumble { epoch, id, low, high, duration_ms: duration_ms.min(5000), serial }))
     }
 
-    /// The light bar and player lights a game set on a DualSense, for the controller owner.
+    /// The light bar and player lights a game set on a DualSense, to the viewer that has it.
     pub fn gamepad_light(&self, epoch: u64, id: u8, rgb: [u8; 3], player: u8) -> bool {
         use streetlight_proto::cursor::{Datagram, GamepadLight};
         let serial = self.state.rumble_serial.fetch_add(1, Ordering::Relaxed);
         self.state.platform.presents_dualsense()
-            && self.gamepad_datagram(epoch, id, Datagram::GamepadLight(GamepadLight { epoch, id, rgb, player, serial }))
+            && self.gamepad_datagram(epoch, id, |id| Datagram::GamepadLight(GamepadLight { epoch, id, rgb, player, serial }))
     }
 
-    fn gamepad_datagram(&self, epoch: u64, id: u8, message: streetlight_proto::cursor::Datagram) -> bool {
-        let state = &self.state;
-        if id >= 4 || state.closed.load(Ordering::Acquire)
-            || !state.control_enabled.load(Ordering::Acquire) || !state.platform.accepts_gamepads()
-        {
-            return false;
-        }
-        let session = state.session.lock().unwrap();
-        let Some(s) = session.as_ref().filter(|s| s.epoch == epoch && s.access.control)
-        else { return false };
-        if !state.trust.lock().unwrap().iter().any(|p| p.fingerprint == s.fingerprint && p.gamepad && p.permissions.control) {
-            return false;
-        }
-        state.pairing.send_datagram(s.owner, streetlight_proto::control::encode(&message)[4..].to_vec())
+    fn gamepad_datagram(&self, epoch: u64, id: u8, message: impl FnOnce(u8) -> streetlight_proto::cursor::Datagram) -> bool {
+        let Some((owner, id)) = self.state.pad_holder(epoch, id) else { return false };
+        self.state.pairing.send_datagram(owner, streetlight_proto::control::encode(&message(id))[4..].to_vec())
     }
 
     /// The cursor of a stream with [`StreamFormat::cursor_metadata`]: its position and, when the

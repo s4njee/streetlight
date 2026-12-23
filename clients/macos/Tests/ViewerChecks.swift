@@ -714,6 +714,10 @@ struct ViewerChecks {
         precondition(room.inControl && room.controller?.name == "Desk" && room.viewers.count == 2)
         precondition(room.newAsks(since: nil).map(\.id) == [7] && room.newAsks(since: room).isEmpty)
         precondition(DesktopCapabilities(codecs: [], mirror: false, virtual_display: false, keyboard_mouse: false, audio: false, extensions: [24]).multiViewer)
+        precondition(room.play == nil && !room.playsAlong && room.viewers[1].playing == nil, "a host before GAME-13 says nothing")
+        let along = #"{"viewers":[{"id":1,"name":"Desk","control":true,"you":false,"playing":false,"asks_to_play":false},{"id":4,"name":"iPad","control":false,"you":true,"playing":true,"asks_to_play":false}],"asking":[],"waiting":false,"play":{"you":true,"waiting":false,"allowed":true}}"#
+        guard let playing = try? JSONDecoder().decode(ViewerRoom.self, from: Data(along.utf8)) else { preconditionFailure("room with players") }
+        precondition(playing.playsAlong && playing.askingToPlay.isEmpty && playing.viewers[1].playing == true)
         print("Viewer checks passed: the room decodes, and asks show once.")
     }
 

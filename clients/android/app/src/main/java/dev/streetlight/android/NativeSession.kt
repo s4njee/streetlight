@@ -48,6 +48,8 @@ internal object RustBindings {
     external fun askControl(handle: Long): String
     external fun answerViewer(handle: Long, id: Long, allow: Boolean): String
     external fun giveControl(handle: Long, id: Long): String
+    external fun askToPlay(handle: Long): String
+    external fun letPlay(handle: Long, id: Long, play: Boolean): String
     external fun recordStart(handle: Long, path: String): Boolean
     external fun recordStop(handle: Long): String?
     external fun recordStatus(handle: Long): String?
@@ -131,6 +133,9 @@ internal class NativeSession {
     suspend fun askControl(): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.askControl(it)) }
     suspend fun answerViewer(id: Long, allow: Boolean): ViewerRoom =
         operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.answerViewer(it, id, allow)) }
+    suspend fun askToPlay(): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.askToPlay(it)) }
+    suspend fun letPlay(id: Long, play: Boolean): ViewerRoom =
+        operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.letPlay(it, id, play)) }
     suspend fun giveControl(id: Long): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.giveControl(it, id)) }
 
     /** Saves the stream into [path] from its next keyframe (DESK-15); the host shows it when [recordingNotice]. */

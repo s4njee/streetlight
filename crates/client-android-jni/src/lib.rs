@@ -130,12 +130,13 @@ impl Session {
             state.session_epoch = client.session_epoch();
         }
         let (width, height) = client.stream_size();
-        Ok(json!({ "room": client.viewers(), "width": width, "height": height, "permissions": client.permissions() }))
+        Ok(json!({ "room": client.room_json(), "width": width, "height": height, "permissions": client.permissions() }))
     }
 
-    fn room(&self, act: impl FnOnce(&Client) -> Result<streetlight_client_core::ViewerRoom>) -> Result<Value> {
+    fn room<T>(&self, act: impl FnOnce(&Client) -> Result<T>) -> Result<Value> {
         let client = self.peer()?;
-        Ok(serde_json::to_value(act(&client)?)?)
+        act(&client)?;
+        client.room_json().context("the host didn't say who is in the stream")
     }
 
     /// Input with no picture (DESK-14), under a generation like a stream's
@@ -274,7 +275,7 @@ impl Session {
         state.running
             && generation != 0
             && state.generation == generation
-            && client.permissions().is_some_and(|p| p.control)
+            && (client.permissions().is_some_and(|p| p.control) || client.players().is_some_and(|p| p.you))
     }
 
     fn allow_input(&self, generation: i64, enabled: bool) -> bool {
@@ -642,6 +643,18 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_answerViewer(
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_giveControl(env: JNIEnv, _: JObject, handle: jlong, id: jlong) -> jstring {
     call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(|client| client.give_control(id as u64))?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_askToPlay(env: JNIEnv, _: JObject, handle: jlong) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(Client::ask_to_play)?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_letPlay(
+    env: JNIEnv, _: JObject, handle: jlong, id: jlong, play: jboolean,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(|client| client.let_play(id as u64, play != 0))?; output(env, value) })
 }
 
 /// Saves the stream into `path` from its next keyframe (DESK-15).

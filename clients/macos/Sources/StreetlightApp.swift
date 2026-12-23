@@ -186,7 +186,8 @@ struct ViewerWindow: View {
                         .buttonStyle(ChromeButton(prominent: !room.asking.isEmpty)).help("Who else watches, and who has control")
                         .popover(isPresented: $viewersPanel, arrowEdge: .bottom) {
                             ViewersList(room: room, message: model.roomMessage, answer: { model.answer($0, allow: $1) },
-                                        give: { model.giveControl($0) }, askControl: { model.askControl() })
+                                        give: { model.giveControl($0) }, askControl: { model.askControl() },
+                                        askToPlay: { model.askToPlay() }, letPlay: { model.letPlay($0, $1) })
                                 .padding(16).frame(minWidth: 320)
                         }
                 }
@@ -297,9 +298,10 @@ struct ViewerWindow: View {
                 }
                 .overlay(alignment: .top) {
                     // Someone asks the viewer in control: answer here without opening the list.
-                    if let room = model.room, room.inControl, !room.asking.isEmpty {
+                    if let room = model.room, room.inControl, !(room.asking.isEmpty && room.askingToPlay.isEmpty) {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(room.asking) { ask in ViewerAskRow(ask: ask) { model.answer($0, allow: $1) } }
+                            ForEach(room.askingToPlay) { viewer in PlayAskRow(viewer: viewer) { model.letPlay($0, $1) } }
                         }
                         .padding(12).frame(maxWidth: 460)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))

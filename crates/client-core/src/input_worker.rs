@@ -25,8 +25,8 @@ impl Stamp {
         }
     }
 
-    fn accepts(self, shared: &Shared) -> bool {
-        self == Self::current(shared) && shared.local_input.load(Ordering::Acquire) && stream_accepts_input(shared)
+    fn accepts(self, shared: &Shared, event: &InputEvent) -> bool {
+        self == Self::current(shared) && shared.local_input.load(Ordering::Acquire) && shared.may_send(event)
     }
 
     fn wrap(self, event: InputEvent) -> InputEvent {
@@ -41,11 +41,6 @@ impl Stamp {
 pub(crate) enum Command {
     Send(Stamp, InputEvent),
     Release(u64),
-}
-
-fn stream_accepts_input(shared: &Shared) -> bool {
-    shared.active_session()
-        && shared.permissions.lock().unwrap().is_none_or(|p| p.view && p.control)
 }
 
 #[derive(Default)]
@@ -108,15 +103,15 @@ pub(crate) async fn run(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver
             Command::Release(session) => {
                 if let Some(stamp) = held_stamp.filter(|s| s.session == session) {
                     for event in held.release() {
-                        if Stamp::current(&shared).session != session || !stream_accepts_input(&shared) {
-                            break; // Host teardown or revocation releases that session.
-                        }
+                        // Host teardown or revocation releases that session.
+                        if Stamp::current(&shared).session != session { break; }
+                        if !shared.may_send(&event) { continue; }
                         if net::send_msg(&mut sender, &stamp.wrap(event)).await.is_err() { return; }
                     }
                 }
                 continue;
             }
-            Command::Send(stamp, event) if stamp.accepts(&shared) => (stamp, event),
+            Command::Send(stamp, event) if stamp.accepts(&shared, &event) => (stamp, event),
             Command::Send(_, _) => continue,
         };
 
@@ -140,7 +135,7 @@ pub(crate) async fn run(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver
             }
             event => event,
         };
-        if !stamp.accepts(&shared) { continue; }
+        if !stamp.accepts(&shared, &event) { continue; }
         if held_stamp.is_none_or(|old| old.session != stamp.session) { held = Held::default(); }
         held_stamp = Some(stamp);
         if net::send_msg(&mut sender, &stamp.wrap(event.clone())).await.is_err() { return; }

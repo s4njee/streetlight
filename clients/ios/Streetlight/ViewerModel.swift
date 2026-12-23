@@ -100,6 +100,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var lockMessage: String?
     @Published private(set) var quality = ViewerQuality.balanced
     @Published private(set) var controlArmed = false
+    /// This device watches, and its controllers play (GAME-13)
+    @Published private(set) var playsAlong = false
     @Published private(set) var heldKeys = Set<UInt16>()
     /// The on-screen keyboard shows (DESK-11).
     @Published private(set) var typing = false
@@ -171,10 +173,10 @@ final class ViewerModel: ObservableObject {
     private var hasTouch = false
     private var hasGamepad = false
     private lazy var gamepads = ViewerGamepadInput(emit: { [weak self] event in
-        guard let self, self.hasGamepad, self.controlAvailable, self.controlArmed else { return }
+        guard let self, self.hasGamepad, self.playsAlong || (self.controlAvailable && self.controlArmed) else { return }
         self.current?.peer?.sendInput(event)
     }, rumble: { [weak self] in
-        guard let self, self.controlAvailable, self.controlArmed else { return [] }
+        guard let self, self.playsAlong || (self.controlAvailable && self.controlArmed) else { return [] }
         return self.current?.peer?.takeRumble() ?? []
     })
     private var hasClipboard = false
@@ -544,6 +546,8 @@ final class ViewerModel: ObservableObject {
     func answer(_ ask: ViewerRoom.Ask, allow: Bool) { roomAction { try $0.answer(ask.id, allow: allow) } }
     func giveControl(_ viewer: ViewerRoom.Viewer) { roomAction { try $0.giveControl(to: viewer.id) } }
     func askControl() { roomAction { try $0.askControl() } }
+    func askToPlay() { roomAction { try $0.askToPlay() } }
+    func letPlay(_ viewer: ViewerRoom.Viewer, _ play: Bool) { roomAction { try $0.letPlay(viewer.id, play) } }
 
     private func roomAction(_ act: @escaping @Sendable (any ViewerPeer) throws -> ViewerRoom) {
         guard let attempt = current else { return }
@@ -565,6 +569,25 @@ final class ViewerModel: ObservableObject {
         if room?.inControl == true && !now.inControl { pauseControl() }
         room = now
         roomMessage = nil
+        playAlong()
+    }
+
+    /// While this device watches and may play (GAME-13), its controllers go to the host, and
+    /// nothing else: the core lets only those through.
+    private func playAlong() {
+        let on = phase == .viewing && foreground && hasGamepad && !controlArmed && room?.playsAlong == true
+        if on == playsAlong { return }
+        if on {
+            guard current?.peer?.armInput() == true else { return }
+            playsAlong = true
+            gamepads.start()
+        } else {
+            playsAlong = false
+            if !controlArmed {
+                gamepads.stop()
+                current?.peer?.pauseInput()
+            }
+        }
     }
 
     private func observe(_ attempt: ViewerAttempt, _ media: ViewerMedia) {
@@ -605,6 +628,7 @@ final class ViewerModel: ObservableObject {
                 let lock = attempt.peer?.lockMessage
                 if lock != self.lockMessage { self.lockMessage = lock }
                 if self.hasViewers, let peer = attempt.peer {
+                    self.playAlong()
                     if let now = peer.viewers, now != self.room { self.noteRoom(now) }
                     // The stream this device watches went on at another size, under new keys; the
                     // media takes the new epoch, which files and chat read.
@@ -758,6 +782,7 @@ final class ViewerModel: ObservableObject {
         if controlArmed { pauseControl(); return }
         guard controlAvailable, current?.peer?.armInput() == true else { return }
         controlArmed = true
+        playsAlong = false
         if hasGamepad { gamepads.start() }
     }
 
@@ -769,6 +794,7 @@ final class ViewerModel: ObservableObject {
         if hasGamepad { gamepads.stop() }
         // The worker discards unsent events and releases what was sent.
         current?.peer?.pauseInput()
+        playAlong()
     }
 
     func selectInputMode(_ mode: ViewerInputMode) {
@@ -1040,6 +1066,7 @@ final class ViewerModel: ObservableObject {
 
     func setForeground(_ active: Bool) {
         foreground = active
+        playAlong()
         if !active { pauseControl(); closeClipboard() }
         if !active && recovery != nil { end() }
     }

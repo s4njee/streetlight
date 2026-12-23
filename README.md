@@ -92,6 +92,7 @@ Streetlight does it the other way round:
 | Files each way, dropped on the stream, resumed after a dropout¶ | ✅ | ✅ | ✅ | ✅ |
 | Sharp text (H.264 4:4:4), from a KDE host‖ | ✅ | ✅ | ✅ | ✅ |
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
+| Play in one game together, each with a controller, from a KDE host*¶ | ✅ | ✅ | ✅ | ✅ |
 | A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
 | Record the stream, with a red mark; a KDE host shows it§§ | ✅ | ✅ | ✅ | ✅ |
 | Privacy screen: the PC's own monitors off, on a KDE host¶¶ | ✅ | ✅ | ✅ | ✅ |
@@ -121,6 +122,9 @@ live.<br>
 *† Needs KWin 6.8 and libei 1.6 on the host. X11 programs get only what the PC's own keyboard layout has. Not yet tried
 from a phone.<br>
 *‡ KWin takes it for a drawing tablet. Not yet tried with a real pen or a drawing program.<br>
+*¶ A watcher asks to play, and the viewer in control allows it. Its controllers then reach the PC, and nothing else of
+it does. Allow Controllers for its device on the host's page first; it doesn't need Control. A stream has four
+controllers in all. Only the Linux viewer is tested live, with virtual controllers.<br>
 *§ From a saved computer, as for a PC on a TV. The device needs the control permission. Not yet tried from a phone.
 
 A Windows viewer is [planned](backlog-windows.md).

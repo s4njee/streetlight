@@ -77,6 +77,8 @@ struct Args {
     allow_asks: bool,
     /// For checks: ask for control at this second of the stream
     ask_control_at: Option<u64>,
+    /// Ask to play with this computer's controllers after this many seconds (GAME-13)
+    ask_play_at: Option<u64>,
     /// A host monitor for each of this computer's, each in a window of its own (DESK-7)
     monitors: bool,
     /// For checks without a window: these monitors, and each one's colour as decoded
@@ -136,6 +138,7 @@ fn parse() -> Args {
             "--no-input" => a.no_input = true,
             "--watch" => a.watch = true,
             "--allow-asks" => a.allow_asks = true,
+            "--ask-to-play-at" => a.ask_play_at = it.next().and_then(|s| s.parse().ok()),
             "--ask-control-at" => a.ask_control_at = it.next().and_then(|s| s.parse().ok()),
             "--monitors" => a.monitors = true,
             // The host's own monitors go dark (DESK-8); `block` takes its keyboard and mouse too
@@ -148,7 +151,7 @@ fn parse() -> Args {
                 eprintln!("--layout expects WxH+X+Y[@scale],… in this computer's desktop coordinates"); std::process::exit(2)
             })),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--privacy blank|block]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--ask-to-play-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--privacy blank|block]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -316,6 +319,7 @@ fn dump(args: Args) -> Result<()> {
         println!("recording: {}", path.display());
     }
     let mut room = None;
+    let mut players = None;
     let mut lock = None;
     // Without a window there's no keyboard or mouse, but controllers still go to the host.
     let pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -338,6 +342,23 @@ fn dump(args: Args) -> Result<()> {
                 }
             }
             room = Some(now);
+        }
+        // Who plays along (GAME-13)
+        if let Some(now) = client.players().filter(|now| players.as_ref() != Some(now)) {
+            println!("playing: {:?}{}", now.playing, if now.you { " (you)" } else { "" });
+            if args.allow_asks {
+                for &id in &now.asking {
+                    println!("allowing {id} to play");
+                    if let Err(e) = client.let_play(id, true) { println!("answer failed: {e:#}"); }
+                }
+            }
+            players = Some(now);
+        }
+        if args.ask_play_at == Some(second) {
+            match client.ask_to_play() {
+                Ok(_) => println!("asked to play"),
+                Err(e) => println!("ask failed: {e:#}"),
+            }
         }
         if args.ask_control_at == Some(second) {
             match client.ask_control() {

@@ -604,6 +604,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
 
     fun answerViewer(ask: ViewerRoom.Ask, allow: Boolean) { session?.let { peer -> roomAction(peer) { it.answerViewer(ask.id, allow) } } }
     fun giveControl(viewer: ViewerRoom.Viewer) { session?.let { peer -> roomAction(peer) { it.giveControl(viewer.id) } } }
+    fun askToPlay() { session?.let { peer -> roomAction(peer) { it.askToPlay() } } }
+    fun letPlay(viewer: ViewerRoom.Viewer, play: Boolean) { session?.let { peer -> roomAction(peer) { it.letPlay(viewer.id, play) } } }
     fun askControl() { session?.let { peer -> roomAction(peer) { it.askControl() } } }
 
     /** Starts saving the stream, or stops and moves the files to Movies/Streetlight (DESK-15). */
@@ -682,6 +684,34 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         if (room?.inControl == true && !now.inControl) pauseControl()
         room = now
         roomMessage = null
+        playAlong()
+    }
+
+    /** This device watches, and its controllers play in the stream (GAME-13) */
+    var playsAlong by mutableStateOf(false)
+        private set
+
+    /** While this device watches and may play, its controllers go to the host, and nothing else:
+     * the core lets only those through. */
+    private fun playAlong() {
+        val info = stream
+        val on = phase == Phase.Viewing && windowFocused && !controlling && info != null && room?.playsAlong == true
+        if (on == playsAlong) return
+        if (on) {
+            if (session?.controlGate(info!!.generation, true) != true) return
+            playsAlong = true
+            startControllers(info!!.generation)
+        } else {
+            playsAlong = false
+            if (!controlling) stopControllers()
+        }
+    }
+
+    private fun stopControllers() {
+        controllerFeedback?.cancel()
+        controllerFeedback = null
+        controllers.stop()
+        stream?.let { session?.controlGate(it.generation, false) }
     }
 
     /**
@@ -693,7 +723,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val now = peer.viewers(old.generation)
         if (session !== peer || stream !== old) return
         val seen = ViewerRoom.parse(now.optJSONObject("room") ?: return)
-        if (seen != room) noteRoom(seen)
+        if (seen != room) noteRoom(seen) else playAlong()
         val permissions = now.optJSONObject("permissions")
         val width = now.optInt("width")
         val height = now.optInt("height")
@@ -1165,6 +1195,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val oldStream = stream
         stream = null
         room = null
+        if (playsAlong) {
+            playsAlong = false
+            stopControllers()
+        }
         roomMessage = null
         surface = null
         viewportSpec = null
@@ -1235,7 +1269,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val info = stream ?: return false
         if (!canControl || phase != Phase.Viewing || metrics.presented == 0 || surface?.isValid != true) return false
         controlling = session?.controlGate(info.generation, true) == true
-        if (controlling) startControllers(info.generation)
+        if (controlling) {
+            playsAlong = false
+            startControllers(info.generation)
+        }
         return controlling
     }
 
@@ -1250,7 +1287,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         controllerFeedback?.cancel()
         controllerFeedback = viewModelScope.launch {
             var tick = 0
-            while (controlling && session === peer && stream?.generation == generation) {
+            while ((controlling || playsAlong) && session === peer && stream?.generation == generation) {
                 peer.padFeedback(generation)?.let { controllers.feedback(it, battery = tick % 100 == 0) }
                 tick++
                 delay(15)
@@ -1264,6 +1301,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         focusRevision++
         session?.setClipboardForeground(focused)
         if (!focused) pauseControl()
+        playAlong()
     }
 
     fun exchangeClipboard(sendToHost: Boolean) {
@@ -1356,14 +1394,12 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun pauseControl() {
         if (!controlling) return
         controlling = false
-        controllerFeedback?.cancel()
-        controllerFeedback = null
-        controllers.stop()
-        stream?.let { session?.controlGate(it.generation, false) }
+        stopControllers()
+        playAlong()
     }
 
     fun input(generation: Long, type: String, fields: JSONObject): Boolean =
-        controlling && stream?.generation == generation &&
+        (controlling || playsAlong) && stream?.generation == generation &&
             session?.orderedInput(generation, JSONObject().put(type, fields)) == true
 
     /** Types what makes [new] of [old], typed just before. */

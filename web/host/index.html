@@ -395,7 +395,7 @@ async function refresh() {
     for (const [key, name] of grants) {
       const label = document.createElement("label"), input = document.createElement("input");
       input.type = "checkbox"; input.checked = !!current[key];
-      input.disabled = (key !== "view" && !rules.view) || (["gamepad", "unlock"].includes(key) && !rules.control);
+      input.disabled = (key !== "view" && !rules.view) || (key === "unlock" && !rules.control);
       if (key === "unlock") label.title = "While this PC is locked, the device sees the lock screen and can type the password there, and nothing else. Without this, its picture pauses.";
       input.onchange = async () => {
         const next = {...current, [key]:input.checked};

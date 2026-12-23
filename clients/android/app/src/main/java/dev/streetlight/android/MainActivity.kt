@@ -476,12 +476,22 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                     TextButton(onClick = { model.answerViewer(ask, false) }) { Text("Refuse") }
                 }
             }
+            room.askingToPlay.forEach { viewer ->
+                Text("${viewer.name} asks to play with a controller")
+                Row {
+                    TextButton(onClick = { model.letPlay(viewer, true) }) { Text("Allow") }
+                    TextButton(onClick = { model.letPlay(viewer, false) }) { Text("Refuse") }
+                }
+            }
             room.viewers.forEach { viewer ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(viewer.name + if (viewer.you) " (you)" else "")
-                        Text((if (viewer.control) "in control" else "watching") + if (viewer.recording) " · recording" else "",
+                        Text((if (viewer.control) "in control" else if (viewer.playing) "playing" else "watching") + if (viewer.recording) " · recording" else "",
                             color = Muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (room.inControl && !viewer.control && room.play != null) {
+                        TextButton(onClick = { model.letPlay(viewer, !viewer.playing) }) { Text(if (viewer.playing) "Stop playing" else "Let play") }
                     }
                     if (room.inControl && !viewer.control) TextButton(onClick = { model.giveControl(viewer) }) { Text("Give control") }
                 }
@@ -489,6 +499,18 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             if (!room.inControl) {
                 if (room.waiting) Text("You asked for control: waiting for an answer.", color = Muted)
                 else Button(onClick = model::askControl) { Text("Ask for control") }
+                room.play?.let { play ->
+                    val you = room.viewers.firstOrNull { it.you }
+                    when {
+                        play.you -> {
+                            Text("Your controllers play in the stream.", color = Muted)
+                            if (you != null) Button(onClick = { model.letPlay(you, false) }) { Text("Stop playing") }
+                        }
+                        play.waiting -> Text("You asked to play: waiting for an answer.", color = Muted)
+                        play.allowed -> Button(onClick = model::askToPlay) { Text("Ask to play") }
+                        else -> Text("To play along, allow Controllers for this device on the host's page.", color = Muted)
+                    }
+                }
             } else if (room.viewers.size < 2) {
                 Text("Nobody else is watching. Others who ask show up here.", color = Muted)
             }
@@ -517,13 +539,19 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
         text = { Text(if (ask.control) "They'd use the keyboard and mouse, and you'd watch." else "They'd see this desktop, and hear it if allowed.") },
         confirmButton = { TextButton(onClick = { model.answerViewer(ask, true) }) { Text("Allow") } },
         dismissButton = { TextButton(onClick = { model.answerViewer(ask, false) }) { Text("Refuse") } })
+    val player = room?.askingToPlay?.firstOrNull()
+    if (player != null && ask == null && !viewers) AlertDialog(onDismissRequest = {},
+        title = { Text("${player.name} asks to play") },
+        text = { Text("Their controllers would play in this game beside yours. They'd get no keyboard or mouse.") },
+        confirmButton = { TextButton(onClick = { model.letPlay(player, true) }) { Text("Allow") } },
+        dismissButton = { TextButton(onClick = { model.letPlay(player, false) }) { Text("Refuse") } })
     HorizontalDivider(color = Rule)
     Surface(color = Chrome) {
         Column {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text(if (model.controlling) "Controlling" else "View only",
+                Text(if (model.controlling) "Controlling" else if (model.playsAlong) "Playing" else "View only",
                     color = Amber, style = MaterialTheme.typography.labelLarge)
                 Text(model.hostName.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = Muted, style = MaterialTheme.typography.labelMedium)

@@ -108,7 +108,8 @@ struct ViewerRoot: View {
                 ScrollView {
                     if let room = model.room {
                         ViewersList(room: room, message: model.roomMessage, answer: { model.answer($0, allow: $1) },
-                                    give: { model.giveControl($0) }, askControl: { model.askControl() })
+                                    give: { model.giveControl($0) }, askControl: { model.askControl() },
+                                        askToPlay: { model.askToPlay() }, letPlay: { model.letPlay($0, $1) })
                             .padding(20)
                     }
                 }
@@ -315,10 +316,11 @@ struct ViewerRoot: View {
                             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(12)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     }
-                    if model.phase == .viewing, let room = model.room, room.inControl, !room.asking.isEmpty {
+                    if model.phase == .viewing, let room = model.room, room.inControl, !(room.asking.isEmpty && room.askingToPlay.isEmpty) {
                         // Someone asks the viewer in control: answer here without opening the list.
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(room.asking) { ask in ViewerAskRow(ask: ask) { model.answer($0, allow: $1) } }
+                            ForEach(room.askingToPlay) { viewer in PlayAskRow(viewer: viewer) { model.letPlay($0, $1) } }
                         }
                         .padding(12)
                         .frame(maxWidth: 460)
@@ -718,7 +720,7 @@ struct ViewerRoot: View {
             Label(model.phase == .viewing ? "Connected" : model.phase == .reconnecting ? "Reconnecting" : "Pending",
                   systemImage: model.phase == .viewing ? "checkmark.circle.fill" : "clock")
                 .accessibilityIdentifier("sessionStatus")
-            Text(model.controlArmed ? "Controlling" : "View only")
+            Text(model.controlArmed ? "Controlling" : model.playsAlong ? "Playing" : "View only")
                 .foregroundStyle(Palette.amber).accessibilityIdentifier("controlMode")
             if model.inputMode == .directTouch {
                 Image(systemName: "hand.tap").accessibilityLabel("Direct touch").accessibilityIdentifier("directTouchSelected")

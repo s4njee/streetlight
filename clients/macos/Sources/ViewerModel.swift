@@ -40,7 +40,12 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var backoffSeconds = 0
     @Published var control = false {
         didSet {
-            if !control { input.release(); focused = false; controllers.stop() }
+            if !control {
+                input.release()
+                focused = false
+                controllers.stop()
+                playAlong()
+            }
             else if let peer, phase == .viewing, access?.control != false { controllers.start(peer) }
         }
     }
@@ -488,6 +493,8 @@ final class ViewerModel: ObservableObject {
     func answer(_ ask: ViewerRoom.Ask, allow: Bool) { roomAction { try $0.answer(ask.id, allow: allow) } }
     func giveControl(_ viewer: ViewerRoom.Viewer) { roomAction { try $0.giveControl(to: viewer.id) } }
     func askControl() { roomAction { try $0.askControl() } }
+    func askToPlay() { roomAction { try $0.askToPlay() } }
+    func letPlay(_ viewer: ViewerRoom.Viewer, _ play: Bool) { roomAction { try $0.letPlay(viewer.id, play) } }
 
     private func roomAction(_ act: @escaping (CorePeer) throws -> ViewerRoom) {
         guard let peer else { return }
@@ -505,11 +512,21 @@ final class ViewerModel: ObservableObject {
     }
 
     private func noteRoom(_ now: ViewerRoom) {
-        if !now.newAsks(since: room).isEmpty { NSApp.requestUserAttention(.informationalRequest) }
+        let playAsks = Set(now.askingToPlay.map(\.id)).subtracting(room?.askingToPlay.map(\.id) ?? [])
+        if !now.newAsks(since: room).isEmpty || !playAsks.isEmpty { NSApp.requestUserAttention(.informationalRequest) }
         // Control went to another viewer: this Mac's keyboard and mouse stop.
         if room?.inControl == true && !now.inControl { control = false }
+        let played = room?.playsAlong == true
         room = now
         roomMessage = nil
+        if played && !now.playsAlong && !control { controllers.stop() }
+        playAlong()
+    }
+
+    /// While this Mac watches and may play (GAME-13), its controllers go to the host, and nothing else.
+    private func playAlong() {
+        guard phase == .viewing, !control, room?.playsAlong == true, !controllers.active, let peer else { return }
+        controllers.start(peer)
     }
 
     func selectDisplay(_ selection: RemoteDisplayTarget) {

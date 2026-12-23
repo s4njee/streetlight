@@ -277,6 +277,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     func askControl() throws -> ViewerRoom
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom
     func giveControl(to id: UInt64) throws -> ViewerRoom
+    func askToPlay() throws -> ViewerRoom
+    func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom
     /// DESK-15: save the stream on this device, and whether the host shows it.
     var supportsRecordingNotice: Bool { get }
     func startRecording(_ url: URL) throws
@@ -296,6 +298,8 @@ extension ViewerPeer {
     func askControl() throws -> ViewerRoom { throw CoreError("This viewer cannot ask for control.") }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { throw CoreError("This viewer cannot answer.") }
     func giveControl(to id: UInt64) throws -> ViewerRoom { throw CoreError("This viewer cannot give control.") }
+    func askToPlay() throws -> ViewerRoom { throw CoreError("This viewer cannot ask to play.") }
+    func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { throw CoreError("This viewer cannot say who plays.") }
     var supportsRecordingNotice: Bool { false }
     func startRecording(_ url: URL) throws { throw CoreError("This viewer cannot record.") }
     func stopRecording() -> RecordingStatus? { nil }
@@ -546,6 +550,8 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
     func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
+    func askToPlay() throws -> ViewerRoom { try room { sl_ask_to_play(handle, $0) } }
+    func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { try room { sl_let_play(handle, id, play, $0) } }
     var supportsRecordingNotice: Bool { sl_supports_recording_notice(handle) }
     func startRecording(_ url: URL) throws {
         var error: UnsafeMutablePointer<CChar>?

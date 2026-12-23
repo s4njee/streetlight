@@ -609,6 +609,27 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Playing together (GAME-13, 2026-12-22)
+
+```bash
+cargo test -p streetlight-proto players
+cargo test -p streetlight-host-core --all-features --lib play
+cargo test -p streetlight-host-core --all-features --test desktop_service a_watcher_let_in
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/co-op.sh                     # two viewers and a virtual controller each, in a hidden KWin
+```
+
+| Check | Result |
+|---|---|
+| Viewers share four controllers, keep their own numbers, and one that leaves frees its places | Pass |
+| Service: no asking without the Controllers grant, which stands without Control; a watcher asks and is let in; its key press is dropped and its controller gets through; rumble reaches it under its own number | Pass |
+| Service: control moves and the old controller plays on; stopping it, or its leaving, unplugs its controller | Pass |
+| Live, two Linux viewers: the PC's first controller shows Desk's button and stick, its second Lap's, and Lap's goes when Lap leaves | Pass |
+| Mac (`build.sh --checks`): a room with players, and one from an older host | Pass |
+| iPad simulator: `testAWatcherLetInPlaysAlong` | Pass |
+| iPad simulator: `testRichClipboardPutsEachFormAndReadsThePasteButtonsItems`, which this didn't change | Fails |
+| Android: app, test app and lint | Built, not run: a test run uninstalls the app on the attached emulator |
+
 ## Automatic mouse capture (GAME-7, 2026-12-21)
 
 ```bash

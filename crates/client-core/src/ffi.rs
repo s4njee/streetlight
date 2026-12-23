@@ -624,21 +624,24 @@ pub unsafe extern "C" fn sl_supports_viewers(c: *const Client) -> bool {
     unsafe { &*c }.supports_viewers()
 }
 
-fn room_reply(room: anyhow::Result<crate::ViewerRoom>, err: *mut *mut c_char) -> *mut c_char {
-    match room {
-        Ok(room) => out_string(serde_json::to_string(&room).expect("serializable room")),
+/// The room as JSON once `done` worked.
+fn room_reply<T>(c: &Client, done: anyhow::Result<T>, err: *mut *mut c_char) -> *mut c_char {
+    match done.and_then(|_| c.room_json().context("the host didn't say who is in the stream")) {
+        Ok(room) => out_string(room.to_string()),
         Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
     }
 }
 
 /// Asks the host to keep this viewer told who is in the stream, and returns the room as JSON:
 /// `{"viewers": [{"id", "name", "control", "you"}], "asking": [{"id", "name", "control"}],
-/// "waiting"}`. A viewer in control must call this for others to ask it to watch.
+/// "waiting"}`, and `Client::room_json`'s additions on a host where watchers may play (GAME-13).
+/// A viewer in control must call this for others to ask it to watch.
 /// # Safety
 /// `c` must remain a live client through this call; `err` null or writable pointer storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_follow_viewers(c: *const Client, err: *mut *mut c_char) -> *mut c_char {
-    room_reply(unsafe { &*c }.follow_viewers(), err)
+    let c = unsafe { &*c };
+    room_reply(c, c.follow_viewers(), err)
 }
 
 /// The room as the host last said, as JSON, or NULL before `sl_follow_viewers`.
@@ -646,10 +649,7 @@ pub unsafe extern "C" fn sl_follow_viewers(c: *const Client, err: *mut *mut c_ch
 /// `c` must remain a live client through this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_viewers_json(c: *const Client) -> *mut c_char {
-    match unsafe { &*c }.viewers() {
-        Some(room) => out_string(serde_json::to_string(&room).expect("serializable room")),
-        None => ptr::null_mut(),
-    }
+    unsafe { &*c }.room_json().map_or(ptr::null_mut(), |room| out_string(room.to_string()))
 }
 
 /// Asks the viewer in control to let this one watch, and blocks until it answers (up to a
@@ -691,7 +691,8 @@ pub unsafe extern "C" fn sl_stream_size(c: *const Client, width: *mut u32, heigh
 /// `c` must remain a live client through this call; `err` null or writable pointer storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_ask_control(c: *const Client, err: *mut *mut c_char) -> *mut c_char {
-    room_reply(unsafe { &*c }.ask_control(), err)
+    let c = unsafe { &*c };
+    room_reply(c, c.ask_control(), err)
 }
 
 /// The viewer in control allows or refuses viewer `id`'s ask. Returns the room JSON.
@@ -699,7 +700,8 @@ pub unsafe extern "C" fn sl_ask_control(c: *const Client, err: *mut *mut c_char)
 /// `c` must remain a live client through this call; `err` null or writable pointer storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_answer_viewer(c: *const Client, id: u64, allow: bool, err: *mut *mut c_char) -> *mut c_char {
-    room_reply(unsafe { &*c }.answer_viewer(id, allow), err)
+    let c = unsafe { &*c };
+    room_reply(c, c.answer_viewer(id, allow), err)
 }
 
 /// The viewer in control gives control to watcher `id`. Returns the room JSON.
@@ -707,7 +709,27 @@ pub unsafe extern "C" fn sl_answer_viewer(c: *const Client, id: u64, allow: bool
 /// `c` must remain a live client through this call; `err` null or writable pointer storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_give_control(c: *const Client, id: u64, err: *mut *mut c_char) -> *mut c_char {
-    room_reply(unsafe { &*c }.give_control(id), err)
+    let c = unsafe { &*c };
+    room_reply(c, c.give_control(id), err)
+}
+
+/// A watcher asks the viewer in control to play with its controllers (GAME-13). Returns the room JSON.
+/// # Safety
+/// `c` must remain a live client through this call; `err` null or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_ask_to_play(c: *const Client, err: *mut *mut c_char) -> *mut c_char {
+    let c = unsafe { &*c };
+    room_reply(c, c.ask_to_play(), err)
+}
+
+/// The viewer in control lets watcher `id` play, stops it or refuses its ask; a watcher may stop
+/// itself. Returns the room JSON.
+/// # Safety
+/// `c` must remain a live client through this call; `err` null or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_let_play(c: *const Client, id: u64, play: bool, err: *mut *mut c_char) -> *mut c_char {
+    let c = unsafe { &*c };
+    room_reply(c, c.let_play(id, play), err)
 }
 
 /// # Safety

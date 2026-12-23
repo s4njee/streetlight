@@ -15,7 +15,7 @@ use streetlight_proto::pair::{self, PairSide};
 use streetlight_proto::transfer;
 use streetlight_proto::video_caps::{VideoProfile, common_sdr};
 use streetlight_proto::control::VIDEO_CAPABILITIES;
-use streetlight_proto::control::{LOCK_NOTICE, MULTI_VIEWER, PcLock, ViewerRoom};
+use streetlight_proto::control::{CO_OP, LOCK_NOTICE, MULTI_VIEWER, PcLock, Players, ViewerRoom};
 use tokio::sync::{Semaphore, oneshot, watch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,6 +225,14 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn recording(&self, _owner: u64, _viewer: &str, _on: bool) {}
     /// The room as connection `owner` sees it.
     fn viewer_room(&self, _owner: u64) -> ViewerRoom { ViewerRoom::default() }
+    /// GAME-13: send connection `owner` who plays, as that changes.
+    fn follow_players(&self, _owner: u64) {}
+    /// Who plays besides the viewer in control, as connection `owner` sees it.
+    fn players(&self, _owner: u64) -> Players { Players::default() }
+    /// A watcher asks the viewer in control to play.
+    fn ask_to_play(&self, _owner: u64) -> Result<()> { bail!("this host takes controllers from one viewer") }
+    /// Connection `owner` lets watcher `id` play, or stops it.
+    fn let_play(&self, _owner: u64, _id: u64, _play: bool) -> Result<()> { bail!("this host takes controllers from one viewer") }
     /// The PC's lock as connection `owner` finds it.
     fn pc_lock(&self, _owner: u64) -> PcLock { PcLock::default() }
     /// The stream connection `owner` views, under its own keys.
@@ -321,6 +329,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut curtain = false;
     let mut input_only = false;
     let mut multi_viewer = false;
+    let mut co_op = false;
     let mut lock_notice = false;
     if desktop {
         let s = state.clone();
@@ -341,6 +350,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         input_only = capabilities.extensions.contains(&streetlight_proto::control::INPUT_ONLY);
         lock_notice = capabilities.extensions.contains(&LOCK_NOTICE);
         multi_viewer = capabilities.extensions.contains(&MULTI_VIEWER);
+        co_op = capabilities.extensions.contains(&CO_OP);
         if capabilities.extensions.contains(&VIDEO_CAPABILITIES) {
             encoder_profiles = state.hardware_video_profiles();
         }
@@ -364,6 +374,8 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut following = false;
     // The lock as this viewer was last told, once it asked to be (DESK-13)
     let mut sent_lock: Option<PcLock> = None;
+    // Who plays, likewise (GAME-13)
+    let mut sent_players: Option<Players> = None;
     let (mut sent_room, mut sent_stream): (Option<ViewerRoom>, Option<[u8; 16]>) = (None, None);
     let offer = move |p: Permissions, guest: bool, guest_chat: bool| p.supported().with_clipboard(p, clipboard && !guest)
         .with_chat(p, chat && (!guest || guest_chat)).with_files(p, files && !guest);
@@ -389,13 +401,20 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         }
         let msg = tokio::select! {
             msg = inbox.recv() => msg,
-            Ok(()) = changes.changed(), if following || sent_lock.is_some() => {
+            Ok(()) = changes.changed(), if following || sent_lock.is_some() || sent_players.is_some() => {
                 if let Some(sent) = sent_lock.as_mut() {
                     let (state, owner) = (state.clone(), id);
                     let lock = tokio::task::spawn_blocking(move || state.pc_lock(owner)).await?;
                     if *sent != lock {
                         *sent = lock;
                         net::send_msg(&mut tx, &HostMsg::Lock(lock)).await?;
+                    }
+                }
+                if let Some(sent) = sent_players.as_mut() {
+                    let players = state.players(id);
+                    if *sent != players {
+                        *sent = players.clone();
+                        net::send_msg(&mut tx, &HostMsg::Players(players)).await?;
                     }
                 }
                 if !following { continue; }
@@ -617,6 +636,24 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 let lock = tokio::task::spawn_blocking(move || state.pc_lock(owner)).await?;
                 sent_lock = Some(lock);
                 HostMsg::Lock(lock)
+            }
+            ClientMsg::FollowPlayers | ClientMsg::AskToPlay | ClientMsg::LetPlay { .. } if !co_op =>
+                HostMsg::Error("this host takes controllers from one viewer".into()),
+            ClientMsg::FollowPlayers | ClientMsg::AskToPlay | ClientMsg::LetPlay { .. } => {
+                let s = state.clone();
+                let done = tokio::task::spawn_blocking(move || match msg {
+                    ClientMsg::AskToPlay => s.ask_to_play(id),
+                    ClientMsg::LetPlay { id: player, play } => s.let_play(id, player, play),
+                    _ => { s.follow_players(id); Ok(()) }
+                }).await?;
+                match done {
+                    Ok(()) => {
+                        let players = state.players(id);
+                        sent_players = Some(players.clone());
+                        HostMsg::Players(players)
+                    }
+                    Err(error) => HostMsg::Error(format!("{error:#}")),
+                }
             }
             ClientMsg::FollowViewers => {
                 following = true;

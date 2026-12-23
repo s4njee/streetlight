@@ -256,6 +256,8 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     func followViewers() throws -> ViewerRoom { try room { sl_follow_viewers(handle, $0) } }
     func askControl() throws -> ViewerRoom { try room { sl_ask_control(handle, $0) } }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try room { sl_answer_viewer(handle, id, allow, $0) } }
+    func askToPlay() throws -> ViewerRoom { try room { sl_ask_to_play(handle, $0) } }
+    func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { try room { sl_let_play(handle, id, play, $0) } }
     func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
     /// What to tell the person here while the PC is locked (DESK-13)
     var lockMessage: String? { Self.take(sl_lock_message(handle)) }

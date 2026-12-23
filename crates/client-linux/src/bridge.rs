@@ -32,7 +32,7 @@ struct Ui {
     /// The stream was started without input
     view_only: bool,
     /// The room as the page last heard it, and the asks it was shown (DESK-6)
-    room: Option<core::ViewerRoom>,
+    room: Option<(core::ViewerRoom, core::Players)>,
     control: bool,
     /// The other monitors' windows, for a stream of this computer's monitors (DESK-7)
     spread: Option<crate::monitors::Spread>,
@@ -144,20 +144,22 @@ fn follow_room() {
             u.view.set_input_enabled(on);
             if let Some(spread) = &u.spread { spread.set_input_enabled(on); }
         }
-        let room = client.viewers()?;
+        let room = (client.viewers()?, client.players().unwrap_or_default());
         if u.room.as_ref() == Some(&room) { return None; }
-        let seen = u.room.as_ref().map(|old| old.asking.iter().map(|a| a.id).collect::<Vec<_>>()).unwrap_or_default();
-        let asked = room.in_control() && room.asking.iter().any(|a| !seen.contains(&a.id));
-        u.room = Some(room.clone());
-        Some((room, asked, client))
+        let asks = |(room, players): &(core::ViewerRoom, core::Players)|
+            room.asking.iter().map(|a| a.id).chain(players.asking.iter().copied()).collect::<Vec<_>>();
+        let seen = u.room.as_ref().map(asks).unwrap_or_default();
+        let asked = room.0.in_control() && asks(&room).iter().any(|id| !seen.contains(id));
+        u.room = Some(room);
+        Some((asked, client))
     });
-    let Some((room, asked, client)) = changed else { return };
+    let Some((asked, client)) = changed else { return };
     if asked && !UI.with(|u| u.borrow().as_ref().is_some_and(|u| u.webview.is_visible())) { open_panel(); }
-    event("viewers", room_json(&room, &client));
+    event("viewers", room_json(&client));
 }
 
-fn room_json(room: &core::ViewerRoom, client: &Client) -> Value {
-    json!({ "room": room, "permissions": client.permissions() })
+fn room_json(client: &Client) -> Value {
+    json!({ "room": client.room_json(), "permissions": client.permissions() })
 }
 
 /// Release transport runtimes before Rust destroys the main thread's Tokio TLS.
@@ -232,7 +234,7 @@ fn panel_features(client: &Client) -> Value {
         "files_receive": client.supports_file_transfer() && p.is_some_and(|p| p.file_send),
         "file": crate::files::status(),
         // Who else watches, and who asks (DESK-6)
-        "viewers": client.viewers().map(|room| room_json(&room, client)),
+        "viewers": client.viewers().map(|_| room_json(client)),
         // Saving the stream, and whether the host is told (DESK-15)
         "recording": client.recording().is_some(),
         "recording_notice": client.supports_recording_notice(),
@@ -376,17 +378,19 @@ fn handle(msg: Value) {
         },
         // Ask the viewer in control to let this one watch (DESK-6).
         "watch" => start_stream(id, None, None, true, true),
-        "askControl" | "answerViewer" | "giveControl" => {
+        "askControl" | "answerViewer" | "giveControl" | "askToPlay" | "letPlay" => {
             let Some(client) = client() else { return resolve(id, Err("not connected".into())) };
             let viewer = args["id"].as_u64().unwrap_or(0);
             let allow = args["allow"].as_bool().unwrap_or(false);
             background(id, move || {
-                let room = match cmd.as_str() {
-                    "askControl" => client.ask_control(),
-                    "answerViewer" => client.answer_viewer(viewer, allow),
-                    _ => client.give_control(viewer),
-                };
-                room.map(|room| room_json(&room, &client)).map_err(err)
+                match cmd.as_str() {
+                    "askControl" => client.ask_control().map(drop),
+                    "answerViewer" => client.answer_viewer(viewer, allow).map(drop),
+                    "askToPlay" => client.ask_to_play().map(drop),
+                    "letPlay" => client.let_play(viewer, allow).map(drop),
+                    _ => client.give_control(viewer).map(drop),
+                }.map_err(err)?;
+                Ok(room_json(&client))
             });
         }
         // Start or stop saving the stream (DESK-15)
@@ -540,7 +544,8 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
     }
     client.set_privacy_screen(settings.privacy.mode());
     view.set_follow_size(spread.is_none() && !watch && app.is_none() && settings.follows_window(&overrides));
-    client.set_local_input_enabled(!view_only && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
+    // A watcher's controllers go through when it's let in to play; the core lets nothing else.
+    client.set_local_input_enabled((!view_only || watch) && crate::INPUT_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
     let mailbox = FrameMailbox::new();
     let views: crate::monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));
     let (v, mb) = (views.clone(), mailbox.clone());

@@ -42,7 +42,7 @@ use streetlight_proto::control::{ClipboardReply, ClipboardRequest, MAX_CLIPBOARD
     RICH_CLIPBOARD_TAG};
 use streetlight_proto::control::{CHAT_TAG, ChatRequest, MAX_CHAT_PAGE, MAX_CHAT_REPLY, valid_chat_text};
 use streetlight_proto::control::{self, ClientMsg, Feedback, HostMsg, MEDIA_PORT};
-pub use streetlight_proto::control::{CurtainMode, PcLock, RoomViewer, ViewerAsk, ViewerRoom};
+pub use streetlight_proto::control::{CurtainMode, PcLock, Players, RoomViewer, ViewerAsk, ViewerRoom};
 pub use streetlight_proto::display_layout::{DisplayLayout, Tile, VirtualMonitor};
 use streetlight_proto::crypto::MediaCipher;
 use streetlight_proto::fec::{Assembled, Reassembler};
@@ -250,6 +250,8 @@ enum Cmd {
     Watch { request: StreamRequest, full_chroma: bool, reply: oneshot::Sender<Result<StreamInfo>> },
     /// A message the host answers with the room (DESK-6).
     Room { msg: ClientMsg, reply: oneshot::Sender<Result<ViewerRoom>> },
+    /// A message the host answers with who plays (GAME-13).
+    Players { msg: ClientMsg, reply: oneshot::Sender<Result<Players>> },
     Stop { reply: std::sync::mpsc::Sender<Result<()>> },
     RequestIdr,
     SetBitrate(u32),
@@ -294,6 +296,8 @@ struct Shared {
     probes: AtomicU32,
     /// The viewers of the stream, as the host last told it (DESK-6)
     room: Mutex<Option<ViewerRoom>>,
+    /// Who plays besides the viewer in control, once following (GAME-13)
+    players: Mutex<Option<Players>>,
     /// The PC's lock, as the host last told it (DESK-13)
     lock: Mutex<control::PcLock>,
     /// Saving the stream as it arrives (DESK-15)
@@ -311,6 +315,13 @@ struct RumbleSlot {
 impl Shared {
     fn active_session(&self) -> bool {
         self.streaming.load(Ordering::Acquire) || self.input_only.load(Ordering::Acquire)
+    }
+
+    /// Whether the host takes such an event from this viewer: all kinds when in control, only a
+    /// controller's when it watches and plays.
+    fn may_send(&self, event: &InputEvent) -> bool {
+        self.active_session() && (self.permissions.lock().unwrap().is_none_or(|p| p.view && p.control)
+            || (event.is_gamepad() && self.players.lock().unwrap().as_ref().is_some_and(|p| p.you)))
     }
 }
 
@@ -504,6 +515,7 @@ impl Client {
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
+            players: Mutex::new(None),
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
@@ -971,11 +983,47 @@ impl Client {
     /// control must do this for others to be able to ask it to watch.
     pub fn follow_viewers(&self) -> Result<ViewerRoom> {
         anyhow::ensure!(self.supports_viewers(), "this host takes one viewer at a time");
+        if self.supports_co_op() { self.call(|reply| Cmd::Players { msg: ClientMsg::FollowPlayers, reply })?; }
         self.call(|reply| Cmd::Room { msg: ClientMsg::FollowViewers, reply })
     }
 
     /// The viewers of the stream, as the host last said, once following.
     pub fn viewers(&self) -> Option<ViewerRoom> { self.shared.room.lock().unwrap().clone() }
+
+    /// Whether the viewer in control can let watchers play with their own controllers (GAME-13).
+    pub fn supports_co_op(&self) -> bool {
+        self.supports_viewers() && self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::CO_OP))
+    }
+
+    /// Who plays besides the viewer in control, as the host last said, once following.
+    pub fn players(&self) -> Option<Players> { self.shared.players.lock().unwrap().clone() }
+
+    /// The room with who plays in it, as the viewers' interfaces take it: each viewer also has
+    /// `playing` and `asks_to_play`, and the room says whether this one plays, waits, and may ask.
+    pub fn room_json(&self) -> Option<serde_json::Value> {
+        let mut room = serde_json::to_value(self.viewers()?).ok()?;
+        let Some(players) = self.players().filter(|_| self.supports_co_op()) else { return Some(room) };
+        for viewer in room["viewers"].as_array_mut()? {
+            let id = viewer["id"].as_u64()?;
+            viewer["playing"] = players.playing.contains(&id).into();
+            viewer["asks_to_play"] = players.asking.contains(&id).into();
+        }
+        room["play"] = serde_json::json!({ "you": players.you, "waiting": players.waiting, "allowed": players.allowed });
+        Some(room)
+    }
+
+    /// A watcher asks the viewer in control to play with this viewer's controllers.
+    pub fn ask_to_play(&self) -> Result<Players> {
+        anyhow::ensure!(self.supports_co_op(), "this host takes controllers from one viewer");
+        self.call(|reply| Cmd::Players { msg: ClientMsg::AskToPlay, reply })
+    }
+
+    /// The viewer in control lets watcher `id` play, or stops it or refuses its ask. A watcher
+    /// may stop itself.
+    pub fn let_play(&self, id: u64, play: bool) -> Result<Players> {
+        anyhow::ensure!(self.supports_co_op(), "this host takes controllers from one viewer");
+        self.call(|reply| Cmd::Players { msg: ClientMsg::LetPlay { id, play }, reply })
+    }
 
     /// The size of the stream being received, which changes without a call when the stream this
     /// viewer watches goes on at another size.
@@ -994,6 +1042,7 @@ impl Client {
         *self.shared.stopped.lock().unwrap() = None;
         self.shared.host_stopped.store(false, Ordering::Release);
         self.shared.scoped_input.store(true, Ordering::Relaxed);
+        if self.supports_co_op() { self.call(|reply| Cmd::Players { msg: ClientMsg::FollowPlayers, reply })?; }
         let info = self.call(|reply| Cmd::Watch { request, full_chroma, reply })?;
         self.start_media(&info, sink)?;
         Ok(info)
@@ -1117,8 +1166,7 @@ impl Client {
 
     pub fn send_input(&self, ev: InputEvent) {
         let stamp = input_worker::Stamp::current(&self.shared);
-        if !self.shared.active_session() || !self.shared.local_input.load(Ordering::Acquire)
-            || self.permissions().is_some_and(|p| !p.view || !p.control)
+        if !self.shared.local_input.load(Ordering::Acquire) || !self.shared.may_send(&ev)
             || matches!(ev, InputEvent::Scoped { .. }) { return; }
         if matches!(ev, InputEvent::Pen(_)) && !self.supports_pen() { return; }
         if let InputEvent::Text(text) = ev {
@@ -1157,10 +1205,11 @@ impl Client {
         }
     }
 
-    /// Apple viewers use explicit grants only; legacy sessions remain view-only.
+    /// Apple viewers use explicit grants only; legacy sessions remain view-only. A watcher that
+    /// plays arms its controllers, the only input the core then lets through.
     pub fn arm_viewer_input(&self) -> bool {
         if self.shared.active_session()
-            && self.permissions().is_some_and(|p| p.view && p.control) {
+            && (self.permissions().is_some_and(|p| p.view && p.control) || self.players().is_some_and(|p| p.you)) {
             self.set_local_input_enabled(true);
             true
         } else {
@@ -1437,6 +1486,7 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
         }
         HostMsg::SessionAccess(access) => *shared.permissions.lock().unwrap() = Some(access.supported()),
         HostMsg::Viewers(room) => *shared.room.lock().unwrap() = Some(room),
+        HostMsg::Players(players) => *shared.players.lock().unwrap() = Some(players),
         HostMsg::Lock(lock) => *shared.lock.lock().unwrap() = lock,
         HostMsg::Error(e) => tracing::warn!("host error: {e}"),
         other => tracing::debug!("unsolicited {other:?}"),
@@ -1446,7 +1496,7 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
 /// The reply a command waits for. The host may push the room, or a watcher's stream going on or
 /// stopping (DESK-6), before it: those are handled as between commands.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Expect { Other, Room, Started, Stopped }
+enum Expect { Other, Room, Players, Started, Stopped }
 
 /// Read a command reply, processing interleaved latency, grant and room updates.
 async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expect: Expect) -> Result<HostMsg> {
@@ -1454,6 +1504,7 @@ async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expec
         match rx.recv().await.context("connection closed")? {
             m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_) | HostMsg::Lock(_)) => unsolicited(m, shared),
             m @ HostMsg::Viewers(_) if expect != Expect::Room => unsolicited(m, shared),
+            m @ HostMsg::Players(_) if expect != Expect::Players => unsolicited(m, shared),
             // Stopping anyway
             HostMsg::StreamStarted(_) if expect == Expect::Stopped => {}
             m @ HostMsg::StreamStarted(_) if expect != Expect::Started => pushed(m, shared, follow),
@@ -1651,6 +1702,20 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared
                     HostMsg::Viewers(room) => {
                         *shared.room.lock().unwrap() = Some(room.clone());
                         Ok(room)
+                    }
+                    HostMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(r);
+        }
+        Cmd::Players { msg, reply } => {
+            let r = async {
+                net::send_msg(tx, &msg).await?;
+                match next_reply(rx, shared, follow, Expect::Players).await? {
+                    HostMsg::Players(players) => {
+                        *shared.players.lock().unwrap() = Some(players.clone());
+                        Ok(players)
                     }
                     HostMsg::Error(e) => bail!("{e}"),
                     other => bail!("unexpected {other:?}"),
@@ -2064,6 +2129,7 @@ mod media_tests {
             host_stopped: AtomicBool::new(false),
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
+            players: Mutex::new(None),
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),

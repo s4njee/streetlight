@@ -65,6 +65,11 @@ pub fn valid_typed_text(text: &str) -> bool {
 }
 /// The host takes a pen as a drawing tablet (DESK-12): `InputEvent::Pen`.
 pub const PEN_INPUT: u16 = 27;
+/// Watchers may play (GAME-13): the viewer in control lets one use its controllers, and nothing
+/// else, beside its own. A viewer gets `HostMsg::Players` only after `ClientMsg::FollowPlayers`.
+pub const CO_OP: u16 = 28;
+/// The controllers one stream has, from all its viewers together.
+pub const MAX_PADS: usize = 4;
 /// The most viewers watching one stream besides the one in control.
 pub const MAX_WATCHERS: usize = 3;
 // The first two bytes cannot be a ClipboardRequest (epoch zero followed
@@ -286,6 +291,14 @@ pub enum ClientMsg {
     Recording(bool),
     /// `LOCK_NOTICE`: send this viewer `HostMsg::Lock` as the PC locks and unlocks. Answered with one.
     FollowLock,
+    /// `CO_OP`: send this viewer `HostMsg::Players` as that changes. Answered with one.
+    FollowPlayers,
+    /// `CO_OP`: a watcher asks the viewer in control to play with its controllers. Answered with
+    /// `HostMsg::Players`.
+    AskToPlay,
+    /// `CO_OP`: let watcher `id` play, or stop it, from the viewer in control; it also refuses an
+    /// ask. A watcher may stop itself. Answered with `HostMsg::Players`.
+    LetPlay { id: u64, play: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +328,8 @@ pub enum HostMsg {
     Viewers(ViewerRoom),
     /// `LOCK_NOTICE`
     Lock(PcLock),
+    /// `CO_OP`: which of the stream's viewers play, and who asks to.
+    Players(Players),
 }
 
 /// The PC's lock, as one viewer finds it (DESK-13).
@@ -365,6 +380,21 @@ pub struct ViewerAsk {
     pub name: String,
     /// It asks for control; otherwise to watch
     pub control: bool,
+}
+
+/// Who plays with controllers besides the viewer in control (GAME-13), as one viewer sees it. The
+/// ids are those of the `ViewerRoom`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Players {
+    pub playing: Vec<u64>,
+    /// Only for the viewer in control
+    pub asking: Vec<u64>,
+    /// This viewer's controllers reach the PC whether or not it's in control
+    pub you: bool,
+    /// This viewer has asked to play and waits for an answer
+    pub waiting: bool,
+    /// The host lets this device use controllers
+    pub allowed: bool,
 }
 
 /// The viewers of the stream, as one of them sees it.
@@ -864,6 +894,17 @@ impl InputEvent {
         }
     }
 
+    /// The same event for controller `to`.
+    pub fn for_pad(mut self, to: u8) -> Self {
+        match &mut self {
+            Self::Gamepad(GamepadState { id, .. }) | Self::GamepadDisconnected { id }
+            | Self::PadState { state: GamepadState { id, .. }, .. } | Self::PadMotion(PadMotion { id, .. })
+            | Self::PadTouchpad { id, .. } | Self::PadBattery { id, .. } => *id = to,
+            _ => {}
+        }
+        self
+    }
+
     pub fn for_epoch(self, expected: Option<u64>) -> Option<Self> {
         match (self, expected) {
             (Self::Scoped { epoch, body }, Some(expected)) if epoch == expected && body.len() <= 64 => {
@@ -992,6 +1033,18 @@ mod desktop_tests {
         assert_eq!(encode(&ClientMsg::Recording(true))[4], 29);
         let Ok(ClientMsg::Recording(on)) = decode::<ClientMsg>(&encode(&ClientMsg::Recording(false))[4..]) else { panic!("not a notice") };
         assert!(!on);
+    }
+
+    /// GAME-13's messages come after every older one.
+    #[test]
+    fn players_come_last_and_round_trip() {
+        assert_eq!(encode(&ClientMsg::FollowPlayers)[4], 31);
+        assert_eq!(encode(&ClientMsg::LetPlay { id: 2, play: true })[4], 33);
+        let players = Players { playing: vec![4], asking: vec![7], you: false, waiting: false, allowed: true };
+        let encoded = encode(&HostMsg::Players(players.clone()));
+        assert_eq!(encoded[4], 21);
+        let Ok(HostMsg::Players(back)) = decode::<HostMsg>(&encoded[4..]) else { panic!("not players") };
+        assert_eq!(back, players);
     }
 
     #[test]

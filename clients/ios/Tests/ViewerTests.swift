@@ -370,6 +370,8 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     func askControl() throws -> ViewerRoom { try roomCall("ask") }
     func answer(_ id: UInt64, allow: Bool) throws -> ViewerRoom { try roomCall("answer \(id) \(allow)") }
     func giveControl(to id: UInt64) throws -> ViewerRoom { try roomCall("give \(id)") }
+    func askToPlay() throws -> ViewerRoom { try roomCall("play") }
+    func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { try roomCall("play \(id) \(play)") }
 
     func start(_ media: ViewerMedia, target: RemoteDisplayTarget?, quality: ViewerQuality) throws -> ViewerFormat {
         if lock.withLock({ busyHost }) { throw CoreError("host busy") }
@@ -892,6 +894,38 @@ final class ViewerSessionTests: XCTestCase {
         let answered = await until { controller.roomRequests.contains("answer 5 false") }
         XCTAssertTrue(answered)
         owner.disconnect()
+    }
+
+    /// GAME-13: a watcher let in to play sends its controllers without taking control, and stops
+    /// when the viewer in control says so.
+    func testAWatcherLetInPlaysAlong() async {
+        let peer = FakePeer(paused: false)
+        let room = { (you: Bool) in Self.room(#"{"viewers":[{"id":1,"name":"Desk","control":true,"you":false,"playing":false,"asks_to_play":false},{"id":2,"name":"iPad","control":false,"you":true,"playing":\#(you),"asks_to_play":false}],"asking":[],"waiting":false,"play":{"you":\#(you),"waiting":false,"allowed":true}}"#) }
+        peer.setRoom(room(false))
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true,
+                         capabilities: .init(extensions: [24, 28], gamepad: true, codecs: ["H264"])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}))
+        model.setForeground(true)
+        model.connect(address: "desktop.local")
+        let watching = await until { model.phase == .viewing && model.room != nil }
+        XCTAssertTrue(watching)
+        XCTAssertFalse(model.playsAlong)
+        model.askToPlay()
+        let asked = await until { peer.roomRequests.contains("play") }
+        XCTAssertTrue(asked)
+        peer.setRoom(room(true))
+        let playing = await until { model.playsAlong }
+        XCTAssertTrue(playing)
+        XCTAssertFalse(model.controlArmed)
+        model.setForeground(false)
+        XCTAssertFalse(model.playsAlong)
+        model.setForeground(true)
+        XCTAssertTrue(model.playsAlong)
+        peer.setRoom(room(false))
+        let stopped = await until { !model.playsAlong }
+        XCTAssertTrue(stopped)
+        model.disconnect()
     }
 
     /// A Sharp text stream that shows no picture falls back to H.264 once, on the same peer.

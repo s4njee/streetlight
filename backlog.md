@@ -175,8 +175,13 @@ when last tested and gamescope's stream is 8-bit. Recheck on each KWin release.
 **GAME-12 · Per-game profiles (S).** Remember resolution, frame rate, bitrate, codec and
 controller layout for each game.
 
-**GAME-13 · Couch co-op over the network (L).** Several viewers in one game, each with their
-own controller and no keyboard or mouse access. Depends on DESK-6.
+**GAME-13 · Couch co-op over the network (L). Built 2026-12-22; tested live with virtual
+controllers.** Several viewers in one game, each with their own controller and no keyboard or mouse
+access.
+*Built:* a watcher asks to play, or the viewer in control picks **Let play** (extension 28,
+`CO_OP`). Its controllers then reach the PC beside the others', four in all, and rumble goes back
+to the right viewer. The Controllers grant no longer needs Control. All viewers and the browser
+have it. *Left:* a real game with two people.
 
 ---
 

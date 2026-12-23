@@ -59,6 +59,12 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   touchpad click, the microphone button and four back paddles. The host sends back `GamepadLight` datagrams with the
   light bar colour and player lights a game set, again every second. Rumble works as for any controller. All of
   these need the controller grant.
+- **Playing together.** When the host lists extension 28, `CO_OP`, a viewer may send `FollowPlayers`. The host then
+  sends it `Players` as that changes: which watchers play, who asks to, and whether this device may use controllers.
+  A watcher sends `AskToPlay`, and the viewer in control answers with `LetPlay { id, play }`, which also stops one that
+  plays. The host takes controller events, and no others, from a watcher that plays. A stream has four controllers in
+  all. The host maps each viewer's own numbers to those, and sends rumble and lights to the viewer that has the
+  controller, under that viewer's number.
 - **App pictures.** When the host lists extension 20, `APP_ARTWORK`, a viewer may send `AppArtwork(id)` for an
   entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
   already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only

@@ -1605,6 +1605,109 @@ fn a_viewer_that_records_is_shown_on_the_host_until_it_stops_or_leaves() {
     assert!(service.status().recording.is_empty());
 }
 
+/// GAME-13: a watcher let in to play sends its controllers and nothing else; both viewers' share the
+/// PC's four, rumble finds the right one, and a controller is unplugged when its viewer stops.
+#[test]
+fn a_watcher_let_in_plays_with_its_own_controller_and_nothing_else() {
+    use streetlight_proto::control::GamepadState;
+    let fake = Arc::new(Fake::default());
+    fake.gamepads.store(true, Ordering::Relaxed);
+    let other = tempfile::tempdir().unwrap();
+    let second = streetlight_proto::pair::fingerprint_hex(
+        &streetlight_proto::net::Identity::load_or_create(other.path(), "client").unwrap().fingerprint());
+    let (service, _host, viewer, first) = paired(&fake, |config| {
+        std::fs::write(config.data_dir.join("clients.json"), serde_json::to_vec(&[device(&second, true)]).unwrap()).unwrap();
+    });
+    for entry in std::fs::read_dir(viewer.path()).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with("client.") {
+            std::fs::copy(entry.path(), other.path().join(entry.file_name())).unwrap();
+        }
+    }
+    service.set_device_policy_with_gamepad(&first, Permissions::basic(true, true, false), true).unwrap();
+    service.set_device_policy_with_gamepad(&second, Permissions::basic(true, false, false), false).unwrap();
+    let watching = || {
+        let (a, b) = (connect(service.port(), viewer.path()), connect(service.port(), other.path()));
+        assert!(a.supports_co_op());
+        a.start(small_request(), Count(Default::default())).unwrap();
+        a.follow_viewers().unwrap();
+        std::thread::scope(|scope| {
+            let watching = scope.spawn(|| b.watch(small_request(), false, Count(Default::default())));
+            wait("the ask", || a.viewers().is_some_and(|room| room.asking.len() == 1));
+            a.answer_viewer(a.viewers().unwrap().asking[0].id, true).unwrap();
+            watching.join().unwrap().unwrap();
+        });
+        wait("the room with two", || a.viewers().is_some_and(|room| room.viewers.len() == 2) && b.viewers().is_some());
+        (a, b)
+    };
+    // Without the grant it can't even ask.
+    let (a, b) = watching();
+    assert!(!b.players().unwrap().allowed);
+    assert!(format!("{:#}", b.ask_to_play().unwrap_err()).contains("may not use controllers"));
+    let id = a.viewers().unwrap().viewers[1].id;
+    assert!(format!("{:#}", a.let_play(id, true).unwrap_err()).contains("may not use controllers"));
+    b.disconnect(); a.stop(); a.disconnect();
+    drop((a, b));
+    wait("the stream's end", || !fake.stopped.lock().unwrap().is_empty());
+
+    // The grant stands without Control.
+    service.set_device_policy_with_gamepad(&second, Permissions::basic(true, false, false), true).unwrap();
+    assert!(service.status().devices.iter().any(|d| d.fingerprint == second && d.gamepad && !d.permissions.control));
+    let (a, b) = watching();
+    let epoch = fake.started.lock().unwrap().last().unwrap().0;
+    let room = a.viewers().unwrap();
+    let (id_a, id_b) = (room.viewers[0].id, room.viewers[1].id);
+    let pad = |id: u8, buttons: u32| InputEvent::Gamepad(GamepadState { id, buttons, ..Default::default() });
+    let pads = || fake.input.lock().unwrap().iter().filter_map(|(_, e)| match e {
+        InputEvent::Gamepad(state) => Some((state.id, state.buttons)),
+        InputEvent::GamepadDisconnected { id } => Some((*id, u32::MAX)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    fake.input.lock().unwrap().clear();
+    b.send_input(pad(0, 1));
+    a.send_input(pad(0, 2));
+    wait("the first's pad", || pads() == [(0, 2)]);
+
+    assert!(b.ask_to_play().unwrap().waiting);
+    wait("the ask to play", || a.players().is_some_and(|p| p.asking == [id_b]));
+    assert!(a.room_json().unwrap()["viewers"][1]["asks_to_play"].as_bool().unwrap());
+    assert!(format!("{:#}", b.let_play(id_b, true).unwrap_err()).contains("only the viewer in control"));
+    assert_eq!(a.let_play(id_b, true).unwrap().playing, [id_b]);
+    wait("its yes", || b.players().is_some_and(|p| p.you && !p.waiting));
+    b.send_input(InputEvent::Key { code: 30, down: true });
+    b.send_input(pad(0, 4));
+    wait("both pads", || pads() == [(0, 2), (1, 4)]);
+    assert!(!fake.input.lock().unwrap().iter().any(|(_, e)| matches!(e, InputEvent::Key { .. })), "no keyboard");
+
+    // The PC's second controller is the second viewer's first.
+    assert!(service.gamepad_rumble(epoch, 1, 500, 0, 400));
+    let mut felt = Vec::new();
+    wait("rumble", || { felt.extend(b.take_gamepad_rumble()); !felt.is_empty() });
+    assert_eq!(felt[0].id, 0);
+    assert!(a.take_gamepad_rumble().is_empty());
+
+    // Control moves; the first plays on with its controller, now only that.
+    a.give_control(id_b).unwrap();
+    wait("the first playing on", || a.players().is_some_and(|p| p.you));
+    wait("its lost control", || a.permissions().is_some_and(|p| !p.control));
+    a.send_input(InputEvent::Key { code: 31, down: true });
+    a.send_input(pad(0, 8));
+    b.send_input(pad(0, 16));
+    wait("both still", || pads().len() == 4);
+    assert!(pads().contains(&(0, 8)) && pads().contains(&(1, 16)));
+    assert!(!fake.input.lock().unwrap().iter().any(|(_, e)| matches!(e, InputEvent::Key { .. })));
+
+    // Stopped by the viewer in control, its controller is unplugged.
+    assert!(b.let_play(id_a, false).unwrap().playing.is_empty());
+    wait("the first's pad gone", || pads().last() == Some(&(0, u32::MAX)));
+    wait("its no", || a.players().is_some_and(|p| !p.you));
+    // The one that leaves takes its own.
+    b.disconnect();
+    drop(b);
+    wait("the second's pad gone", || pads().last() == Some(&(1, u32::MAX)));
+    a.stop();
+}
+
 /// DESK-6: a second viewer asks to watch, the viewer in control allows it, both get the one
 /// stream under their own keys, a resize carries the watcher along, control moves when asked and
 /// given, and when the viewer in control leaves the stream goes on for the other.
