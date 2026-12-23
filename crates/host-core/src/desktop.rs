@@ -33,6 +33,8 @@ use streetlight_proto::transfer::{self, Direction as FileDirection, Failure as F
 mod lock;
 #[path = "desktop_play.rs"]
 mod play;
+#[path = "desktop_microphone.rs"]
+mod microphone;
 pub use lock::{LockKey, types_character};
 
 #[cfg(feature = "desktop-ffi")]
@@ -112,6 +114,13 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn shows_recording(&self) -> bool { false }
     /// Viewer `viewer` started or stopped saving the stream: say so on the host's desktop.
     fn recording(&self, _viewer: &str, _on: bool) {}
+    /// Whether this computer can have a microphone that plays a viewer's (GAME-10).
+    fn supports_microphone(&self) -> bool { false }
+    /// Makes that microphone, for `viewer`, and shows the host's user that it's on.
+    fn start_microphone(&self, _viewer: &str) -> Result<(), String> { Err("this host has no microphone for viewers".into()) }
+    /// Its next sound: mono, 48 kHz. Returns at once.
+    fn microphone(&self, _pcm: &[f32]) {}
+    fn stop_microphone(&self, _viewer: &str) {}
     fn supports_input_only(&self) -> bool { false }
     fn start_input_only(&self, _epoch: u64, _fingerprint: &str) -> Result<(), String> { Err("input-only sessions are not supported".into()) }
     fn input_only(&self, _epoch: u64, _event: InputEvent) {}
@@ -358,6 +367,8 @@ pub struct Status {
     pub watchers: Vec<String>,
     /// Viewers saving the stream (DESK-15)
     pub recording: Vec<String>,
+    /// The viewer whose microphone is on (GAME-10)
+    pub microphone: Option<String>,
     /// The streaming viewer's certificate fingerprint, as hex.
     pub client_fingerprint: Option<String>,
     pub format: Option<StreamFormat>,
@@ -494,6 +505,8 @@ struct State {
     followers: Mutex<BTreeSet<u64>>,
     /// Connections saving the stream, and their viewers' names (DESK-15)
     recording: Mutex<BTreeMap<u64, String>>,
+    /// The viewer's microphone that is on. Take it before the session's lock.
+    microphone: Mutex<Option<microphone::Microphone>>,
     /// A dropped viewer's file transfers, kept for its next stream (DESK-4).
     kept_files: Arc<Mutex<Option<KeptFiles>>>,
     lifecycle: Mutex<()>,
@@ -551,6 +564,7 @@ impl State {
             }
             next[index].permissions = effective;
             next[index].unlock &= effective.view && effective.control;
+            next[index].microphone &= effective.view;
             next[index].gamepad = gamepad;
             next[index].apps = apps;
             next[index].wake = wake;
@@ -663,6 +677,7 @@ impl State {
                 self.platform.stop_input_only(s.epoch);
             }
             if s.ready { self.platform.session_ended(s.epoch, reason); }
+            self.settle_microphone();
             self.pairing.notify();
         }
     }
@@ -748,6 +763,7 @@ impl Host for State {
         if self.platform.supports_text() { extensions.push(streetlight_proto::control::TEXT_INPUT); }
         if self.platform.supports_pen() { extensions.push(streetlight_proto::control::PEN_INPUT); }
         if self.platform.supports_unlock() { extensions.push(streetlight_proto::control::LOCK_NOTICE); }
+        if self.platform.supports_microphone() { extensions.push(streetlight_proto::control::MICROPHONE); }
         if self.platform.shows_recording() { extensions.push(streetlight_proto::control::RECORDING_NOTICE); }
         DesktopCapabilities { codecs: self.codecs().iter().copied().filter(|c| *c != Codec::H264444).collect(), mirror: true, virtual_display,
             keyboard_mouse: true, touch: self.platform.supports_touch(), gamepad: self.platform.accepts_gamepads(), audio: self.config.audio, extensions }
@@ -1087,6 +1103,10 @@ impl Host for State {
     fn ask_to_play(&self, owner: u64) -> Result<()> { self.ask_to_play_with(owner) }
     fn let_play(&self, owner: u64, id: u64, play: bool) -> Result<()> { self.set_playing(owner, id, play) }
 
+    fn set_microphone(&self, owner: u64, on: bool) -> Result<bool> { State::set_microphone(self, owner, on) }
+    fn has_microphone(&self, owner: u64) -> bool { State::has_microphone(self, owner) }
+    fn microphone(&self, owner: u64, number: u32, opus: &[u8]) { self.play_microphone(owner, number, opus); }
+
     fn pc_lock(&self, owner: u64) -> streetlight_proto::control::PcLock { self.lock_as_seen_by(owner) }
 
     fn viewer_stream(&self, owner: u64) -> Option<StreamInfo> {
@@ -1185,6 +1205,7 @@ impl Host for State {
             }
         }
         self.settle_pads();
+        self.settle_microphone();
         self.apply_if_locked();
         self.pairing.notify();
         Ok(())
@@ -1198,6 +1219,7 @@ impl Host for State {
             self.hand_off(s, to)?;
         }
         self.settle_pads();
+        self.settle_microphone();
         self.apply_if_locked();
         self.pairing.notify();
         Ok(())
@@ -1604,6 +1626,7 @@ impl State {
                 self.media.unwatch(owner);
                 drop(session);
                 self.settle_pads();
+                self.settle_microphone();
                 self.pairing.notify();
             }
             return true;
@@ -1621,6 +1644,7 @@ impl State {
         self.media.unwatch(owner);
         drop(session);
         self.settle_pads();
+        self.settle_microphone();
         self.pairing.notify();
         true
     }
@@ -1740,7 +1764,7 @@ impl Service {
         let state = Arc::new(State { lock: Default::default(), pad_gate: Mutex::new(()), play_followers: Mutex::default(), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
-            session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
+            session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), microphone: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
             closed: AtomicBool::new(false), paused: AtomicBool::new(false), control_enabled: AtomicBool::new(control), epoch: AtomicU64::new(0), bitrate: AtomicU32::new(0), fps: AtomicU32::new(0),
             force_idr: AtomicBool::new(false), rumble_serial: AtomicU32::new(0), feedback: Mutex::new(None), cursor: Mutex::new(None), video_frames: AtomicU64::new(0), audio_packets: AtomicU64::new(0),
         });
@@ -1797,6 +1821,7 @@ impl Service {
 
     pub fn status(&self) -> Status {
         let state = &self.state;
+        let microphone = state.microphone_viewer();
         let session = state.session.lock().unwrap();
         Status {
             port: self.port(),
@@ -1805,6 +1830,7 @@ impl Service {
             client: session.as_ref().map(|s| s.client.clone()),
             watchers: session.as_ref().map(|s| s.watchers.iter().map(|w| w.client.clone()).collect()).unwrap_or_default(),
             recording: state.recording.lock().unwrap().values().cloned().collect(),
+            microphone,
             client_fingerprint: session.as_ref().map(|s| s.fingerprint.clone()),
             format: session.as_ref().and_then(|s| s.video.as_ref()).map(|video| {
                 let mut format = video.format.clone();

@@ -427,6 +427,7 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
             "watchers": s.watchers,
             // Viewers saving the stream (DESK-15)
             "recording": s.recording,
+            "microphone": s.microphone,
             "client_fingerprint": s.client_fingerprint,
             "permissions": s.access,
             "chat_room": s.chat_room,
@@ -449,10 +450,10 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
         "pending": pending,
         "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
             "paired_at": d.paired_at, "permissions": d.permissions, "gamepad": d.gamepad, "apps": d.apps,
-            "curtain": d.curtain, "unlock": d.unlock })).collect::<Vec<_>>(),
+            "curtain": d.curtain, "unlock": d.unlock, "microphone": d.microphone })).collect::<Vec<_>>(),
         // The grants beyond `permissions` this host offers
         "grants": { "gamepad": host.kde.accepts_gamepads(), "apps": host.kde.supports_apps(),
-            "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock() },
+            "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock(), "microphone": host.kde.supports_microphone() },
         "clipboard_available": s.clipboard_available,
         "files_available": s.files_available,
         "sharing": s.sharing,
@@ -522,6 +523,8 @@ struct DevicePolicy {
     curtain: Option<bool>,
     /// "Connect while locked" (DESK-13)
     unlock: Option<bool>,
+    /// Its microphone may be this PC's (GAME-10)
+    microphone: Option<bool>,
 }
 
 async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(policy): Json<DevicePolicy>) -> StatusCode {
@@ -532,7 +535,8 @@ async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(p
         host.service.set_device_extended_grants(&fp, policy.permissions,
             policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), device.wake,
             policy.curtain.unwrap_or(device.curtain))?;
-        host.service.set_device_unlock(&fp, policy.unlock.unwrap_or(device.unlock))
+        host.service.set_device_unlock(&fp, policy.unlock.unwrap_or(device.unlock))?;
+        host.service.set_device_microphone(&fp, policy.microphone.unwrap_or(device.microphone))
     }).await;
     match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT,

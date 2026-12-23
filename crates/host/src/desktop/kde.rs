@@ -53,6 +53,8 @@ pub fn hardware_encode_profiles(render_node: &str) -> Result<Vec<VideoProfile>> 
 pub struct Kde {
     /// Viewers recording, shown on the desktop (DESK-15)
     notices: super::notice::Notices,
+    /// The PC's microphone while a viewer's is on (GAME-10)
+    microphone: Mutex<Option<crate::audio::Microphone>>,
     lock: Arc<super::lock::Watch>,
     /// Typing on the lock screen, while a viewer does
     lock_keys: Arc<Mutex<Option<LockKeys>>>,
@@ -450,6 +452,7 @@ impl Kde {
         );
         Ok(Self {
             notices: Default::default(),
+            microphone: Mutex::new(None),
             lock: super::lock::Watch::start(),
             lock_keys: Default::default(),
             lock_again: AtomicBool::new(true),
@@ -1569,6 +1572,25 @@ impl DesktopPlatform for Kde {
     fn shows_recording(&self) -> bool { true }
 
     fn recording(&self, viewer: &str, on: bool) { self.notices.recording(viewer, on); }
+
+    fn supports_microphone(&self) -> bool { true }
+
+    fn start_microphone(&self, viewer: &str) -> Result<(), String> {
+        let made = crate::audio::Microphone::start(viewer).map_err(|e| format!("the PC's microphone could not be made: {e:#}"))?;
+        *self.microphone.lock().unwrap() = Some(made);
+        self.notices.microphone(viewer, true);
+        Ok(())
+    }
+
+    fn microphone(&self, pcm: &[f32]) {
+        if let Some(microphone) = self.microphone.lock().unwrap().as_ref() { microphone.push(pcm); }
+    }
+
+    fn stop_microphone(&self, viewer: &str) {
+        let stopped = self.microphone.lock().unwrap().take();
+        drop(stopped);
+        self.notices.microphone(viewer, false);
+    }
 
     fn supports_apps(&self) -> bool {
         self.window.is_none()

@@ -1,5 +1,7 @@
 package dev.streetlight.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.annotation.SuppressLint
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -224,6 +226,11 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                         // While it records, a red mark stays over the picture (DESK-15).
                         Text(now.mark, color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                                .background(RecordRed, RoundedCornerShape(5.dp)).padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
+                    if (model.microphoneOn) {
+                        Text("Microphone on", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(10.dp)
                                 .background(RecordRed, RoundedCornerShape(5.dp)).padding(horizontal = 8.dp, vertical = 4.dp))
                     }
                     model.recordingNote?.let { note ->
@@ -562,6 +569,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
             if (model.apps.isNotEmpty()) {
                 TextButton(onClick = { model.pauseControl(); launcher = true }) { Text("Apps") }
             }
+            if (model.microphoneOn || (model.microphoneOffered && model.canControl)) MicrophoneButton(model)
             TextButton(onClick = { model.pauseControl(); model.toggleRecording() }) {
                 Text(if (model.recording == null) "Record" else "Stop ●", color = if (model.recording == null) Color.Unspecified else RecordRed)
             }
@@ -796,4 +804,19 @@ internal object DeviceFacts {
             .filter { !it.isEncoder && it.isHardwareAccelerated && !it.isAlias && it.supportedTypes.contains(mime) }
             .map { it.name }.distinct().joinToString().ifEmpty { "Not advertised" }
     }.getOrElse { "Could not query" }
+}
+
+/** Asks Android for the microphone the first time, then turns it on for the PC, or off (GAME-10). */
+@Composable
+private fun MicrophoneButton(model: ViewerModel) {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) model.toggleMicrophone() else model.microphoneRefused()
+    }
+    TextButton(onClick = {
+        val allowed = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (model.microphoneOn || allowed) model.toggleMicrophone() else ask.launch(Manifest.permission.RECORD_AUDIO)
+    }) {
+        Text(if (model.microphoneOn) "Mic off ●" else "Mic", color = if (model.microphoneOn) RecordRed else Color.Unspecified)
+    }
 }

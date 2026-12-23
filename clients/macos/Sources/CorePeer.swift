@@ -346,6 +346,15 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     static func edit(_ fingerprint: String, name: String, address: String) -> Bool { sl_edit_host(dataDirectory, fingerprint, name, address) }
     static func pin() -> String? { take(sl_random_pin()) }
 
+    /// This Mac's microphone on the PC (GAME-10). Record only while `microphone` is true.
+    var supportsMicrophone: Bool { sl_supports_microphone(handle) }
+    var microphone: Bool { sl_microphone(handle) }
+    func setMicrophone(_ on: Bool) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        guard sl_set_microphone(handle, on, &err) else { throw ViewerError(Self.take(err) ?? "The microphone could not be changed.") }
+    }
+    func pushMicrophone(_ pcm: UnsafeBufferPointer<Float>) { sl_push_microphone(handle, pcm.baseAddress, pcm.count) }
+
     /// Whether the host shows that this Mac records (DESK-15).
     var supportsRecordingNotice: Bool { sl_supports_recording_notice(handle) }
 

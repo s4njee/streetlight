@@ -523,6 +523,15 @@ sl.on("streamPanel", f => {
   }) }, recordText(f.recording));
   const recording = [h("h2", {}, "Recording"), h("div", { class: "row" }, record,
     h("span", { class: "muted" }, f.recording_notice ? "Saved in Videos. The host shows that you record." : "Saved in Videos."))];
+  // This computer's microphone on the PC (GAME-10)
+  const microphoneText = on => on ? "Turn microphone off" : "Turn microphone on";
+  const microphone = h("button", { class: "btn", onclick: () => run(microphone, async () => {
+    const r = await sl.call("microphone");
+    microphone.textContent = microphoneText(r.microphone);
+    say(r.microphone ? "Your microphone is on. The PC shows that it is." : "Your microphone is off.");
+  }) }, microphoneText(f.microphone));
+  const microphoneRow = [h("h2", {}, "Microphone"), h("div", { class: "row" }, microphone,
+    h("span", { class: "muted" }, "The PC's games and calls hear you while you're in control."))];
   $panel.replaceChildren(
     h("div", { class: "row" }, h("h2", {}, "Clipboard"), h("div", { class: "spacer" }),
       h("button", { class: "btn", onclick: closePanel }, "Close")),
@@ -530,6 +539,7 @@ sl.on("streamPanel", f => {
       : h("p", { class: "muted" }, "This device can't use the host's clipboard."),
     ...filesPanel(f, run, say),
     ...(f.recording === undefined ? [] : recording),
+    ...(typeof f.microphone === "boolean" ? microphoneRow : []),
     ...(f.chat ? chatPanel(id, say) : [h("h2", {}, "Chat"), h("p", { class: "muted" }, "Chat isn't available for this device on this host.")]),
     status);
   // Below the panel's heading and its Close button

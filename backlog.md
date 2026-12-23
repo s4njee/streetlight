@@ -167,8 +167,15 @@ stream, played back into the PC's sink downmixed (`surround_sink` in `settings.j
 5.1 or 7.1 speakers on each viewer, and a game started during a stream (one already running keeps
 the channels it opened with).
 
-**GAME-10 · Microphone to the host (M).** Voice chat in games and calls. Needs a virtual
-microphone on the host, a separate permission and a visible indicator.
+**GAME-10 · Microphone to the host (M). Built 2026-12-22; tested on a sealed PipeWire.** Voice chat
+in games and calls. Needs a virtual microphone on the host, a separate permission and a visible
+indicator.
+*Built:* the viewer in control turns its microphone on (extension 29, `MICROPHONE`), and the KDE host
+makes a PipeWire source with its sound and has it be the default input until it goes off. Each device
+needs the new **Microphone** grant, off by default. A notification at the PC, the host page and a mark
+in the viewer show that it's on. It goes off when control moves, the PC locks or the stream ends.
+*Left:* a real voice chat from each viewer; a program that already records keeps the input it has if
+it was told to use that one.
 
 **GAME-11 · HDR (L, blocked).** The encoder path exists, but KWin rejected 10-bit capture
 when last tested and gamescope's stream is 8-bit. Recheck on each KWin release.

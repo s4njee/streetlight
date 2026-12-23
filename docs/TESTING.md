@@ -609,6 +609,30 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Microphone to the host (GAME-10, 2026-12-22)
+
+```bash
+cargo test -p streetlight-proto microphone
+cargo test -p streetlight-client-core microphone
+cargo test -p streetlight-host-core --all-features microphone
+cargo test -p streetlight-host --lib audio
+cargo build --release -p streetlight-host -p streetlight-client
+scripts/microphone-desk.sh           # a hidden KWin with its own PipeWire: nothing is heard or recorded
+```
+
+| Check | Result |
+|---|---|
+| Sound of any length goes out in numbered 10 ms packets; lost ones are filled in, late ones dropped, and a long gap skipped | Pass |
+| The PC's side waits for 30 ms of sound before it plays, and never keeps more than 100 | Pass |
+| Service: no microphone without the grant, without control or while the PC is locked; it goes off when the grant goes, the PC locks and the stream ends, and the viewer hears of it | Pass |
+| Live, the Linux viewer: a program recording from the PC's default input gets the viewer's 440 Hz tone at its level (0.50), with no gap in 3 s; the PC's own input comes back after | Pass |
+| A first run lost 10 ms a few times a second: the viewer's recording buffer was shorter than PipeWire's cycle. Fixed | Pass |
+| `scripts/surround-sink.sh` again, as the default output is now given back by the same code | Pass |
+| iPad simulator: `testMicrophoneSoundBecomesMonoAt48kHz` | Pass |
+| Mac and iPad with a host | Built, not run |
+| Android: app, test app and lint | Built |
+| A real voice chat | Not run |
+
 ## Playing together (GAME-13, 2026-12-22)
 
 ```bash

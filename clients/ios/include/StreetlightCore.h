@@ -92,6 +92,11 @@ char *sl_answer_viewer(const SLClient *c, uint64_t id, bool allow, char **err);
 char *sl_give_control(const SLClient *c, uint64_t id, char **err);
 char *sl_ask_to_play(const SLClient *c, char **err);
 char *sl_let_play(const SLClient *c, uint64_t id, bool play, char **err);
+// Record only while sl_microphone is true. The sound is mono at 48 kHz.
+bool sl_supports_microphone(const SLClient *c);
+bool sl_set_microphone(const SLClient *c, bool on, char **err);
+bool sl_microphone(const SLClient *c);
+void sl_push_microphone(const SLClient *c, const float *pcm, size_t count);
 void sl_stream_size(const SLClient *c, uint32_t *width, uint32_t *height);
 void sl_request_idr(const SLClient *c);
 void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us);

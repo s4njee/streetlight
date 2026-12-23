@@ -171,6 +171,13 @@ struct ViewerWindow: View {
                 Button { model.muted.toggle() } label: {
                     Label(model.muted ? "Unmute" : "Mute", systemImage: model.muted ? "speaker.slash" : "speaker.wave.2")
                 }.buttonStyle(ChromeButton()).disabled(model.media?.audioWarning != nil)
+                if model.microphoneOffered || model.microphoneOn {
+                    Button { model.toggleMicrophone() } label: {
+                        Label(model.microphoneOn ? "Turn microphone off" : "Turn microphone on", systemImage: model.microphoneOn ? "mic.fill" : "mic.slash")
+                            .labelStyle(.iconOnly)
+                    }.buttonStyle(ChromeButton(prominent: model.microphoneOn)).disabled(model.microphoneBusy)
+                        .help(model.microphoneOn ? "Turn your microphone off" : "Let the PC's games and calls hear you")
+                }
                 Button { model.toggleRecording() } label: {
                     Label(model.recording == nil ? "Record" : "Stop recording", systemImage: model.recording == nil ? "record.circle" : "stop.circle")
                         .labelStyle(.iconOnly)
@@ -289,7 +296,12 @@ struct ViewerWindow: View {
                             .background(.regularMaterial, in: Capsule()).padding(.top, 14).allowsHitTesting(false)
                     }
                 }
-                .overlay(alignment: .topLeading) { if let recording = model.recording { RecordingMark(status: recording) } }
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 0) {
+                        if let recording = model.recording { RecordingMark(status: recording) }
+                        if model.microphoneOn { MicrophoneMark() }
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     if model.recording == nil, let note = model.recordingNote {
                         Text(note).font(.system(size: 12)).padding(8)

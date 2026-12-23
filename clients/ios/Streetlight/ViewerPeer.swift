@@ -279,6 +279,11 @@ protocol ViewerPeer: AnyObject, Sendable {
     func giveControl(to id: UInt64) throws -> ViewerRoom
     func askToPlay() throws -> ViewerRoom
     func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom
+    /// GAME-10: this device's microphone on the PC. Record only while `microphone` is true.
+    var supportsMicrophone: Bool { get }
+    var microphone: Bool { get }
+    func setMicrophone(_ on: Bool) throws
+    func pushMicrophone(_ pcm: UnsafeBufferPointer<Float>)
     /// DESK-15: save the stream on this device, and whether the host shows it.
     var supportsRecordingNotice: Bool { get }
     func startRecording(_ url: URL) throws
@@ -300,6 +305,10 @@ extension ViewerPeer {
     func giveControl(to id: UInt64) throws -> ViewerRoom { throw CoreError("This viewer cannot give control.") }
     func askToPlay() throws -> ViewerRoom { throw CoreError("This viewer cannot ask to play.") }
     func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { throw CoreError("This viewer cannot say who plays.") }
+    var supportsMicrophone: Bool { false }
+    var microphone: Bool { false }
+    func setMicrophone(_ on: Bool) throws { throw CoreError("This viewer has no microphone.") }
+    func pushMicrophone(_ pcm: UnsafeBufferPointer<Float>) {}
     var supportsRecordingNotice: Bool { false }
     func startRecording(_ url: URL) throws { throw CoreError("This viewer cannot record.") }
     func stopRecording() -> RecordingStatus? { nil }
@@ -552,6 +561,13 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     func giveControl(to id: UInt64) throws -> ViewerRoom { try room { sl_give_control(handle, id, $0) } }
     func askToPlay() throws -> ViewerRoom { try room { sl_ask_to_play(handle, $0) } }
     func letPlay(_ id: UInt64, _ play: Bool) throws -> ViewerRoom { try room { sl_let_play(handle, id, play, $0) } }
+    var supportsMicrophone: Bool { sl_supports_microphone(handle) }
+    var microphone: Bool { sl_microphone(handle) }
+    func setMicrophone(_ on: Bool) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_set_microphone(handle, on, &error) else { throw CoreError(CoreClient.take(error) ?? "The microphone could not be changed.") }
+    }
+    func pushMicrophone(_ pcm: UnsafeBufferPointer<Float>) { sl_push_microphone(handle, pcm.baseAddress, pcm.count) }
     var supportsRecordingNotice: Bool { sl_supports_recording_notice(handle) }
     func startRecording(_ url: URL) throws {
         var error: UnsafeMutablePointer<CChar>?

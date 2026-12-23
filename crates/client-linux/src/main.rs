@@ -16,6 +16,7 @@ mod dualsense;
 mod session;
 mod selftest;
 mod settings;
+mod microphone;
 mod monitors;
 mod view;
 mod pointer_lock;
@@ -75,6 +76,8 @@ struct Args {
     watch: bool,
     /// For unattended checks: let every viewer who asks watch, or take control
     allow_asks: bool,
+    /// Turn this computer's microphone on for the host (GAME-10)
+    microphone: bool,
     /// For checks: ask for control at this second of the stream
     ask_control_at: Option<u64>,
     /// Ask to play with this computer's controllers after this many seconds (GAME-13)
@@ -138,6 +141,7 @@ fn parse() -> Args {
             "--no-input" => a.no_input = true,
             "--watch" => a.watch = true,
             "--allow-asks" => a.allow_asks = true,
+            "--microphone" => a.microphone = true,
             "--ask-to-play-at" => a.ask_play_at = it.next().and_then(|s| s.parse().ok()),
             "--ask-control-at" => a.ask_control_at = it.next().and_then(|s| s.parse().ok()),
             "--monitors" => a.monitors = true,
@@ -151,7 +155,7 @@ fn parse() -> Args {
                 eprintln!("--layout expects WxH+X+Y[@scale],… in this computer's desktop coordinates"); std::process::exit(2)
             })),
             "-h" | "--help" => {
-                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--ask-to-play-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--privacy blank|block]");
+                println!("usage: streetlight-client [host] [--app ID] [--mirror | --display ID|all] [--list-displays] [--size WxH] [--codec auto|hevc|av1|h264|sharp] [--hdr] [--fps N] [--bitrate kbps] [--dump file | --decode-only] [--seconds N] [--resize WxH@S] [--latency] [--report json] [--windowed --actual-pixels --no-input --no-audio] [--watch] [--allow-asks] [--ask-control-at S] [--ask-to-play-at S] [--monitors | --layout WxH+X+Y[@scale],…] [--record file.mkv] [--microphone] [--privacy blank|block]");
                 std::process::exit(0);
             }
             h if !h.starts_with('-') => a.host = Some(h.to_string()),
@@ -318,6 +322,13 @@ fn dump(args: Args) -> Result<()> {
         client.start_recording(path.clone())?;
         println!("recording: {}", path.display());
     }
+    if args.microphone {
+        match microphone::turn_on(&client) {
+            Ok(()) => println!("microphone: on"),
+            Err(e) => println!("microphone: {e:#}"),
+        }
+    }
+    let mut microphone = client.microphone();
     let mut room = None;
     let mut players = None;
     let mut lock = None;
@@ -329,6 +340,7 @@ fn dump(args: Args) -> Result<()> {
         if args.report_json { println!("{}", serde_json::to_string(&client.stats())?); }
         else { print_stats(&client); }
         if args.latency && second.is_multiple_of(5) { println!("LATENCY {}", serde_json::to_string(&client.latency_report())?); }
+        if microphone && !client.microphone() { println!("microphone: off"); microphone = false; }
         let now = client.pc_lock().message();
         if now != lock { println!("lock: {}", now.unwrap_or("the PC is open")); lock = now; }
         // Who is in the stream, as it changes (DESK-6)

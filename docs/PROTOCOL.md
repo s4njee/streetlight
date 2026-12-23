@@ -65,6 +65,11 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   plays. The host takes controller events, and no others, from a watcher that plays. A stream has four controllers in
   all. The host maps each viewer's own numbers to those, and sends rumble and lights to the viewer that has the
   controller, under that viewer's number.
+- **Microphone.** When the host lists extension 29, `MICROPHONE`, the viewer in control may send `Microphone(true)`,
+  answered with `Microphone(true)` or an error. Its sound then goes in datagrams: the tag `7F 53 4C 6D 69 63 01`, a
+  32-bit little-endian count, and one 10 ms Opus frame, mono at 48 kHz. The host fills in up to five lost frames and
+  drops late ones. It sends `Microphone(false)` when it stops taking the sound: control moved, the viewer's grant
+  went, the PC locked or the stream ended. The viewer then stops recording.
 - **App pictures.** When the host lists extension 20, `APP_ARTWORK`, a viewer may send `AppArtwork(id)` for an
   entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
   already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only

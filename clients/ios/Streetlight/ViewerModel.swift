@@ -114,6 +114,11 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var recording: RecordingStatus?
     @Published private(set) var recordingNote: String?
     private var recordingTimer: Timer?
+    /// This device's microphone is on for the PC (GAME-10)
+    @Published private(set) var microphoneOn = false
+    @Published private(set) var microphoneBusy = false
+    private var microphone: MicrophoneCapture?
+    private var microphoneTimer: Timer?
     /// Who else is in the stream, and who asks (DESK-6)
     @Published private(set) var room: ViewerRoom?
     @Published private(set) var roomMessage: String?
@@ -499,6 +504,76 @@ final class ViewerModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Whether the PC can have this device's microphone; only the viewer in control may use it.
+    var microphoneOffered: Bool { current?.peer?.supportsMicrophone == true && grant?.control == true }
+
+    /// Turns this device's microphone on for the PC, or off (GAME-10). The host is told first, and shows it.
+    func toggleMicrophone() {
+        guard phase == .viewing, let peer = current?.peer, !microphoneBusy else { return }
+        microphoneBusy = true
+        if microphoneOn {
+            endMicrophone()
+            chatWork.async { [weak self] in
+                try? peer.setMicrophone(false)
+                DispatchQueue.main.async { self?.microphoneBusy = false }
+            }
+            return
+        }
+        MicrophoneCapture.authorize { [weak self] allowed in
+            guard let self else { return }
+            guard allowed else { return self.microphoneFailed(MicrophoneError.refused) }
+            self.chatWork.async { [weak self] in
+                let result = Result { try peer.setMicrophone(true) }
+                DispatchQueue.main.async { self?.microphoneAnswered(result, from: peer) }
+            }
+        }
+    }
+
+    private func microphoneAnswered(_ result: Result<Void, Error>, from peer: ViewerPeer) {
+        do {
+            try result.get()
+            // The stream may have ended meanwhile, and the microphone with it.
+            guard phase == .viewing, current?.peer === peer else { microphoneBusy = false; return }
+            try media?.audio.setMicrophone(true)
+            microphone = try MicrophoneCapture { [weak peer] in peer?.pushMicrophone($0) }
+            microphoneOn = true
+            microphoneBusy = false
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self, weak peer] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    guard let peer, peer.microphone else { return self.endMicrophone() }
+                    guard self.microphone?.goesOn() != true else { return }
+                    self.endMicrophone()
+                    self.chatWork.async { try? peer.setMicrophone(false) }
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            microphoneTimer = timer
+        } catch {
+            endMicrophone()
+            chatWork.async { try? peer.setMicrophone(false) }
+            microphoneFailed(error)
+        }
+    }
+
+    private func microphoneFailed(_ error: Error) {
+        microphoneBusy = false
+        let note = error.localizedDescription
+        recordingNote = note
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in if self?.recordingNote == note { self?.recordingNote = nil } }
+    }
+
+    /// Stops recording. The host turned the microphone off, or is told to.
+    private func endMicrophone() {
+        microphoneTimer?.invalidate()
+        microphoneTimer = nil
+        guard microphone != nil || microphoneOn else { return }
+        microphone?.stop()
+        microphone = nil
+        microphoneOn = false
+        try? media?.audio.setMicrophone(false)
     }
 
     /// Starts saving the stream into this app's folder in Files, or stops (DESK-15).
@@ -1065,6 +1140,7 @@ final class ViewerModel: ObservableObject {
     }
 
     func setForeground(_ active: Bool) {
+        if !active && microphoneOn { toggleMicrophone() } // Nobody sees the mark from another app.
         foreground = active
         playAlong()
         if !active { pauseControl(); closeClipboard() }
@@ -1140,6 +1216,7 @@ final class ViewerModel: ObservableObject {
         fingerprint = nil
         files.streamEnded(keep: false)
         finishRecording(recording) // Stopping the stream finishes its file.
+        endMicrophone()
         tearDown(graceful: phase == .viewing && message == nil)
         displayTarget = nil
         codec = .h264

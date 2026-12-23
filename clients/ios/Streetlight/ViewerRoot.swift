@@ -309,6 +309,9 @@ struct ViewerRoot: View {
                             // A file or folder dropped here from another app goes to the desktop (DESK-4).
                             .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
+                    if model.phase == .viewing, model.microphoneOn {
+                        MicrophoneMark().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
                     if model.phase == .viewing, let recording = model.recording {
                         RecordingMark(status: recording).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     } else if model.phase == .viewing, let note = model.recordingNote {
@@ -380,6 +383,16 @@ struct ViewerRoot: View {
                     .accessibilityIdentifier("audioToggle")
                 }
                 auxiliaryActions
+                if model.microphoneOffered || model.microphoneOn {
+                    Button(model.microphoneOn ? "Turn microphone off" : "Turn microphone on", systemImage: model.microphoneOn ? "mic.fill" : "mic.slash") {
+                        model.toggleMicrophone()
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(model.microphoneOn ? Color.red : Color.primary)
+                    .disabled(model.microphoneBusy)
+                    .accessibilityIdentifier("microphone")
+                }
                 Button(model.recording == nil ? "Record" : "Stop recording", systemImage: model.recording == nil ? "record.circle" : "stop.circle") {
                     model.pauseControl()
                     model.toggleRecording()

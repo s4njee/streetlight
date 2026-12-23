@@ -50,6 +50,9 @@ internal object RustBindings {
     external fun giveControl(handle: Long, id: Long): String
     external fun askToPlay(handle: Long): String
     external fun letPlay(handle: Long, id: Long, play: Boolean): String
+    external fun supportsMicrophone(handle: Long): Boolean
+    external fun setMicrophone(handle: Long, on: Boolean): Boolean
+    external fun pushMicrophone(handle: Long, pcm: FloatArray, count: Int): Boolean
     external fun recordStart(handle: Long, path: String): Boolean
     external fun recordStop(handle: Long): String?
     external fun recordStatus(handle: Long): String?
@@ -137,6 +140,13 @@ internal class NativeSession {
     suspend fun letPlay(id: Long, play: Boolean): ViewerRoom =
         operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.letPlay(it, id, play)) }
     suspend fun giveControl(id: Long): ViewerRoom = operation(cancelSessionOnCancellation = false) { ViewerRoom.parse(RustBindings.giveControl(it, id)) }
+
+    /** This device's microphone on the PC (GAME-10); record only once it's on */
+    suspend fun supportsMicrophone(): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.supportsMicrophone(it) }
+    suspend fun setMicrophone(on: Boolean): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.setMicrophone(it, on) }
+    /** Mono sound at 48 kHz; false once the host no longer takes it. For the recording's own thread */
+    fun pushMicrophone(pcm: FloatArray, count: Int): Boolean =
+        handle.get().let { it != 0L && runCatching { RustBindings.pushMicrophone(it, pcm, count) }.getOrDefault(false) }
 
     /** Saves the stream into [path] from its next keyframe (DESK-15); the host shows it when [recordingNotice]. */
     suspend fun recordStart(path: String): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.recordStart(it, path) }

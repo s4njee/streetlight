@@ -209,6 +209,8 @@ pub struct StreamView {
     client: RefCell<Option<Arc<Client>>>,
     /// The red mark while the stream is saved, and where the files went after (DESK-15)
     rec: gtk4::Label,
+    /// The mark while the microphone is on (GAME-10)
+    mic: gtk4::Label,
     /// The recording as last seen, while one runs
     recording: RefCell<Option<RecordingStatus>>,
     rec_timer: RefCell<Option<glib::SourceId>>,
@@ -258,6 +260,14 @@ impl StreamView {
         let rec = gtk4::Label::builder().halign(gtk4::Align::Start).valign(gtk4::Align::Start)
             .margin_start(8).margin_top(8).can_target(false).visible(false).build();
         root.add_overlay(&rec);
+        let mic = gtk4::Label::builder().halign(gtk4::Align::Center).valign(gtk4::Align::Start)
+            .margin_top(8).can_target(false).visible(false).build();
+        mic.set_markup("<span background=\"#c62828\" foreground=\"white\" weight=\"bold\"> ● Microphone on </span>");
+        root.add_overlay(&mic);
+        let mic = gtk4::Label::builder().halign(gtk4::Align::End).valign(gtk4::Align::Start)
+            .margin_end(12).margin_top(12).visible(false).can_target(false).build();
+        mic.set_markup("<span background=\"#c62828\" foreground=\"white\" weight=\"bold\"> ● MICROPHONE ON </span>");
+        root.add_overlay(&mic);
         let v = Rc::new(Self {
             root, offload, pixels, controls, pixel_mode: Cell::new(false),
             pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
@@ -269,7 +279,7 @@ impl StreamView {
             settling: Cell::new(None),
             resizing: Cell::new(false),
             client: RefCell::new(None),
-            rec, recording: RefCell::new(None), rec_timer: RefCell::new(None),
+            rec, mic, recording: RefCell::new(None), rec_timer: RefCell::new(None),
             color: RefCell::new(gdk::ColorState::srgb()),
             pressed: RefCell::new(HashSet::new()),
             input_enabled: Cell::new(true),
@@ -522,6 +532,13 @@ impl StreamView {
 
     fn install_presentation_timing(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
+        // The host can turn the microphone off too, so the mark follows what is true (GAME-10).
+        let view = weak.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            let Some(view) = view.upgrade() else { return glib::ControlFlow::Break };
+            view.mic.set_visible(view.client.borrow().as_ref().is_some_and(|c| c.microphone()));
+            glib::ControlFlow::Continue
+        });
         self.root.connect_realize(move |root| {
             let (Some(view), Some(clock)) = (weak.upgrade(), root.frame_clock()) else { return };
             let weak = Rc::downgrade(&view);

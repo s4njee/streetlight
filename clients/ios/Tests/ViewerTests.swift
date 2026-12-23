@@ -896,6 +896,25 @@ final class ViewerSessionTests: XCTestCase {
         owner.disconnect()
     }
 
+    /// GAME-10: whatever this device's microphone records goes to the host as mono at 48 kHz, all of it.
+    func testMicrophoneSoundBecomesMonoAt48kHz() throws {
+        let from = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let to = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+        let converter = try XCTUnwrap(AVAudioConverter(from: from, to: to))
+        converter.downmix = true
+        var heard: [Float] = []
+        for piece in 0..<100 {
+            let sound = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: from, frameCapacity: 441))
+            sound.frameLength = 441
+            for channel in 0..<2 {
+                for i in 0..<441 { sound.floatChannelData![channel][i] = 0.5 * sin(2 * .pi * 440 * Float(piece * 441 + i) / 44_100) }
+            }
+            MicrophoneCapture.convert(sound, with: converter, to: to) { heard.append(contentsOf: $0) }
+        }
+        XCTAssertEqual(Double(heard.count), 48_000, accuracy: 480)
+        XCTAssertEqual(heard.dropFirst(4800).map(abs).max() ?? 0, 0.5, accuracy: 0.05)
+    }
+
     /// GAME-13: a watcher let in to play sends its controllers without taking control, and stops
     /// when the viewer in control says so.
     func testAWatcherLetInPlaysAlong() async {

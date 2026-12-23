@@ -225,6 +225,14 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     var recordingNote by mutableStateOf<String?>(null)
         private set
     private var recordingJob: Job? = null
+
+    /** This device's microphone on the PC (GAME-10): the host has one for it, and it's on */
+    var microphoneOffered by mutableStateOf(false)
+        private set
+    var microphoneOn by mutableStateOf(false)
+        private set
+    private var microphoneBusy = false
+    private var microphone: MicrophoneCapture? = null
     /** Who else is in the stream, and who asks */
     var room by mutableStateOf<ViewerRoom?>(null)
         private set
@@ -554,6 +562,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             metrics = VideoMetrics()
             phase = Phase.Viewing
             updateSound()
+            offerMicrophone(peer)
             watch(peer)
             loadApps(peer)
             // Others can ask this device to watch only while it follows the room.
@@ -593,6 +602,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 metrics = VideoMetrics()
                 phase = Phase.Viewing
                 updateSound()
+                offerMicrophone(peer)
                 watch(peer)
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -607,6 +617,55 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     fun askToPlay() { session?.let { peer -> roomAction(peer) { it.askToPlay() } } }
     fun letPlay(viewer: ViewerRoom.Viewer, play: Boolean) { session?.let { peer -> roomAction(peer) { it.letPlay(viewer.id, play) } } }
     fun askControl() { session?.let { peer -> roomAction(peer) { it.askControl() } } }
+
+    /** Turns the microphone on for the PC, or off (GAME-10), once Android has allowed it. The host is told first, and shows it. */
+    fun toggleMicrophone() {
+        val peer = session ?: return
+        if (phase != Phase.Viewing || microphoneBusy) return
+        microphoneBusy = true
+        val on = !microphoneOn
+        if (!on) endMicrophone()
+        viewModelScope.launch {
+            try {
+                peer.setMicrophone(on)
+                if (on && session === peer && phase == Phase.Viewing) {
+                    microphone = MicrophoneCapture(peer::pushMicrophone) { viewModelScope.launch { microphoneStopped(peer) } }
+                    microphoneOn = true
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (on) runCatching { peer.setMicrophone(false) }
+                if (session === peer) note(failure.message ?: "The microphone can't be used.")
+            } finally {
+                microphoneBusy = false
+            }
+        }
+    }
+
+    private fun offerMicrophone(peer: NativeSession) {
+        viewModelScope.launch { microphoneOffered = runCatching { peer.supportsMicrophone() }.getOrDefault(false) && session === peer }
+    }
+
+    fun microphoneRefused() = note("Streetlight may not use the microphone. Allow it in Android's settings for this app.")
+
+    /** The host turned it off, or this device's microphone failed. */
+    private suspend fun microphoneStopped(peer: NativeSession) {
+        if (session !== peer || !microphoneOn) return
+        endMicrophone()
+        runCatching { peer.setMicrophone(false) }
+    }
+
+    private fun endMicrophone() {
+        microphone?.close()
+        microphone = null
+        microphoneOn = false
+    }
+
+    private fun note(text: String) {
+        recordingNote = text
+        viewModelScope.launch { delay(6000); if (recordingNote == text) recordingNote = null }
+    }
 
     /** Starts saving the stream, or stops and moves the files to Movies/Streetlight (DESK-15). */
     fun toggleRecording() {
@@ -1180,6 +1239,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         lastDiagnostic = snapshot(outcome ?: message?.let { DiagnosticOutcome.from(phase, it) } ?: DiagnosticOutcome.ENDED)
         pauseControl()
         files.streamEnded(keep = false)
+        endMicrophone()
+        microphoneOffered = false
         // Ending the session finishes the recording's file; it moves once the session closed.
         val unsaved = recording
         recordingJob?.cancel()

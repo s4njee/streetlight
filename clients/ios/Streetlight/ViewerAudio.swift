@@ -53,6 +53,8 @@ final class ViewerAudio: @unchecked Sendable {
     // Only the audio queue touches the graph and session activation state.
     private var graph: SpeakerGraph?
     private var sessionActive = false
+    /// The microphone is on too (GAME-10), and needs the session with or without the sound.
+    private var microphone = false
 
     init() {
         watch(AVAudioSession.routeChangeNotification) { audio, note in
@@ -202,10 +204,31 @@ final class ViewerAudio: @unchecked Sendable {
         graph?.node.stop()
         graph?.engine.stop()
         graph = nil
-        if deactivate && sessionActive {
+        if deactivate && sessionActive && !microphone {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
         if deactivate { sessionActive = false }
+    }
+
+    private func setCategory() throws {
+        if microphone { try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]) }
+        else { try session.setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
+    }
+
+    /// Readies the audio session for the microphone, or gives that up again.
+    func setMicrophone(_ on: Bool) throws {
+        try queue.sync {
+            guard microphone != on else { return }
+            microphone = on
+            do {
+                try setCategory()
+                if on { try session.setActive(true) }
+                else if !sessionActive { try session.setActive(false, options: .notifyOthersOnDeactivation) }
+            } catch {
+                if on { microphone = false; try? setCategory() }
+                throw error
+            }
+        }
     }
 
     private func startGraph(_ token: UInt64) {
@@ -213,7 +236,7 @@ final class ViewerAudio: @unchecked Sendable {
         shutDown(deactivate: false)
         do {
             guard let graph = SpeakerGraph(channels: lock.withLock({ channels })) else { throw CoreError("Opus is unavailable.") }
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try setCategory()
             try session.setActive(true)
             sessionActive = true
             graph.routeSpeakers(session)

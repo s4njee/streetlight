@@ -350,7 +350,7 @@ async function refresh() {
   $("state").innerHTML = "";
   const dot = document.createElement("span"); dot.className = "dot" + (st.streaming ? " on" : "");
   isSharing = s.sharing !== false;
-  $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}${st.recording?.length ? ` · ⏺ ${st.recording.join(", ")} recording` : ""}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
+  $("state").append(dot, st.streaming ? `Streaming to ${st.client} · ${st.permissions?.control ? "Control enabled" : "View only"} · ${st.permissions?.audio ? "Audio on" : "Audio off"}${st.recording?.length ? ` · ⏺ ${st.recording.join(", ")} recording` : ""}${st.microphone ? ` · 🎤 ${st.microphone}'s microphone is on` : ""}` : (isSharing ? "Ready — waiting for a viewer." : "Sharing paused."));
   $("sharing").textContent = isSharing ? "Pause sharing" : "Resume sharing";
   $("disconnect").hidden = !st.streaming;
   const kept = st.kept_game;
@@ -386,9 +386,9 @@ async function refresh() {
     const grants = [["view", "View"], ["control", "Control"], ["audio", "Audio"], ["chat", "Chat"]];
     if (s.clipboard_available) grants.push(["clipboard_read", "Read host clipboard"], ["clipboard_write", "Write host clipboard"]);
     if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
-    // Grants beyond permissions, on hosts that have them; controllers also need control.
+    // Grants beyond permissions, on hosts that have them.
     const extra = {};
-    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"], ["unlock", "Connect while locked"]]) {
+    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"], ["unlock", "Connect while locked"], ["microphone", "Microphone"]]) {
       if (s.grants?.[key]) { grants.push([key, name]); extra[key] = !!c[key]; }
     }
     const current = {...rules, ...extra};
@@ -397,6 +397,7 @@ async function refresh() {
       input.type = "checkbox"; input.checked = !!current[key];
       input.disabled = (key !== "view" && !rules.view) || (key === "unlock" && !rules.control);
       if (key === "unlock") label.title = "While this PC is locked, the device sees the lock screen and can type the password there, and nothing else. Without this, its picture pauses.";
+      if (key === "microphone") label.title = "While the device is in control, it can turn its microphone on. It is then this PC's default microphone, and a notification here says so.";
       input.onchange = async () => {
         const next = {...current, [key]:input.checked};
         await api("/api/clients/" + c.fingerprint, { method: "PUT", body: JSON.stringify(next) });

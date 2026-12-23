@@ -93,6 +93,7 @@ Streetlight does it the other way round:
 | Sharp text (H.264 4:4:4), from a KDE host‖ | ✅ | ✅ | ✅ | ✅ |
 | Watch with others, and hand control over, from a KDE host†† | ✅ | ✅ | ✅ | ✅ |
 | Play in one game together, each with a controller, from a KDE host*¶ | ✅ | ✅ | ✅ | ✅ |
+| Your microphone in the PC's games and calls, from a KDE host*‖ | ✅ | ✅ | ✅ | ✅ |
 | A monitor for each of the viewer's screens, each in a window on its screen, from a KDE host‡‡ | ✅ | ➖ | ✅ | ➖ |
 | Record the stream, with a red mark; a KDE host shows it§§ | ✅ | ✅ | ✅ | ✅ |
 | Privacy screen: the PC's own monitors off, on a KDE host¶¶ | ✅ | ✅ | ✅ | ✅ |
@@ -125,6 +126,9 @@ from a phone.<br>
 *¶ A watcher asks to play, and the viewer in control allows it. Its controllers then reach the PC, and nothing else of
 it does. Allow Controllers for its device on the host's page first; it doesn't need Control. A stream has four
 controllers in all. Only the Linux viewer is tested live, with virtual controllers.<br>
+*‖ Allow Microphone for the device on the host's page first. The device turns it on while it is in control. It is then
+the PC's default input, and a notification there names the device. Use headphones with the Linux and Mac viewers, or
+others hear the PC's sound again; the iPad and Android viewers cancel it. Only the Linux viewer is tested live.<br>
 *§ From a saved computer, as for a PC on a TV. The device needs the control permission. Not yet tried from a phone.
 
 A Windows viewer is [planned](backlog-windows.md).

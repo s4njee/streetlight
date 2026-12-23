@@ -238,6 +238,8 @@ fn panel_features(client: &Client) -> Value {
         // Saving the stream, and whether the host is told (DESK-15)
         "recording": client.recording().is_some(),
         "recording_notice": client.supports_recording_notice(),
+        // This computer's microphone on the PC (GAME-10)
+        "microphone": client.supports_microphone().then(|| client.microphone()),
     })
 }
 
@@ -391,6 +393,14 @@ fn handle(msg: Value) {
                     _ => client.give_control(viewer).map(drop),
                 }.map_err(err)?;
                 Ok(room_json(&client))
+            });
+        }
+        // This computer's microphone on or off (GAME-10)
+        "microphone" => {
+            let (client, _) = match streaming_client() { Ok(current) => current, Err(e) => return resolve(id, Err(e)) };
+            background(id, move || {
+                if client.microphone() { crate::microphone::turn_off(&client) } else { crate::microphone::turn_on(&client) }.map_err(err)?;
+                Ok(json!({ "microphone": client.microphone() }))
             });
         }
         // Start or stop saving the stream (DESK-15)

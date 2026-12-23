@@ -38,6 +38,9 @@ pub struct PairedClient {
     /// "Connect while locked": see the PC's lock screen and type its password there (DESK-13)
     #[serde(default)]
     pub unlock: bool,
+    /// Its microphone may be the PC's while it's in control (GAME-10)
+    #[serde(default)]
+    pub microphone: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -233,6 +236,11 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn ask_to_play(&self, _owner: u64) -> Result<()> { bail!("this host takes controllers from one viewer") }
     /// Connection `owner` lets watcher `id` play, or stops it.
     fn let_play(&self, _owner: u64, _id: u64, _play: bool) -> Result<()> { bail!("this host takes controllers from one viewer") }
+    /// GAME-10: turns connection `owner`'s microphone on or off. Whether it's on now.
+    fn set_microphone(&self, _owner: u64, _on: bool) -> Result<bool> { bail!("this host has no microphone for viewers") }
+    fn has_microphone(&self, _owner: u64) -> bool { false }
+    /// Packet `number` of its sound.
+    fn microphone(&self, _owner: u64, _number: u32, _opus: &[u8]) {}
     /// The PC's lock as connection `owner` finds it.
     fn pc_lock(&self, _owner: u64) -> PcLock { PcLock::default() }
     /// The stream connection `owner` views, under its own keys.
@@ -376,6 +384,8 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
     let mut sent_lock: Option<PcLock> = None;
     // Who plays, likewise (GAME-13)
     let mut sent_players: Option<Players> = None;
+    // This viewer's microphone is on, as far as it knows (GAME-10)
+    let mut sent_microphone = false;
     let (mut sent_room, mut sent_stream): (Option<ViewerRoom>, Option<[u8; 16]>) = (None, None);
     let offer = move |p: Permissions, guest: bool, guest_chat: bool| p.supported().with_clipboard(p, clipboard && !guest)
         .with_chat(p, chat && (!guest || guest_chat)).with_files(p, files && !guest);
@@ -393,6 +403,8 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 while let Ok(d) = conn.read_datagram().await {
                     if streetlight_proto::control::play_probe(&d).is_some() {
                         if state.accepts_play_probe(id) { let _ = conn.send_datagram(d); }
+                    } else if let Some((number, opus)) = streetlight_proto::control::microphone_sound(&d) {
+                        state.microphone(id, number, opus);
                     } else if let Ok(fb) = streetlight_proto::control::decode::<Feedback>(&d) {
                         state.feedback(id, fb);
                     }
@@ -401,7 +413,7 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
         }
         let msg = tokio::select! {
             msg = inbox.recv() => msg,
-            Ok(()) = changes.changed(), if following || sent_lock.is_some() || sent_players.is_some() => {
+            Ok(()) = changes.changed(), if following || sent_lock.is_some() || sent_players.is_some() || sent_microphone => {
                 if let Some(sent) = sent_lock.as_mut() {
                     let (state, owner) = (state.clone(), id);
                     let lock = tokio::task::spawn_blocking(move || state.pc_lock(owner)).await?;
@@ -415,6 +427,14 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                     if *sent != players {
                         *sent = players.clone();
                         net::send_msg(&mut tx, &HostMsg::Players(players)).await?;
+                    }
+                }
+                if sent_microphone {
+                    // Not while it's being turned on or off, on a thread that may wait.
+                    let (state, owner) = (state.clone(), id);
+                    if !tokio::task::spawn_blocking(move || state.has_microphone(owner)).await? {
+                        sent_microphone = false;
+                        net::send_msg(&mut tx, &HostMsg::Microphone(false)).await?;
                     }
                 }
                 if !following { continue; }
@@ -655,6 +675,13 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                     Err(error) => HostMsg::Error(format!("{error:#}")),
                 }
             }
+            ClientMsg::Microphone(on) => {
+                let s = state.clone();
+                match tokio::task::spawn_blocking(move || s.set_microphone(id, on)).await? {
+                    Ok(on) => { sent_microphone = on; HostMsg::Microphone(on) }
+                    Err(error) => { sent_microphone = false; HostMsg::Error(format!("{error:#}")) }
+                }
+            }
             ClientMsg::FollowViewers => {
                 following = true;
                 state.follow_viewers(id);
@@ -886,7 +913,7 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
             state.remember(PairedClient { name: prompt.client_name, fingerprint: prompt.fingerprint,
                 certificate_der: certificate.to_vec(),
                 paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false })?;
+                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false, microphone: false })?;
         }
         net::send_msg(tx, &HostMsg::PairResult { ok: true, mac: key.mac(pair::HOST_ID, peer_fp, &host_fp) }).await?;
         Ok(Some(PairGrant { remember: approval.remember, guest_chat: approval.guest_chat }))

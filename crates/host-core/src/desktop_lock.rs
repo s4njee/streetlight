@@ -124,6 +124,7 @@ impl State {
             (changed, lock.note(locked, Instant::now()))
         };
         if changed && !locked { self.platform.opened(viewer.as_deref()); }
+        if locked { self.settle_microphone(); }
         // A picture that starts again needs a whole frame.
         self.force_idr.store(true, Ordering::Release);
         self.pairing.notify();

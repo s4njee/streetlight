@@ -58,6 +58,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use streetlight_proto::control::CONTROL_PORT;
 mod routes;
 mod record;
+mod microphone;
 pub use record::RecordingStatus;
 
 /// The most pixels across and down that H.264 hardware commonly encodes and decodes.
@@ -252,6 +253,8 @@ enum Cmd {
     Room { msg: ClientMsg, reply: oneshot::Sender<Result<ViewerRoom>> },
     /// A message the host answers with who plays (GAME-13).
     Players { msg: ClientMsg, reply: oneshot::Sender<Result<Players>> },
+    /// This viewer's microphone on or off (GAME-10)
+    Microphone { on: bool, reply: oneshot::Sender<Result<()>> },
     Stop { reply: std::sync::mpsc::Sender<Result<()>> },
     RequestIdr,
     SetBitrate(u32),
@@ -298,6 +301,9 @@ struct Shared {
     room: Mutex<Option<ViewerRoom>>,
     /// Who plays besides the viewer in control, once following (GAME-13)
     players: Mutex<Option<Players>>,
+    /// The host takes this viewer's microphone (GAME-10)
+    microphone: AtomicBool,
+    microphone_sender: Mutex<Option<microphone::Sender>>,
     /// The PC's lock, as the host last told it (DESK-13)
     lock: Mutex<control::PcLock>,
     /// Saving the stream as it arrives (DESK-15)
@@ -516,6 +522,8 @@ impl Client {
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
             players: Mutex::new(None),
+            microphone: AtomicBool::new(false),
+            microphone_sender: Mutex::new(None),
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
@@ -1025,6 +1033,35 @@ impl Client {
         self.call(|reply| Cmd::Players { msg: ClientMsg::LetPlay { id, play }, reply })
     }
 
+    /// Whether the PC can have this viewer's microphone (GAME-10). The host's page allows it for
+    /// each device.
+    pub fn supports_microphone(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.extensions.contains(&control::MICROPHONE))
+    }
+
+    /// Turns this viewer's microphone on or off on the PC. Record only once it's on, and stop when
+    /// [`Self::microphone`] says it's off: the host turns it off when control moves or the PC locks.
+    pub fn set_microphone(&self, on: bool) -> Result<()> {
+        anyhow::ensure!(self.supports_microphone(), "this host has no microphone for viewers");
+        if on { *self.shared.microphone_sender.lock().unwrap() = Some(microphone::Sender::new()?); }
+        // No sound goes out from here on, whatever the host answers.
+        else { self.shared.microphone.store(false, Ordering::Release); }
+        self.call(|reply| Cmd::Microphone { on, reply })
+    }
+
+    pub fn microphone(&self) -> bool {
+        self.shared.microphone.load(Ordering::Acquire) && self.shared.active_session() && self.conn.close_reason().is_none()
+    }
+
+    /// Sound from this viewer's microphone: mono, 48 kHz, in pieces of any length. Dropped while
+    /// the microphone is off.
+    pub fn push_microphone(&self, pcm: &[f32]) {
+        if !self.microphone() { return; }
+        if let Some(sender) = self.shared.microphone_sender.lock().unwrap().as_mut() {
+            sender.push(pcm, |packet| { let _ = self.conn.send_datagram(packet.into()); });
+        }
+    }
+
     /// The size of the stream being received, which changes without a call when the stream this
     /// viewer watches goes on at another size.
     pub fn stream_size(&self) -> (u32, u32) { *self.shared.size.lock().unwrap() }
@@ -1487,6 +1524,8 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
         HostMsg::SessionAccess(access) => *shared.permissions.lock().unwrap() = Some(access.supported()),
         HostMsg::Viewers(room) => *shared.room.lock().unwrap() = Some(room),
         HostMsg::Players(players) => *shared.players.lock().unwrap() = Some(players),
+        // On only when it was just asked for: an answer that came late doesn't turn it on.
+        HostMsg::Microphone(on) => if !on { shared.microphone.store(false, Ordering::Release) },
         HostMsg::Lock(lock) => *shared.lock.lock().unwrap() = lock,
         HostMsg::Error(e) => tracing::warn!("host error: {e}"),
         other => tracing::debug!("unsolicited {other:?}"),
@@ -1496,7 +1535,7 @@ fn unsolicited(m: HostMsg, shared: &Shared) {
 /// The reply a command waits for. The host may push the room, or a watcher's stream going on or
 /// stopping (DESK-6), before it: those are handled as between commands.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Expect { Other, Room, Players, Started, Stopped }
+enum Expect { Other, Room, Players, Microphone, Started, Stopped }
 
 /// Read a command reply, processing interleaved latency, grant and room updates.
 async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expect: Expect) -> Result<HostMsg> {
@@ -1505,6 +1544,7 @@ async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expec
             m @ (HostMsg::Pong { .. } | HostMsg::SessionAccess(_) | HostMsg::Lock(_)) => unsolicited(m, shared),
             m @ HostMsg::Viewers(_) if expect != Expect::Room => unsolicited(m, shared),
             m @ HostMsg::Players(_) if expect != Expect::Players => unsolicited(m, shared),
+            m @ HostMsg::Microphone(_) if expect != Expect::Microphone => unsolicited(m, shared),
             // Stopping anyway
             HostMsg::StreamStarted(_) if expect == Expect::Stopped => {}
             m @ HostMsg::StreamStarted(_) if expect != Expect::Started => pushed(m, shared, follow),
@@ -1719,6 +1759,21 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared
                     }
                     HostMsg::Error(e) => bail!("{e}"),
                     other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(r);
+        }
+        Cmd::Microphone { on, reply } => {
+            let r = async {
+                net::send_msg(tx, &ClientMsg::Microphone(on)).await?;
+                loop {
+                    match next_reply(rx, shared, follow, Expect::Microphone).await? {
+                        // The host had just turned it off by itself; the answer comes next.
+                        HostMsg::Microphone(false) if on => shared.microphone.store(false, Ordering::Release),
+                        HostMsg::Microphone(on) => { shared.microphone.store(on, Ordering::Release); return Ok(()); }
+                        HostMsg::Error(e) => bail!("{e}"),
+                        other => bail!("unexpected {other:?}"),
+                    }
                 }
             }.await;
             let _ = reply.send(r);
@@ -2130,6 +2185,8 @@ mod media_tests {
             probes: AtomicU32::new(0),
             room: Mutex::new(None),
             players: Mutex::new(None),
+            microphone: AtomicBool::new(false),
+            microphone_sender: Mutex::new(None),
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),

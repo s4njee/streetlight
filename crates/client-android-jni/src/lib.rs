@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JByteBuffer, JObject, JString},
+    objects::{JByteArray, JByteBuffer, JFloatArray, JObject, JString},
     sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 use serde_json::{Value, json};
@@ -655,6 +655,29 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_letPlay(
     env: JNIEnv, _: JObject, handle: jlong, id: jlong, play: jboolean,
 ) -> jstring {
     call(env, std::ptr::null_mut(), |env| { let value = lookup(handle)?.room(|client| client.let_play(id as u64, play != 0))?; output(env, value) })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_supportsMicrophone(env: JNIEnv, _: JObject, handle: jlong) -> jboolean {
+    call(env, 0, |_| Ok(u8::from(lookup(handle)?.peer()?.supports_microphone())))
+}
+
+/// This device's microphone on the PC, on or off (GAME-10). Throws when the host refuses.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_setMicrophone(env: JNIEnv, _: JObject, handle: jlong, on: jboolean) -> jboolean {
+    call(env, 0, |_| { lookup(handle)?.peer()?.set_microphone(on != 0)?; Ok(1) })
+}
+
+/// Sends `count` mono 48 kHz samples. False once the host no longer takes them.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_pushMicrophone(env: JNIEnv, _: JObject, handle: jlong, pcm: JFloatArray, count: jint) -> jboolean {
+    call(env, 0, |env| {
+        let peer = lookup(handle)?.peer()?;
+        let mut samples = vec![0f32; usize::try_from(count)?.min(48_000)];
+        env.get_float_array_region(&pcm, 0, &mut samples)?;
+        peer.push_microphone(&samples);
+        Ok(u8::from(peer.microphone()))
+    })
 }
 
 /// Saves the stream into `path` from its next keyframe (DESK-15).

@@ -13,6 +13,11 @@ use streetlight_proto::audio::{Layout, Speaker};
 mod layout;
 #[path = "audio/surround.rs"]
 mod surround;
+#[path = "audio/default_node.rs"]
+mod default_node;
+#[path = "audio/microphone.rs"]
+mod microphone;
+pub use microphone::Microphone;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -56,10 +61,12 @@ impl AudioCapture {
         Self::start_with(Output::Pcm(Box::new(sink)), layout, virtual_sink, private)
     }
 
-    /// For a host's start: gives the PC its default sink back if the last host died with ours.
+    /// For a host's start: gives the PC its default output and input back if the last host died with ours.
     pub fn recover_default() {
-        if let Err(error) = surround::recover() {
-            tracing::warn!("could not give the PC its default sound output back: {error:#}");
+        for node in [&default_node::SINK, &default_node::SOURCE] {
+            if let Err(error) = node.recover() {
+                tracing::warn!("could not give the PC its default sound {} back: {error:#}", node.what);
+            }
         }
     }
 
@@ -132,7 +139,7 @@ fn run(stop: pw::channel::Receiver<()>, output: Output, layout: Layout, virtual_
         *pw::keys::NODE_LATENCY => "240/48000",
     };
     if surround.is_some() {
-        props.insert(*pw::keys::TARGET_OBJECT, surround::NODE);
+        props.insert(*pw::keys::TARGET_OBJECT, default_node::SINK.node);
     }
     let stream = pw::stream::StreamRc::new(core.clone(), "streetlight-audio", props)?;
     let ml = mainloop.clone();

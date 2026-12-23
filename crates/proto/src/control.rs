@@ -68,6 +68,25 @@ pub const PEN_INPUT: u16 = 27;
 /// Watchers may play (GAME-13): the viewer in control lets one use its controllers, and nothing
 /// else, beside its own. A viewer gets `HostMsg::Players` only after `ClientMsg::FollowPlayers`.
 pub const CO_OP: u16 = 28;
+/// The host has a microphone for a viewer's sound (GAME-10): `ClientMsg::Microphone`, then
+/// [`microphone_packet`] datagrams.
+pub const MICROPHONE: u16 = 29;
+/// Starts a datagram of microphone sound; no other datagram can start so.
+pub const MICROPHONE_TAG: &[u8] = b"\x7fSLmic\x01";
+/// Samples in one, mono at 48 kHz: 10 ms
+pub const MICROPHONE_FRAME: usize = 480;
+const MAX_MICROPHONE_OPUS: usize = 1000;
+
+/// One [`MICROPHONE_FRAME`] of Opus sound, the `number`th since the microphone went on.
+pub fn microphone_packet(number: u32, opus: &[u8]) -> Vec<u8> {
+    [MICROPHONE_TAG, &number.to_le_bytes(), opus].concat()
+}
+
+/// The number and the Opus sound in such a datagram.
+pub fn microphone_sound(datagram: &[u8]) -> Option<(u32, &[u8])> {
+    let (number, opus) = datagram.strip_prefix(MICROPHONE_TAG)?.split_at_checked(4)?;
+    (1..=MAX_MICROPHONE_OPUS).contains(&opus.len()).then_some((u32::from_le_bytes(number.try_into().ok()?), opus))
+}
 /// The controllers one stream has, from all its viewers together.
 pub const MAX_PADS: usize = 4;
 /// The most viewers watching one stream besides the one in control.
@@ -299,6 +318,9 @@ pub enum ClientMsg {
     /// `CO_OP`: let watcher `id` play, or stop it, from the viewer in control; it also refuses an
     /// ask. A watcher may stop itself. Answered with `HostMsg::Players`.
     LetPlay { id: u64, play: bool },
+    /// `MICROPHONE`: this viewer, in control, turns its microphone on for the PC, or off. Answered
+    /// with `HostMsg::Microphone`, or an error when the device may not.
+    Microphone(bool),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +352,9 @@ pub enum HostMsg {
     Lock(PcLock),
     /// `CO_OP`: which of the stream's viewers play, and who asks to.
     Players(Players),
+    /// `MICROPHONE`: whether the PC takes this viewer's microphone. Sent unasked when it stops to,
+    /// as when control moves or the PC locks.
+    Microphone(bool),
 }
 
 /// The PC's lock, as one viewer finds it (DESK-13).
@@ -1036,6 +1061,17 @@ mod desktop_tests {
     }
 
     /// GAME-13's messages come after every older one.
+    #[test]
+    fn microphone_messages_come_last_and_sound_keeps_its_number() {
+        assert_eq!(encode(&ClientMsg::Microphone(true))[4], 34);
+        assert_eq!(encode(&HostMsg::Microphone(false))[4], 22);
+        let packet = microphone_packet(7, b"opus");
+        assert_eq!(microphone_sound(&packet), Some((7, &b"opus"[..])));
+        assert_eq!(microphone_sound(&packet[..packet.len() - 4]), None, "no sound");
+        assert_eq!(microphone_sound(&microphone_packet(0, &[0; 1001])), None);
+        assert!(play_probe(&packet).is_none() && microphone_sound(PLAY_PROBE_TAG).is_none());
+    }
+
     #[test]
     fn players_come_last_and_round_trip() {
         assert_eq!(encode(&ClientMsg::FollowPlayers)[4], 31);

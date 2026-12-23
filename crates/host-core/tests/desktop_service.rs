@@ -38,6 +38,9 @@ struct Fake {
     input_only_epochs: Mutex<Vec<u64>>,
     input_only_stops: Mutex<Vec<u64>>,
     gamepads: AtomicBool,
+    /// Microphones turned on and off, and the sound of the one that is on
+    microphones: Mutex<Vec<(String, bool)>>,
+    heard: Mutex<Vec<f32>>,
     dualsense: AtomicBool,
     displays: Mutex<Option<DisplayList>>,
     cursor: AtomicBool,
@@ -80,6 +83,10 @@ impl DesktopPlatform for Fake {
     fn stop(&self, epoch: u64) { self.stopped.lock().unwrap().push(epoch); }
     fn shows_recording(&self) -> bool { true }
     fn recording(&self, viewer: &str, on: bool) { self.notices.lock().unwrap().push((viewer.to_owned(), on)); }
+    fn supports_microphone(&self) -> bool { true }
+    fn start_microphone(&self, viewer: &str) -> Result<(), String> { self.microphones.lock().unwrap().push((viewer.to_owned(), true)); Ok(()) }
+    fn microphone(&self, pcm: &[f32]) { self.heard.lock().unwrap().extend(pcm); }
+    fn stop_microphone(&self, viewer: &str) { self.microphones.lock().unwrap().push((viewer.to_owned(), false)); }
     fn stop_lost(&self, epoch: u64) { self.lost.lock().unwrap().push(epoch); }
     fn supports_apps(&self) -> bool { self.has_apps.load(Ordering::Relaxed) }
     fn supports_wake_relay(&self) -> bool {
@@ -1706,6 +1713,56 @@ fn a_watcher_let_in_plays_with_its_own_controller_and_nothing_else() {
     drop(b);
     wait("the second's pad gone", || pads().last() == Some(&(1, u32::MAX)));
     a.stop();
+}
+
+/// GAME-10: the microphone of an allowed device plays on the PC while it is in control, and goes off
+/// when it's no longer allowed, when the PC locks and when the viewer leaves.
+#[test]
+fn the_viewer_in_controls_microphone_plays_on_the_pc_while_allowed() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, device) = paired(&fake, |_| {});
+    let a = connect(service.port(), viewer.path());
+    assert!(a.supports_microphone());
+    assert!(format!("{:#}", a.set_microphone(true).unwrap_err()).contains("only the viewer in control"));
+    a.start(small_request(), Count(Default::default())).unwrap();
+    assert!(format!("{:#}", a.set_microphone(true).unwrap_err()).contains("isn't allowed"));
+    assert!(fake.microphones.lock().unwrap().is_empty());
+
+    service.set_device_microphone(&device, true).unwrap();
+    assert!(!a.microphone(), "allowed isn't on");
+    a.set_microphone(true).unwrap();
+    assert!(a.microphone());
+    assert!(service.status().microphone.is_some());
+    let tone: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.0576).sin() * 0.5).collect();
+    a.push_microphone(&tone);
+    wait("the sound", || fake.heard.lock().unwrap().len() >= 4000);
+    assert!(fake.heard.lock().unwrap().iter().any(|s| s.abs() > 0.2), "it isn't silence");
+
+    // The host turns it off, and the viewer hears of it and stays silent.
+    let ends = |what: &str, times: usize| {
+        wait(what, || !a.microphone());
+        assert_eq!(fake.microphones.lock().unwrap().iter().filter(|(_, on)| !on).count(), times);
+        assert!(service.status().microphone.is_none());
+    };
+    service.set_device_microphone(&device, false).unwrap();
+    ends("the grant's end", 1);
+    fake.heard.lock().unwrap().clear();
+    a.push_microphone(&tone);
+    service.set_device_microphone(&device, true).unwrap();
+    a.set_microphone(true).unwrap();
+    assert!(fake.heard.lock().unwrap().is_empty());
+    fake.locked.store(true, Ordering::Relaxed);
+    service.lock_changed();
+    ends("the PC's lock", 2);
+    assert!(format!("{:#}", a.set_microphone(true).unwrap_err()).contains("locked"));
+    fake.locked.store(false, Ordering::Relaxed);
+    service.lock_changed();
+    a.set_microphone(true).unwrap();
+    a.set_microphone(false).unwrap();
+    ends("the viewer turning it off", 3);
+    a.set_microphone(true).unwrap();
+    a.stop();
+    ends("the stream's end", 4);
 }
 
 /// DESK-6: a second viewer asks to watch, the viewer in control allows it, both get the one

@@ -3,6 +3,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Rumble on game controllers -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Only while its button is on, for the desktop being controlled (GAME-10) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <application android:label="Streetlight" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">

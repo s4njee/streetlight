@@ -12,6 +12,7 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Streetlight finds and connects to remote desktops on your local network.</string>
+    <key>NSMicrophoneUsageDescription</key><string>While you turn the microphone on, Streetlight sends your voice to the desktop you control, for games and calls there.</string>
     <key>NSScreenCaptureUsageDescription</key><string>Streetlight shares the display and optional system audio you choose with a paired viewer.</string>
     <key>NSBonjourServices</key><array><string>_streetlight._udp</string></array>
 </dict>

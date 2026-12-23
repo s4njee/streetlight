@@ -732,6 +732,38 @@ pub unsafe extern "C" fn sl_let_play(c: *const Client, id: u64, play: bool, err:
     room_reply(c, c.let_play(id, play), err)
 }
 
+/// Whether the PC can have this viewer's microphone.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_supports_microphone(c: *const Client) -> bool { unsafe { &*c }.supports_microphone() }
+
+/// Turns this viewer's microphone on or off on the PC. False with `err` when the host refuses.
+/// # Safety
+/// `c` must remain a live client through this call; `err` null or writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_microphone(c: *const Client, on: bool, err: *mut *mut c_char) -> bool {
+    match unsafe { &*c }.set_microphone(on) {
+        Ok(()) => true,
+        Err(e) => { set_err(err, format!("{e:#}")); false }
+    }
+}
+
+/// Whether the host takes this viewer's microphone now. Stop recording once it doesn't.
+/// # Safety
+/// `c` must remain a live client through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_microphone(c: *const Client) -> bool { unsafe { &*c }.microphone() }
+
+/// Sound from the microphone: `count` mono 48 kHz samples.
+/// # Safety
+/// `c` must remain a live client through this call, and `pcm` point to `count` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_push_microphone(c: *const Client, pcm: *const f32, count: usize) {
+    if pcm.is_null() || count == 0 { return; }
+    unsafe { &*c }.push_microphone(unsafe { std::slice::from_raw_parts(pcm, count) });
+}
+
 /// # Safety
 /// c must remain a live client through this call.
 #[unsafe(no_mangle)]
