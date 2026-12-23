@@ -251,6 +251,8 @@ protocol ViewerPeer: AnyObject, Sendable {
     func artwork(_ id: String) -> Data?
     func appSession(quit: String?) throws -> RemoteAppSession?
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat
+    func gameSettings(_ app: String) -> GameSettings
+    func setGameSettings(_ app: String, _ settings: GameSettings) throws
     func start(_ media: ViewerMedia, ownMonitor size: (Int, Int), quality: ViewerQuality) throws -> ViewerFormat
     var resizesDisplay: Bool { get }
     /// DESK-8, for the next streams; one that can't have it fails to start.
@@ -338,6 +340,8 @@ extension ViewerPeer {
     func artwork(_ id: String) -> Data? { nil }
     /// The game the host keeps running; with `quit`, quits that app first.
     func appSession(quit: String?) throws -> RemoteAppSession? { nil }
+    func gameSettings(_ app: String) -> GameSettings { GameSettings() }
+    func setGameSettings(_ app: String, _ settings: GameSettings) throws { throw CoreError("This viewer keeps no settings for games.") }
     /// A stream of one app from `apps()`, on a monitor of its own when the host can make one.
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {
         throw CoreError("This viewer cannot start apps.")
@@ -480,6 +484,16 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         let length = buffer.withUnsafeMutableBufferPointer { sl_app_artwork(handle, id, $0.baseAddress, $0.count, &error) }
         _ = CoreClient.take(error)
         return length > 0 ? Data(buffer[..<length]) : nil
+    }
+
+    /// This viewer's settings for one of the host's games (GAME-12)
+    func gameSettings(_ app: String) -> GameSettings { GameSettings(json: CoreClient.take(sl_game_settings_json(handle, app))) }
+
+    func setGameSettings(_ app: String, _ settings: GameSettings) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_set_game_settings(handle, app, settings.json, &error) else {
+            throw CoreError(CoreClient.take(error) ?? "The settings could not be kept.")
+        }
     }
 
     func start(_ media: ViewerMedia, app: String, quality: ViewerQuality) throws -> ViewerFormat {

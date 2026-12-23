@@ -262,6 +262,41 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         private set
     // The app the next stream asks for. A new connection clears it: a reconnect never relaunches one.
     private var wantedApp: String? = null
+
+    /** What this device remembers for the host's games (GAME-12), by app id */
+    var gameSettings by mutableStateOf<Map<String, GameSettings>>(emptyMap())
+        private set
+    /** This device's own choices, while a game's settings stand in for them */
+    private var everyday: Triple<VideoMode, VideoCodec, Quality>? = null
+
+    /** A game's own settings take over as it starts, and this device's choices come back after. */
+    private fun useSettings(app: String?) {
+        everyday?.let { (mode, codec, own) -> videoMode = mode; preferred = codec; quality = own }
+        everyday = null
+        val settings = gameSettings[app ?: return] ?: return
+        everyday = Triple(videoMode, preferred, quality)
+        settings.mode?.let { videoMode = it }
+        settings.codec?.let { preferred = it }
+        settings.quality?.let { quality = it }
+    }
+
+    /** Controllers change at once in a game on screen; the picture changes at its next start. */
+    fun saveGameSettings(app: HostApp, settings: GameSettings) {
+        val peer = session ?: return
+        viewModelScope.launch {
+            try {
+                val kept = peer.gameSettings(app.id, settings)
+                if (session === peer) gameSettings = gameSettings + (app.id to kept)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (session === peer) note(failure.message ?: "The settings could not be kept.")
+            }
+        }
+    }
+
+    fun offersVideo(mode: VideoMode) = VideoCodec.entries.any { VideoProfile(mode, it) in sharedVideo }
+    fun offersVideo(codec: VideoCodec) = VideoMode.entries.any { VideoProfile(it, codec) in sharedVideo }
     private var appsLoaded: NativeSession? = null
     var retrySeconds by mutableStateOf(0)
         private set
@@ -914,6 +949,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             val list = try { peer.apps() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
             val game = if (appSessions) try { peer.appSession() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null } else null
             if (session === peer) { apps = list; hostGame = game }
+            for (app in list) {
+                val kept = try { peer.gameSettings(app.id) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { continue }
+                if (session === peer) gameSettings = gameSettings + (app.id to kept)
+            }
             // One at a time; a tile shows its colours until its picture arrives.
             for (app in list) {
                 if (session !== peer) return@launch
@@ -954,6 +993,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val old = stream ?: return
         if (phase != Phase.Viewing || app?.id == runningApp || (app != null && app !in apps)) return
         wantedApp = app?.id
+        useSettings(app?.id)
         restartVideo(peer, old, VideoProfile.candidates(sharedVideo, videoMode, preferred), fallback = false)
     }
 
@@ -962,6 +1002,7 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         val old = stream
         if (phase !in listOf(Phase.Viewing, Phase.ChooseDisplay) || (target == selectedDisplay && runningApp == null) || target !in displays) return
         wantedApp = null
+        useSettings(null)
         resetPicture()
         work = viewModelScope.launch {
             try {
@@ -1241,6 +1282,8 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         files.streamEnded(keep = false)
         endMicrophone()
         microphoneOffered = false
+        useSettings(null)
+        gameSettings = emptyMap()
         // Ending the session finishes the recording's file; it moves once the session closed.
         val unsaved = recording
         recordingJob?.cancel()

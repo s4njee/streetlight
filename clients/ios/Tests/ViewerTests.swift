@@ -403,6 +403,9 @@ private final class FakePeer: ViewerPeer, @unchecked Sendable {
     private var appRequests: [String] = []
     func setApps(_ apps: [RemoteApp]) { lock.withLock { appList = apps } }
     var launchedApps: [String] { lock.withLock { appRequests } }
+    private var settings: [String: GameSettings] = [:]
+    func gameSettings(_ app: String) -> GameSettings { lock.withLock { settings[app] ?? GameSettings() } }
+    func setGameSettings(_ app: String, _ new: GameSettings) throws { lock.withLock { settings[app] = new } }
     func apps() throws -> [RemoteApp] { lock.withLock { appList } }
     static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
     func artwork(_ id: String) -> Data? { id == "steam:620" ? Self.png : nil }
@@ -659,6 +662,46 @@ final class ViewerSessionTests: XCTestCase {
         model.disconnect()
         XCTAssertTrue(model.apps.isEmpty)
         XCTAssertTrue(model.artwork.isEmpty)
+    }
+
+    /// GAME-12: a game streams with its own settings, and the desktop gets this device's back.
+    func testAGamesSettingsLastAsLongAsTheGame() async throws {
+        let peer = FakePeer(paused: false)
+        let game = RemoteApp(id: "steam:620", name: "Portal 2"), other = RemoteApp(id: "steam:1", name: "Other")
+        peer.setApps([game, other])
+        let model = ViewerModel(backend: .init(connect: { _, _, _ in
+            (peer, .init(host_name: "Desktop", host_fingerprint: "verified", paired: true, capabilities: .init(extensions: [12], codecs: ["H264", "Hevc"])))
+        }, makePIN: { "1024" }, saved: { [] }, edit: { _, _, _ in }, forget: { _ in }, reset: {}), localHEVC: true, localHighMotion: true)
+        model.connect(address: "desktop.local")
+        let listed = await until { model.phase == .viewing && model.apps.count == 2 }
+        XCTAssertTrue(listed)
+        let choices = try XCTUnwrap(model.gameChoices)
+        var settings = GameSettings()
+        settings.size = choices.pictures.last?.size
+        settings.fps = choices.pictures.last?.fps
+        settings.bitrate_kbps = Int(ViewerQuality.sharp.bitrate)
+        settings.pads = "buttons"
+        XCTAssertNil(choices.save(game.id, settings))
+        XCTAssertEqual(GameSettings(json: settings.json), settings)
+        model.launch(game)
+        let playing = await until { model.phase == .viewing && model.runningApp == game.id }
+        XCTAssertTrue(playing)
+        XCTAssertEqual(model.pictureMode, .highMotion)
+        XCTAssertEqual(model.quality, .sharp)
+        settings = GameSettings()
+        settings.codec = "Hevc"
+        XCTAssertNil(choices.save(other.id, settings))
+        model.launch(other)
+        let changed = await until { model.phase == .viewing && model.runningApp == other.id }
+        XCTAssertTrue(changed)
+        XCTAssertEqual(model.codec, .hevc)
+        XCTAssertEqual(model.pictureMode, .standard)
+        XCTAssertEqual(model.quality, .balanced)
+        model.launch(nil)
+        let back = await until { model.phase == .viewing && model.runningApp == nil }
+        XCTAssertTrue(back)
+        XCTAssertEqual(model.codec, .h264)
+        model.disconnect()
     }
 
     private func motionModel(_ peer: FakePeer) -> ViewerModel {

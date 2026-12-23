@@ -17,6 +17,7 @@ pub mod latency;
 pub mod discovery;
 pub mod ffi;
 pub mod store;
+pub mod games;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -348,6 +349,9 @@ pub struct Client {
     data_dir: PathBuf,
     media: Arc<Mutex<Option<MediaReceiver>>>,
     privacy: Mutex<Option<control::CurtainMode>>,
+    host_fingerprint: String,
+    /// The app of the latest stream, and how controllers reach it (GAME-12)
+    game: Mutex<(Option<String>, games::PadLayout)>,
 }
 
 /// A privacy screen as the C and Android calls give it: 0 off, 1 the host's monitors go dark, and
@@ -559,6 +563,8 @@ impl Client {
             data_dir: opts.data_dir,
             media,
             privacy: Mutex::new(None),
+            host_fingerprint: welcome.host_fingerprint.clone(),
+            game: Mutex::new((None, games::PadLayout::Standard)),
         };
         let _ = client.our_fp;
         Ok((client, welcome))
@@ -924,7 +930,9 @@ impl Client {
         *self.shared.stopped.lock().unwrap() = None;
         self.shared.host_stopped.store(false, Ordering::Release);
         self.shared.scoped_input.store(target.is_some(), Ordering::Relaxed);
+        let game = (req.app.clone(), req.app.as_deref().map(|app| self.game_profile(app).pads).unwrap_or_default());
         let info = self.call(|reply| Cmd::Start { req, target, curtain, reply })?;
+        *self.game.lock().unwrap() = game;
         if (info.codec == Codec::H264444) != requested_444 {
             self.stop();
             anyhow::bail!("host returned an unexpected H.264 chroma format");
@@ -1213,7 +1221,25 @@ impl Client {
             }
             return;
         }
-        let _ = self.input.send(input_worker::Command::Send(stamp, ev));
+        let layout = if ev.is_gamepad() { self.game.lock().unwrap().1 } else { games::PadLayout::Standard };
+        let _ = self.input.send(input_worker::Command::Send(stamp, layout.apply(ev)));
+    }
+
+    /// What this viewer remembers for one of the host's games (GAME-12). Its controller layout is
+    /// used here; the rest is for the viewer to ask for when it starts the game.
+    pub fn game_profile(&self, app: &str) -> games::GameProfile {
+        games::Games::load(&self.data_dir).get(&self.host_fingerprint, app)
+    }
+
+    /// The layout changes at once for a game on screen; the rest from its next start.
+    pub fn set_game_profile(&self, app: &str, profile: games::GameProfile) -> Result<()> {
+        let mut saved = games::Games::load(&self.data_dir);
+        let pads = profile.pads;
+        saved.set(&self.host_fingerprint, app, profile);
+        saved.save(&self.data_dir)?;
+        let mut game = self.game.lock().unwrap();
+        if game.0.as_deref() == Some(app) { game.1 = pads; }
+        Ok(())
     }
 
     /// Whether the host types any text (DESK-11): `InputEvent::Text`, of any length here, with

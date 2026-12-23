@@ -423,6 +423,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
     LaunchedEffect(Unit) { model.refreshGame() }
     val game = model.hostGame
     var switching by remember { mutableStateOf<HostApp?>(null) }
+    var editing by remember { mutableStateOf<HostApp?>(null) }
     // Starting another game while the host keeps one quits it: ask first.
     val choose = { app: HostApp? ->
         if (app != null && game != null && game.id != app.id) switching = app else { close(); model.launch(app) }
@@ -440,11 +441,12 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                 item { AppTile("Desktop", null, model.runningApp == null) { choose(null) } }
                 items(model.apps, key = { it.id }) { app ->
                     AppTile(app.name, model.artwork[app.id], model.runningApp == app.id, app.id,
-                        kept = game?.id == app.id && model.runningApp != app.id) { choose(app) }
+                        kept = game?.id == app.id && model.runningApp != app.id, settings = { editing = app }) { choose(app) }
                 }
             }
         }
     }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+    editing?.let { app -> GameSettingsDialog(model, app) { editing = null } }
     switching?.let { app ->
         AlertDialog(onDismissRequest = { switching = null }, title = { Text("Quit ${game?.name ?: "the game"} and start ${app.name}?") },
             text = { Text("The host runs one game at a time.") },
@@ -454,7 +456,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
 }
 
 @Composable private fun AppTile(name: String, picture: ImageBitmap?, running: Boolean, id: String = "desktop",
-                                kept: Boolean = false, open: () -> Unit) {
+                                kept: Boolean = false, settings: (() -> Unit)? = null, open: () -> Unit) {
     val hue = (id.hashCode().toLong() and 0xffff).toFloat() / 0xffff * 360f
     val shape = RoundedCornerShape(8.dp)
     Box(Modifier.fillMaxWidth().aspectRatio(460f / 215f).clip(shape)
@@ -467,8 +469,42 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
         if (kept) Text("Running", Modifier.align(Alignment.TopEnd).padding(6.dp)
             .background(Color(0xCC15803D), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp),
             color = Color.White, style = MaterialTheme.typography.labelSmall)
+        if (settings != null) TextButton(onClick = settings, Modifier.align(Alignment.TopStart)
+            .semantics { contentDescription = "Settings for $name" }) { Text("⚙", color = Color.White) }
         Text(name + if (running) "  ✓" else "", Modifier.align(Alignment.BottomStart).padding(8.dp), color = Color.White,
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/** What this device remembers for one game (GAME-12) */
+@Composable private fun GameSettingsDialog(model: ViewerModel, app: HostApp, close: () -> Unit) {
+    var settings by remember { mutableStateOf(model.gameSettings[app.id] ?: GameSettings()) }
+    AlertDialog(onDismissRequest = close, title = { Text(app.name) }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Choice("Picture", settings.mode, listOf(null) + VideoMode.entries.filter(model::offersVideo),
+                { it?.label ?: "As for the desktop" }) { settings = settings.copy(mode = it) }
+            Choice("Quality", settings.quality, listOf(null) + ViewerModel.Quality.entries,
+                { it?.label ?: "As for the desktop" }) { settings = settings.copy(quality = it) }
+            Choice("Video", settings.codec, listOf(null) + listOf(VideoCodec.AVC, VideoCodec.HEVC).filter(model::offersVideo),
+                { it?.label ?: "As for the desktop" }) { settings = settings.copy(codec = it) }
+            Choice("Controllers", settings.pads, PadLayout.entries, { it.label }) { settings = settings.copy(pads = it) }
+            Text("The picture changes the next time the game starts. One the host keeps running stays as it is until it is quit.",
+                color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }, confirmButton = { TextButton(onClick = { model.saveGameSettings(app, settings); close() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+}
+
+@Composable private fun <T> Choice(title: String, now: T, all: List<T>, label: (T) -> String, choose: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(0.4f))
+        Box(Modifier.weight(0.6f)) {
+            TextButton(onClick = { open = true }) { Text(label(now)) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                all.forEach { one -> DropdownMenuItem(text = { Text(label(one)) }, onClick = { open = false; choose(one) }) }
+            }
+        }
     }
 }
 

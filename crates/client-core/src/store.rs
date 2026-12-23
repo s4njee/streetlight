@@ -52,21 +52,7 @@ impl KnownHosts {
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        use std::io::Write;
-        let temporary = dir.join(format!(".hosts-{:016x}.next", rand::random::<u64>()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let data = serde_json::to_vec_pretty(self)?;
-        let mut file = options.open(&temporary)?;
-        let result = file.write_all(&data).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&temporary, dir.join("hosts.json")));
-        if result.is_err() { let _ = std::fs::remove_file(temporary); }
-        result
+        write_private(dir, "hosts.json", &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn get(&self, fp: &str) -> Option<&KnownHost> {
@@ -106,4 +92,22 @@ impl KnownHosts {
     pub fn remove(&mut self, fp: &str) {
         self.hosts.retain(|h| h.fingerprint != fp);
     }
+}
+
+/// Replaces a file whole, for this user alone to read.
+pub(crate) fn write_private(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(".{name}-{:016x}.next", rand::random::<u64>()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = file.write_all(data).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+    if result.is_err() { let _ = std::fs::remove_file(temporary); }
+    result
 }

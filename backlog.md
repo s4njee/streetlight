@@ -180,8 +180,11 @@ it was told to use that one.
 **GAME-11 · HDR (L, blocked).** The encoder path exists, but KWin rejected 10-bit capture
 when last tested and gamescope's stream is 8-bit. Recheck on each KWin release.
 
-**GAME-12 · Per-game profiles (S).** Remember resolution, frame rate, bitrate, codec and
-controller layout for each game.
+**GAME-12 · Per-game profiles (S). Built 2026-12-22; tested live with the Linux viewer.** Remember
+resolution, frame rate, bitrate, codec and controller layout for each game.
+*Built:* each game in the app list has a settings button in every viewer. The viewer keeps them in
+`games.json`, by host and game, and what is left alone stays as for the desktop. The layout swaps
+A with B and X with Y, the two sticks, or both.
 
 **GAME-13 · Couch co-op over the network (L). Built 2026-12-22; tested live with virtual
 controllers.** Several viewers in one game, each with their own controller and no keyboard or mouse

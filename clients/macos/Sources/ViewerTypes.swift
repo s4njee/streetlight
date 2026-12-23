@@ -36,7 +36,7 @@ struct StreamRequest: Encodable {
     var display: Display
     let codec: Codec
     let color = "Sdr709"
-    let bitrate_kbps = 20_000
+    var bitrate_kbps = 20_000
     let fec_percent = 20
     let max_shard_bytes = 1_200
     let pace_mbps = 0

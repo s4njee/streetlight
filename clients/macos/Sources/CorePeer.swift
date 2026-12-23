@@ -160,6 +160,16 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
         return length > 0 ? Data(buffer[..<length]) : nil
     }
 
+    /// This viewer's settings for one of the host's games (GAME-12)
+    func gameSettings(_ app: String) -> GameSettings { GameSettings(json: Self.take(sl_game_settings_json(handle, app))) }
+
+    func setGameSettings(_ app: String, _ settings: GameSettings) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sl_set_game_settings(handle, app, settings.json, &error) else {
+            throw ViewerError(Self.take(error) ?? "The settings could not be kept.")
+        }
+    }
+
     /// DESK-8, for the next streams; one that can't have it fails to start.
     func setPrivacyScreen(_ mode: PrivacyScreen) { sl_set_privacy_screen(handle, mode.rawValue) }
 

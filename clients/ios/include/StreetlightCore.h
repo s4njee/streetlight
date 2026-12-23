@@ -29,6 +29,10 @@ char *sl_apps_json(const SLClient *c, char **err);
 #define SL_MAX_APP_ARTWORK (768 * 1024)
 // The host's running game as JSON ("null" for none); a non-NULL quit quits that app id first.
 char *sl_app_session_json(const SLClient *c, const char *quit, char **err);
+// This viewer's settings for a game (GAME-12): size [w,h], fps, bitrate_kbps, codec, pads
+// ("standard", "buttons", "sticks" or "both"). One left out is as for everything else.
+char *sl_game_settings_json(const SLClient *c, const char *app);
+bool sl_set_game_settings(const SLClient *c, const char *app, const char *json, char **err);
 intptr_t sl_app_artwork(const SLClient *c, const char *id, uint8_t *out, size_t capacity, char **err);
 char *sl_start(const SLClient *c, const char *request_json, sl_video_cb video, sl_audio_cb audio, void *ctx, char **err);
 // configure runs synchronously before any media callback. Return false to reject the format.

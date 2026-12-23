@@ -63,6 +63,14 @@ pub struct Overrides {
     pub privacy: Option<Privacy>,
 }
 
+impl Overrides {
+    /// What this leaves open, as this viewer has it for the game (GAME-12).
+    pub fn or_game(self, game: &streetlight_client_core::games::GameProfile) -> Self {
+        Self { size: self.size.or(game.size), fps: self.fps.or(game.fps), bitrate_kbps: self.bitrate_kbps.or(game.bitrate_kbps),
+            codec: self.codec.or(game.codec), ..self }
+    }
+}
+
 impl Settings {
     pub fn load() -> Self {
         std::fs::read(crate::data_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()

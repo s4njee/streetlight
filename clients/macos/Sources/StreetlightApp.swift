@@ -156,7 +156,7 @@ struct ViewerWindow: View {
                         .buttonStyle(ChromeButton()).help("Start an app or game on the host")
                         .popover(isPresented: $launcher, arrowEdge: .bottom) {
                             AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp,
-                                        game: model.hostGame, quit: { model.quitGame() }) { app in
+                                        game: model.hostGame, quit: { model.quitGame() }, choices: model.gameChoices) { app in
                                 launcher = false
                                 model.launch(app)
                             }

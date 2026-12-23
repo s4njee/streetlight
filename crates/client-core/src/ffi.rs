@@ -388,6 +388,27 @@ pub unsafe extern "C" fn sl_app_session_json(c: *const Client, quit: *const c_ch
     }
 }
 
+/// What this viewer remembers for a game (GAME-12), as JSON. Free with `sl_string_free`.
+///
+/// # Safety
+/// `c` must be a live handle and `app` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_game_settings_json(c: *const Client, app: *const c_char) -> *mut c_char {
+    let app = unsafe { std::ffi::CStr::from_ptr(app) }.to_string_lossy();
+    out_string(serde_json::to_string(&unsafe { &*c }.game_profile(&app)).unwrap_or_default())
+}
+
+/// # Safety
+/// `c` must be a live handle, and `app` and `json` NUL-terminated strings. A non-null `err` must
+/// point to writable, aligned pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_set_game_settings(c: *const Client, app: *const c_char, json: *const c_char, err: *mut *mut c_char) -> bool {
+    let (app, json) = unsafe { (std::ffi::CStr::from_ptr(app).to_string_lossy(), std::ffi::CStr::from_ptr(json).to_string_lossy()) };
+    let saved = serde_json::from_str(&json).map_err(anyhow::Error::from).and_then(|p| unsafe { &*c }.set_game_profile(&app, p));
+    if let Err(e) = saved { set_err(err, format!("{e:#}")); return false; }
+    true
+}
+
 struct CSink {
     ctx: *mut c_void,
     configure: Option<ConfigureCb>,
@@ -865,6 +886,7 @@ pub unsafe extern "C" fn sl_forget_host(data_dir: *const c_char, fingerprint: *c
     let mut k = crate::store::KnownHosts::load(&dir);
     k.remove(&cstr(fingerprint));
     let _ = k.save(&dir);
+    let _ = crate::games::Games::forget(&dir, &cstr(fingerprint));
 }
 
 #[unsafe(no_mangle)]

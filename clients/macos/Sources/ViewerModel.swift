@@ -248,7 +248,7 @@ final class ViewerModel: ObservableObject {
                 let game = (try? peer.appSession()) ?? nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == id else { return }
-                    if game?.resumes(resume) == true, let app = self.appRequest(resume, codec: request.codec) {
+                    if game?.resumes(resume) == true, let app = self.appRequest(resume) {
                         self.runStream(peer, id: id, request: app, selection: nil, listDisplays: false)
                     } else {
                         self.runStream(peer, id: id, request: request, selection: selection, listDisplays: listDisplays)
@@ -284,16 +284,10 @@ final class ViewerModel: ObservableObject {
         var chosen = codec
         var useVirtual = virtualDisplay
         if let capabilities {
-            // Sharp text needs the host's 4:4:4 encoder; without it, plain H.264.
-            if chosen == .sharp && !(capabilities.fullChroma && capabilities.codecs.contains(Codec.h264.rawValue)) {
-                chosen = .h264
+            guard let shared = shared(chosen, capabilities) else {
+                end("This host and Mac have no video codec in common."); return nil
             }
-            if chosen != .sharp && !capabilities.codecs.contains(chosen.rawValue) {
-                guard let shared = [Codec.h264, .hevc].first(where: { ($0 == .h264 || canHEVC) && capabilities.codecs.contains($0.rawValue) }) else {
-                    end("This host and Mac have no video codec in common."); return nil
-                }
-                chosen = shared
-            }
+            chosen = shared
             if useVirtual && !capabilities.virtual_display { useVirtual = false }
             if !useVirtual && !capabilities.mirror { useVirtual = capabilities.virtual_display }
             if !useVirtual && !capabilities.mirror { end("This host has no shareable displays."); return nil }
@@ -314,13 +308,36 @@ final class ViewerModel: ObservableObject {
         return (request, !useVirtual && capabilities?.displaySelection == true, nil)
     }
 
+    /// `wanted`, or what this Mac and the host both have in its place.
+    private func shared(_ wanted: Codec, _ capabilities: DesktopCapabilities) -> Codec? {
+        // Sharp text needs the host's 4:4:4 encoder; without it, plain H.264.
+        if wanted == .sharp && capabilities.fullChroma && capabilities.codecs.contains(Codec.h264.rawValue) { return .sharp }
+        return [wanted == .sharp ? .h264 : wanted, .h264, .hevc].first {
+            ($0 != .hevc || canHEVC) && capabilities.codecs.contains($0.rawValue)
+        }
+    }
+
+    /// What a game can have of its own here (GAME-12).
+    var gameChoices: GameChoices? {
+        guard let peer else { return nil }
+        let pictures = [(1280, 720, 60), (1920, 1080, 60), (1920, 1080, 120), (2560, 1440, 60), (2560, 1440, 120), (3840, 2160, 60)]
+        return GameChoices(
+            pictures: pictures.map { .init(label: "\($0.0) × \($0.1) at \($0.2)", size: [$0.0, $0.1], fps: $0.2) },
+            bitrates: [4, 10, 20, 40, 80].map { (label: "Up to \($0) Mbps", kbps: $0 * 1000) },
+            codecs: ([.h264] + (canHEVC ? [.hevc] : []) as [Codec]).map { (label: $0.label, name: $0.rawValue) },
+            load: peer.gameSettings,
+            save: { app, settings in
+                do { try peer.setGameSettings(app, settings); return nil } catch { return error.localizedDescription }
+            })
+    }
+
     /// Restart the stream with an app from the host's list, or with the desktop for nil. An app
     /// gets a monitor of its own when the host can make one.
     func launch(_ app: RemoteApp?) {
-        guard phase == .viewing, app?.id != runningApp, let peer, let previous = media, let info else { return }
+        guard phase == .viewing, app?.id != runningApp, let peer, let previous = media else { return }
         let request: StreamRequest, listDisplays: Bool, selection: RemoteDisplayTarget?
         if let app {
-            guard apps.contains(app), let wanted = appRequest(app.id, codec: info.codec) else { return }
+            guard apps.contains(app), let wanted = appRequest(app.id) else { return }
             request = wanted
             listDisplays = false
             selection = nil
@@ -337,10 +354,15 @@ final class ViewerModel: ObservableObject {
 
     /// An app stream, on a monitor of its own when the host can make one. A kept game resumes at
     /// its own size whatever this asks for.
-    private func appRequest(_ id: String, codec: Codec) -> StreamRequest? {
+    private func appRequest(_ id: String) -> StreamRequest? {
+        let settings = peer?.gameSettings(id) ?? GameSettings()
+        let wanted = settings.codec.flatMap(Codec.init) ?? codec
+        guard let codec = capabilities.map({ shared(wanted, $0) }) ?? wanted else { return nil }
         let own = capabilities?.virtual_display != false
-        let (width, height) = own ? virtualResolution.dimensions : (1920, 1080)
-        return StreamRequest(display: .init(width: width, height: height, virtual_display: own), codec: codec, app: id)
+        var (width, height) = own ? virtualResolution.dimensions : (1920, 1080)
+        if let size = settings.size, size.count == 2 { (width, height) = (size[0], size[1]) }
+        return StreamRequest(display: .init(width: width, height: height, fps: settings.fps ?? 60, virtual_display: own), codec: codec,
+                             bitrate_kbps: settings.bitrate_kbps ?? Int(quality), app: id)
     }
 
     /// Asks the host again which game it keeps, for the app grid as it opens.
@@ -376,7 +398,8 @@ final class ViewerModel: ObservableObject {
         phase = .starting
         let media = DesktopMedia(muted: muted) { [weak peer] in peer?.refreshPicture() }
         self.media = media
-        let kbps = quality
+        // A game's request already has the bitrate it wants.
+        let kbps = request.app == nil ? quality : 20_000
         let privacy = virtualDisplay ? privacy : .off
         work.async { [weak self] in
             peer.setPrivacyScreen(privacy)

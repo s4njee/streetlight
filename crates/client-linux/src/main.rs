@@ -300,7 +300,8 @@ fn dump(args: Args) -> Result<()> {
     let client = connect_cli(&resolve_host(args.host)?)?;
     let settings = settings::Settings::load();
     client.set_privacy_screen(args.overrides.privacy.unwrap_or(settings.privacy).mode());
-    let mut req = settings.request(args.app, &args.overrides, None);
+    let overrides = args.overrides.clone().or_game(&args.app.as_deref().map(|app| client.game_profile(app)).unwrap_or_default());
+    let mut req = settings.request(args.app, &overrides, None);
     let decoder = None;
     let tiles = args.layout.as_ref().and_then(core::DisplayLayout::tiles).unwrap_or_default();
     if let Some(layout) = &args.layout {
@@ -463,7 +464,8 @@ fn activate(app: &gtk4::Application, args: Args) -> Result<()> {
     let settings = settings::Settings::load();
     client.set_privacy_screen(args.overrides.privacy.unwrap_or(settings.privacy).mode());
     view.set_follow_size(!args.monitors && settings.follows_window(&args.overrides));
-    let mut req = settings.request(args.app, &args.overrides, native_mode(&window));
+    let overrides = args.overrides.clone().or_game(&args.app.as_deref().map(|app| client.game_profile(app)).unwrap_or_default());
+    let mut req = settings.request(args.app, &overrides, native_mode(&window));
     let views: monitors::Views = Rc::new(RefCell::new(vec![view.clone()]));
     let (v, mb) = (views.clone(), mailbox.clone());
     let mut target = display_target(&client, &req, args.display)?;

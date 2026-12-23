@@ -764,6 +764,17 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_appSession(
     })
 }
 
+/// This device's settings for a game (GAME-12); `settings` replaces them first, when given.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_gameSettings(env: JNIEnv, _: JObject, handle: jlong, app: JString, settings: JString) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let peer = lookup(handle)?.peer()?;
+        let app = string(env, &app)?;
+        if !settings.is_null() { peer.set_game_profile(&app, serde_json::from_str(&string(env, &settings)?)?)?; }
+        output(env, serde_json::to_value(peer.game_profile(&app))?)
+    })
+}
+
 /// An app's JPEG or PNG from the host, or null when it has none.
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_artwork(
@@ -1180,6 +1191,7 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_forgetProfile(
         }
         hosts.remove(&fingerprint);
         hosts.save(&dir)?;
+        streetlight_client_core::games::Games::forget(&dir, &fingerprint)?;
         Ok(1)
     })
 }

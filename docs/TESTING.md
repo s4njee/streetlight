@@ -609,6 +609,26 @@ installed host. Nothing appeared on the desktop, and no real game was started.
 - **Android:** builds. Its reconnect could relaunch an app (a NOW-5 bug), and that is fixed now.
   The device tests didn't run: no device was attached.
 
+## Settings for each game (GAME-12, 2026-12-22)
+
+```bash
+cargo test -p streetlight-client-core games
+cargo build --release -p streetlight-host -p streetlight-client --features streetlight-client/webview
+scripts/game-settings.sh             # a hidden KWin; the "game" is `sleep`
+```
+
+| Check | Result |
+|---|---|
+| Kept by host and game, gone once all are as for the desktop or the host is forgotten; a layout swaps only what it says | Pass |
+| Live, the Linux viewer's own page: the picks are kept, the game streams at 720p30 and the desktop at 1080p60 as before | Pass |
+| Live: a controller's A is the game's B, and still the desktop's A | Pass |
+| iPad simulator: `testAGamesSettingsLastAsLongAsTheGame` | Pass |
+| Mac: built and its checks pass; the settings were not used with a host | Built |
+| Android: app, test app and lint; `GameSettingsTest` not run on a device | Built |
+
+`testRichClipboardPutsEachFormAndReadsThePasteButtonsItems` fails on the iPad simulator here, and
+fails the same way on the code from before the GAME work (145dbbb).
+
 ## Microphone to the host (GAME-10, 2026-12-22)
 
 ```bash

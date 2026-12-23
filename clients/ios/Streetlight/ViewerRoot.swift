@@ -639,7 +639,7 @@ struct ViewerRoot: View {
         .accessibilityIdentifier("appsMenu")
         .popover(isPresented: $launcher) {
             AppLauncher(apps: model.apps, artwork: model.artwork, running: model.runningApp,
-                        game: model.hostGame, quit: { model.quitGame() }) { app in
+                        game: model.hostGame, quit: { model.quitGame() }, choices: model.gameChoices) { app in
                 launcher = false
                 model.launch(app)
             }

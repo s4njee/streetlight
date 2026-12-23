@@ -15,10 +15,19 @@ struct AppLauncher: View {
     /// The game the host keeps running, which starting another one quits.
     var game: RemoteAppSession? = nil
     var quit: (() -> Void)? = nil
+    /// What each game can have of its own (GAME-12)
+    var choices: GameChoices? = nil
     let launch: (RemoteApp?) -> Void
     @State private var switching: RemoteApp?
+    @State private var editing: RemoteApp?
 
     var body: some View {
+        if let editing, let choices {
+            GameSettingsForm(app: editing, choices: choices) { self.editing = nil }
+        } else { launcher }
+    }
+
+    private var launcher: some View {
         VStack(spacing: 0) {
             if let game, let quit {
                 HStack {
@@ -93,6 +102,17 @@ struct AppLauncher: View {
         .buttonStyle(.plain)
         .accessibilityLabel(current ? "\(name), on screen" : kept ? "\(name), running, resume" : name)
         .accessibilityIdentifier("app-\(app?.id ?? "desktop")")
+        .overlay(alignment: .topTrailing) {
+            if let app, choices != nil {
+                Button { editing = app } label: {
+                    Image(systemName: "gearshape.fill").foregroundStyle(.white).padding(7).background(.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain).padding(6)
+                .help("Settings for \(app.name)")
+                .accessibilityLabel("Settings for \(app.name)")
+                .accessibilityIdentifier("settings-\(app.id)")
+            }
+        }
     }
 
     @ViewBuilder private func picture(_ app: RemoteApp?) -> some View {

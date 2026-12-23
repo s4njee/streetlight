@@ -285,7 +285,17 @@ fn handle(msg: Value) {
         "forgetHost" => {
             let mut k = core::store::KnownHosts::load(&crate::data_dir());
             k.remove(args["fingerprint"].as_str().unwrap_or(""));
+            let _ = core::games::Games::forget(&crate::data_dir(), args["fingerprint"].as_str().unwrap_or(""));
             resolve(id, k.save(&crate::data_dir()).map(|_| Value::Null).map_err(|e| e.to_string()));
+        }
+        // This viewer's settings for one game (GAME-12); `settings` replaces them first, when given
+        "gameSettings" => {
+            let Some(client) = client() else { return resolve(id, Err("not connected".into())) };
+            let app = args["app"].as_str().unwrap_or_default();
+            let saved = if args["settings"].is_null() { Ok(()) } else {
+                serde_json::from_value(args["settings"].clone()).map_err(anyhow::Error::from).and_then(|p| client.set_game_profile(app, p))
+            };
+            resolve(id, saved.map(|()| json!(client.game_profile(app))).map_err(err));
         }
         "connect" => {
             let host = args["host"].as_str().unwrap_or("").to_string();
@@ -530,8 +540,9 @@ fn start_stream(id: u64, app: Option<String>, target: Option<streetlight_client_
         Some((client, u.view.clone(), u.window.clone(), u.start_generation))
     });
     let Some((client, view, window, generation)) = state else { return resolve(id, Err("not connected or stream already starting".into())) };
-    let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() };
     let app = if target.is_some() { None } else { app };
+    let game = app.as_deref().map(|app| client.game_profile(app)).unwrap_or_default();
+    let overrides = Overrides { virtual_display: target.as_ref().map(|_| false), ..Default::default() }.or_game(&game);
     let settings = Settings::load();
     let mut req = client.compatible_request(settings.request(app.clone(), &overrides, crate::native_mode(&window)), &crate::caps());
     // This computer's monitors, each in a window of its own (DESK-7)

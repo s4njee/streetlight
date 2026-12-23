@@ -29,6 +29,7 @@ internal object RustBindings {
     external fun apps(handle: Long): String
     external fun artwork(handle: Long, id: String): ByteArray?
     external fun appSession(handle: Long, quit: String?): String
+    external fun gameSettings(handle: Long, app: String, settings: String?): String
     external fun stats(handle: Long): String
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
     external fun pollPcm(handle: Long, generation: Long, out: ByteBuffer): Int
@@ -161,6 +162,10 @@ internal class NativeSession {
     suspend fun artwork(id: String): ByteArray? = operation { RustBindings.artwork(it, id) }
     /** The game the host keeps running; with [quit], quits that app first. */
     suspend fun appSession(quit: String? = null): HostGame? = operation { HostGame.parse(RustBindings.appSession(it, quit)) }
+
+    /** This device's settings for one of the host's games (GAME-12); [settings] replaces them first */
+    suspend fun gameSettings(app: String, settings: GameSettings? = null): GameSettings =
+        operation { GameSettings.parse(RustBindings.gameSettings(it, app, settings?.json())) }
 
     suspend fun stop(thisGeneration: Long) {
         val owned = synchronized(stateLock) {

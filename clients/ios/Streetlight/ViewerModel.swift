@@ -153,6 +153,8 @@ final class ViewerModel: ObservableObject {
     private var hasDisplaySelection = false
     /// The app the next start asks for. A reconnect clears it: it never relaunches a remote command.
     private var wantedApp: String?
+    /// This device's own choices, while a game's settings stand in for them (GAME-12)
+    private var everyday: (codec: ViewerCodec, mode: ViewerPictureMode, quality: ViewerQuality)?
     private var hasAppSessions = false
     private var hasViewers = false
     /// The host can give the desktop a monitor of its own that turns with this screen (DESK-2).
@@ -1066,6 +1068,7 @@ final class ViewerModel: ObservableObject {
         guard phase == .viewing, target != displayTarget, displayList?.allows(target) == true,
               let current else { return }
         wantedApp = nil
+        useSettings(for: nil)
         start(current, replacing: true, requested: target)
     }
 
@@ -1073,7 +1076,40 @@ final class ViewerModel: ObservableObject {
     func launch(_ app: RemoteApp?) {
         guard phase == .viewing, app?.id != runningApp, app.map(apps.contains) != false, let current else { return }
         wantedApp = app?.id
+        useSettings(for: app?.id)
         start(current, replacing: true)
+    }
+
+    /// A game's own settings take over as it starts, and this device's choices come back after.
+    private func useSettings(for app: String?) {
+        if let own = everyday { (codec, pictureMode, quality) = (own.codec, own.mode, own.quality) }
+        everyday = nil
+        guard let app, let settings = current?.peer?.gameSettings(app), settings != GameSettings() else { return }
+        everyday = (codec, pictureMode, quality)
+        if let wanted = settings.codec.flatMap(ViewerCodec.init), wanted == .h264 || (wanted == .hevc && canChooseHEVC) || (wanted == .sharp && canChooseSharp) {
+            codec = wanted
+            if codec != .h264 { pictureMode = .standard }
+        }
+        if let size = settings.size {
+            pictureMode = canChooseHighMotion && size == [ViewerPictureMode.highMotion.width, ViewerPictureMode.highMotion.height] ? .highMotion : .standard
+        }
+        if let kbps = settings.bitrate_kbps, let wanted = ViewerQuality.allCases.first(where: { $0.bitrate == kbps }) { quality = wanted }
+    }
+
+    /// What a game can have of its own here. The larger picture plays only as H.264.
+    var gameChoices: GameChoices? {
+        guard let peer = current?.peer else { return nil }
+        func picture(_ mode: ViewerPictureMode, _ label: String) -> GameChoices.Picture {
+            .init(label: label, size: [mode.width, mode.height], fps: mode.fps)
+        }
+        return GameChoices(
+            pictures: [picture(.standard, "720p at 30")] + (localHighMotion && hostAllowsHighMotion ? [picture(.highMotion, "1080p at 60, H.264")] : []),
+            bitrates: ViewerQuality.allCases.map { (label: $0.rawValue.capitalized, kbps: Int($0.bitrate)) },
+            codecs: [(ViewerCodec.h264, true), (.hevc, canChooseHEVC)].filter { $0.1 }.map { (label: $0.0.label, name: $0.0.rawValue) },
+            load: peer.gameSettings,
+            save: { app, settings in
+                do { try peer.setGameSettings(app, settings); return nil } catch { return error.localizedDescription }
+            })
     }
 
     /// Asks the host again which game it keeps, for the app grid as it opens.
@@ -1219,6 +1255,8 @@ final class ViewerModel: ObservableObject {
         endMicrophone()
         tearDown(graceful: phase == .viewing && message == nil)
         displayTarget = nil
+        if let own = everyday { quality = own.quality }
+        everyday = nil
         codec = .h264
         codecNotice = nil
         pictureMode = .standard
