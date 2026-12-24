@@ -27,6 +27,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** A host's QR code or link (TRUST-2). Only for showing: the core checks the link as it uses it. */
+internal data class PairingLink(val text: String, val name: String, val address: String) {
+    companion object {
+        fun isLink(text: String) = text.trim().startsWith("streetlight:", ignoreCase = true)
+
+        fun parse(text: String): PairingLink? = runCatching {
+            val uri = android.net.Uri.parse(text.trim())
+            val address = uri.getQueryParameter("a")?.take(80)?.ifEmpty { null } ?: return null
+            if (isLink(text)) PairingLink(text.trim(), uri.getQueryParameter("n")?.take(40)?.ifBlank { null } ?: address, address) else null
+        }.getOrNull()
+    }
+}
+
 internal object Endpoint {
     /** Rust resolves the address on its worker. This only validates its syntax. */
     fun parse(raw: String): String {
@@ -487,7 +500,30 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun connect() = dial(address, null)
+    fun connect() = if (PairingLink.isLink(address)) accept(address) else dial(address, null)
+
+    /** Pairs by a host's link (TRUST-2), then connects as to any saved computer. */
+    fun accept(link: String) {
+        if (phase != Phase.Idle) return
+        stopDiscovery()
+        address = ""
+        error = null
+        phase = Phase.Connecting
+        work = viewModelScope.launch {
+            val host = try {
+                withContext(Dispatchers.IO) { JSONObject(RustBindings.acceptInvitation(link, Build.MODEL.take(60), dataDir.absolutePath)) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Throwable) {
+                phase = Phase.Idle
+                error = reason(failure)
+                return@launch
+            }
+            phase = Phase.Idle
+            dial(host.getString("address"), host.getString("fingerprint"))
+        }
+    }
+
     fun connect(host: SavedHost) = dial(host.route, host.fingerprint)
     fun connect(host: LanHost) = dial(host.address, null)
 

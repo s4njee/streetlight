@@ -248,7 +248,7 @@ pub struct Stats {
 }
 
 enum Cmd {
-    Pair { pin: String, client_name: String, reply: oneshot::Sender<Result<PairOutcome>> },
+    Pair { pin: String, invited: bool, client_name: String, reply: oneshot::Sender<Result<PairOutcome>> },
     ListApps { reply: oneshot::Sender<Result<Vec<AppInfo>>> },
     ListAppDetails { reply: oneshot::Sender<Result<Vec<AppDetails>>> },
     AppArtwork { id: String, reply: oneshot::Sender<Result<Option<Vec<u8>>>> },
@@ -463,6 +463,17 @@ impl Client {
         Self::connect_inner(opts, expected, None)
     }
 
+    /// Pairs by a host's invitation, saves the host, and returns the address and fingerprint to connect
+    /// to it with from now on (TRUST-2). Blocks until it is done.
+    pub fn accept_invitation(link: &str, client_name: &str, data_dir: PathBuf) -> Result<(String, String)> {
+        anyhow::ensure!(streetlight_proto::invite::is_link(link), "this isn't a Streetlight pairing link");
+        let caps = ClientCaps { codecs: vec![Codec::H264], hdr: false, max_width: 1920, max_height: 1080, max_fps: 60, cursor_metadata: false, audio_channels: 2 };
+        let (client, welcome) = Self::connect(ConnectOptions { host: link.to_owned(), client_name: client_name.to_owned(), data_dir, caps })?;
+        let address = client.host_addr.to_string();
+        client.disconnect();
+        Ok((address, welcome.host_fingerprint))
+    }
+
     /// Connect via a local transport carrying the control and media UDP sockets.
     /// `opts.host` remains the logical host address for the pairing store.
     pub fn connect_forwarded(
@@ -476,17 +487,28 @@ impl Client {
     }
 
     fn connect_inner(
-        opts: ConnectOptions,
+        mut opts: ConnectOptions,
         expected: Option<&str>,
         forwarded: Option<(SocketAddr, SocketAddr)>,
     ) -> Result<(Self, Welcome)> {
         support::start();
+        // A host's invitation, from its QR code, in place of an address (TRUST-2)
+        let invitation = if streetlight_proto::invite::is_link(&opts.host) {
+            let invitation = streetlight_proto::invite::Invitation::parse(&opts.host).context("this pairing link isn't complete")?;
+            anyhow::ensure!(expected.is_none_or(|fp| fp == invitation.fingerprint), "this pairing link is for another computer");
+            opts.host = invitation.addresses[0].clone();
+            Some(invitation)
+        } else { None };
+        let expected = invitation.as_ref().map(|i| i.fingerprint.as_str()).or(expected);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("sl-net").build()?;
         let identity = Identity::load_or_create(&opts.data_dir, "client")?;
         let our_fp = identity.fingerprint();
         let addresses = match forwarded {
             Some((control, _)) => vec![control],
-            None => routes::resolve_candidates(&opts.host).unwrap_or_default(),
+            None => match &invitation {
+                Some(invitation) => invitation.addresses.iter().filter_map(|a| routes::resolve_candidates(a).ok()).flatten().collect(),
+                None => routes::resolve_candidates(&opts.host).unwrap_or_default(),
+            },
         };
         let mut known = store::KnownHosts::load(&opts.data_dir);
         // A saved host is tried at every address it is known by, wherever this device is now.
@@ -496,7 +518,7 @@ impl Client {
         }).filter(|_| forwarded.is_none());
         let others = saved.map(|host| routes::known_routes(host, &addresses)).unwrap_or_default();
         if addresses.is_empty() && others.is_empty() { routes::resolve_candidates(&opts.host)?; }
-        let wanted = saved.map(|host| host.fingerprint.clone());
+        let wanted = saved.map(|host| host.fingerprint.clone()).or_else(|| invitation.as_ref().map(|i| i.fingerprint.clone()));
         let (endpoint, conn, host_addr, tx, rx, welcome_host, host_fp, host_fp_hex, pinned, host_cert) = rt.block_on(async {
             let (ep, conn, host_addr) = routes::connect_transport(addresses, others, wanted.as_deref(), net::desktop_client_config(&identity)?).await?;
             let resolved = host_addr.to_string();
@@ -527,7 +549,7 @@ impl Client {
             } else { None };
             anyhow::Ok((ep, conn, host_addr, tx, rx, (host_name, paired, caps, host_version), host_fp, host_fp_hex, pinned, host_cert))
         })?;
-        let welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_version: welcome_host.3, host_fingerprint: host_fp_hex, capabilities: welcome_host.2 };
+        let mut welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_version: welcome_host.3, host_fingerprint: host_fp_hex, capabilities: welcome_host.2 };
         let saved_address = if forwarded.is_some() {
             known.get(&welcome.host_fingerprint).map_or_else(|| opts.host.clone(), |host| host.last_addr.clone())
         } else {
@@ -610,6 +632,12 @@ impl Client {
         };
         let _ = client.our_fp;
         if welcome.paired { client.remember_how_to_reach(); }
+        else if let Some(invitation) = invitation {
+            anyhow::ensure!(client.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::INVITATIONS)),
+                "the host is too old to pair by a link. Update Streetlight on it, or pair with a PIN");
+            anyhow::ensure!(client.pair_with(&invitation.secret, true)? == PairOutcome::Paired, "the host didn't accept this pairing link. Show a new one on it");
+            welcome.paired = true;
+        }
         Ok((client, welcome))
     }
 
@@ -625,8 +653,10 @@ impl Client {
     }
 
     /// Like [`pair`](Self::pair), saying whether a failure was a refusal or a wrong PIN.
-    pub fn pair_outcome(&self, pin: &str) -> Result<PairOutcome> {
-        let outcome = self.call(|reply| Cmd::Pair { pin: pin.to_string(), client_name: self.client_name.clone(), reply })?;
+    pub fn pair_outcome(&self, pin: &str) -> Result<PairOutcome> { self.pair_with(pin, false) }
+
+    fn pair_with(&self, pin: &str, invited: bool) -> Result<PairOutcome> {
+        let outcome = self.call(|reply| Cmd::Pair { pin: pin.to_string(), invited, client_name: self.client_name.clone(), reply })?;
         if outcome == PairOutcome::Paired {
             let mut k = store::KnownHosts::load(&self.data_dir);
             let certificate = net::peer_certificate(&self.conn).context("host sent no certificate")?;
@@ -1733,10 +1763,10 @@ async fn next_reply(rx: &mut Inbox, shared: &Arc<Shared>, follow: &Follow, expec
 #[allow(clippy::too_many_arguments)]
 async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared: &Arc<Shared>, host_fp: &[u8; 32], our_fp: &[u8; 32], follow: &Follow) -> Result<()> {
     match cmd {
-        Cmd::Pair { pin, client_name, reply } => {
+        Cmd::Pair { pin, invited, client_name, reply } => {
             let r = async {
                 let (side, spake_a) = PairSide::client(&pin);
-                net::send_msg(tx, &ClientMsg::PairStart { client_name, spake: spake_a }).await?;
+                net::send_msg(tx, &if invited { ClientMsg::PairInvited { client_name, spake: spake_a } } else { ClientMsg::PairStart { client_name, spake: spake_a } }).await?;
                 loop {
                     match next_reply(rx, shared, follow, Expect::Other).await? {
                         HostMsg::PairAwaitingPin => continue,

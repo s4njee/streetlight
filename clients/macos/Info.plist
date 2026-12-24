@@ -9,6 +9,7 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.streetlight.pair</string><key>CFBundleURLSchemes</key><array><string>streetlight</string></array></dict></array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Streetlight finds and connects to remote desktops on your local network.</string>

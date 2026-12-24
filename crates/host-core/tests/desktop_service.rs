@@ -2086,3 +2086,44 @@ fn a_locked_pc_shows_and_takes_its_password_only_from_a_device_allowed_to() {
     service.set_device_policy(&fingerprint, Some(Permissions::basic(true, false, false))).unwrap();
     assert!(!service.status().devices[0].unlock);
 }
+
+/// TRUST-2: a link pairs one device without a PIN, with the answer chosen when it was made.
+#[test]
+fn an_invitation_pairs_one_device_once() {
+    use streetlight_proto::invite::Invitation;
+    let host = tempfile::tempdir().unwrap();
+    let mut config = Config::new("invites", host.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let service = Service::open(config, Arc::new(Fake::default())).unwrap();
+    let with = |link: &str, dir: &std::path::Path, expected| Client::connect_pinned(ConnectOptions { host: link.into(), client_name: "scanned".into(),
+        data_dir: dir.into(), caps: client_caps() }, expected).map(|(client, welcome)| { assert!(welcome.paired); client });
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+    let link = service.invite(Approval { remember: true, control: Some(true), keep_secs: Some(3600), ..Default::default() }).unwrap();
+    assert!(service.invitation_left().is_some());
+    // A wrong secret neither pairs nor uses the invitation up.
+    let mut wrong = Invitation::parse(&link).unwrap();
+    wrong.secret = "0".repeat(32);
+    assert!(with(&wrong.link(), first.path(), None).is_err());
+    // Another computer at that address isn't told anything.
+    let mut other = Invitation::parse(&link).unwrap();
+    other.fingerprint = "0".repeat(64);
+    let error = with(&other.link(), first.path(), None).err().unwrap();
+    assert!(error.is::<streetlight_client_core::IdentityChanged>(), "{error:#}");
+    let someone = "1".repeat(64);
+    assert!(with(&link, first.path(), Some(&someone)).is_err());
+    assert!(service.status().devices.is_empty() && service.status().pending.is_none());
+
+    drop(with(&link, first.path(), None).unwrap());
+    let device = service.status().devices.pop().unwrap();
+    assert!(device.permissions.control && device.expires_at == Some(device.paired_at + 3600));
+    assert_eq!(service.invitation_left(), None);
+    assert!(with(&link, second.path(), None).err().unwrap().to_string().contains("used or is too old"));
+    // The device is known now, by its address too.
+    assert!(connect_with_welcome(service.port(), first.path()).1.paired);
+    // Withdrawn before use
+    let link = service.invite(Approval { remember: true, ..Default::default() }).unwrap();
+    service.withdraw_invitation();
+    assert!(with(&link, second.path(), None).is_err());
+    assert_eq!(service.status().devices.len(), 1);
+}

@@ -925,6 +925,15 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_reportPlayback(env:
     })
 }
 
+/// Pairs by a host's link (TRUST-2): {address, fingerprint} to connect with.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_acceptInvitation(env: JNIEnv, _: JObject, link: JString, name: JString, directory: JString) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let (address, fingerprint) = Client::accept_invitation(&string(env, &link)?, &string(env, &name)?, PathBuf::from(string(env, &directory)?))?;
+        output(env, json!({ "address": address, "fingerprint": fingerprint }))
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_support(env: JNIEnv, _: JObject) -> jstring {
     call(env, std::ptr::null_mut(), |env| output(env, streetlight_client_core::support::report()))

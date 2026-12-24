@@ -89,6 +89,21 @@
     </details>
   </section>
 
+  <section id="invite-section" hidden>
+    <h2>Pair a phone or tablet</h2>
+    <p class="muted">Scan a code with the device's camera instead of typing a PIN. Streetlight has to be installed there. Any viewer also takes the link in place of an address.</p>
+    <form class="row" id="invite-form">
+      <button class="primary">Show a code</button>
+      <label><input id="invite-control" type="checkbox"> Let it use the keyboard and mouse</label>
+      <label>Remember it for <select id="invite-keep"><option value="">as long as I want</option><option value="3600">an hour</option><option value="86400">a day</option><option value="604800">a week</option></select></label>
+    </form>
+    <div id="invite" hidden>
+      <svg id="invite-code" role="img" aria-label="Pairing code" style="display:block;width:260px;max-width:100%;background:#fff;border-radius:10px;margin:12px 0"><path id="invite-path" fill="#000"></path></svg>
+      <p id="invite-note" class="muted" role="status"></p>
+      <div class="row"><button id="invite-copy" type="button">Copy link</button><button id="invite-stop" type="button">Stop</button></div>
+    </div>
+  </section>
+
   <section id="history-section" hidden>
     <details id="history-details">
       <summary>Connection history</summary>
@@ -397,6 +412,10 @@ async function refresh() {
   try { s = await api("/api/status"); } catch { return; }
   text($("title"), s.host_name); text($("ver"), "v" + s.version); text($("fp"), s.host_fingerprint);
 
+  $("invite-section").hidden = s.status.invitation === undefined;
+  // A reply from before the code was made says nothing about it.
+  if (invite && Date.now() - invite.made > 2000) showInvite(s.status.invitation);
+
   const pending = s.pending;
   if (pending && pending.owner !== pendingOwner) {
     $("pin").value = ""; $("remember").checked = true; $("guest-chat").checked = false;
@@ -601,6 +620,27 @@ async function loadWake() {
     : off.length ? `Viewers can't wake this PC yet: ${off.map(card => card.name).join(" and ")} isn't set to.`
     : `Viewers may be able to wake this PC. ${cards.map(card => card.name).join(" and ")} doesn't say whether it can.`);
 }
+
+let invite = null;
+$("invite-form").onsubmit = async event => {
+  event.preventDefault();
+  try {
+    invite = await api("/api/invite", {method:"POST", body:JSON.stringify({control:$("invite-control").checked, keep_secs:+$("invite-keep").value || null})});
+    $("invite-code").setAttribute("viewBox", `0 0 ${invite.size} ${invite.size}`);
+    $("invite-path").setAttribute("d", invite.path);
+    invite.made = Date.now();
+    showInvite(invite.seconds);
+  } catch (error) { alert(`The code could not be made: ${error.message}`); }
+};
+// The host says how long it still works, or that it was used.
+function showInvite(left) {
+  if (!invite) return;
+  if (left == null) { invite = null; $("invite").hidden = true; $("invite-path").removeAttribute("d"); return; }
+  $("invite").hidden = false;
+  text($("invite-note"), `Works once, for ${left >= 60 ? `${Math.ceil(left / 60)} minutes` : `${left} seconds`}. Whoever scans it is let in, so show it to nobody else.`);
+}
+$("invite-stop").onclick = async () => { await api("/api/invite", {method:"DELETE"}).catch(() => {}); showInvite(null); };
+$("invite-copy").onclick = () => navigator.clipboard.writeText(invite.link);
 
 async function loadSetup() {
   const checks = await api("/api/setup").catch(() => []);

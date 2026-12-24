@@ -172,6 +172,17 @@ fn controller_reports() {
 }
 
 #[test]
+fn invitation_links() {
+    use streetlight_proto::invite::{Invitation, random_secret};
+    let link = Invitation { fingerprint: "0f".repeat(32), secret: random_secret(), addresses: vec!["10.0.0.2:47800".into()], name: "PC".into() }.link();
+    let seeds = [link.into_bytes()];
+    fuzz("invitation links", |random| {
+        let data = random.changed(&seeds);
+        if let Some(invitation) = Invitation::parse(&String::from_utf8_lossy(&data)) { assert_eq!(Invitation::parse(&invitation.link()), Some(invitation)); }
+    });
+}
+
+#[test]
 fn probes_and_pairing() {
     let (token, cipher) = ([7; 16], MediaCipher::new(&[1; 16]));
     let seeds = [media::plain_probe(&token).to_vec(), media::sealed_probe(&cipher, &token, 3).to_vec()];

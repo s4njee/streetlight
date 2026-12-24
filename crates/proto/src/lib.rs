@@ -4,6 +4,7 @@ pub mod control;
 pub mod audio;
 pub mod video_caps;
 pub mod hdr;
+pub mod invite;
 pub mod cursor;
 pub mod crypto;
 pub mod display_layout;

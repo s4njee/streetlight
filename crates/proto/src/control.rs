@@ -118,6 +118,8 @@ pub const ADAPTIVE_SENDING: u16 = 32;
 /// The host's own choice of pacing and repair, which follow the network while it streams (VIDEO-2,
 /// VIDEO-3), as a `StreamRequest::pace_mbps`. Needs `ADAPTIVE_SENDING`.
 pub const AUTOMATIC_PACING: u32 = u32::MAX;
+/// The host makes invitations (TRUST-2): `ClientMsg::PairInvited`.
+pub const INVITATIONS: u16 = 33;
 /// The controllers one stream has, from all its viewers together.
 pub const MAX_PADS: usize = 4;
 /// The most viewers watching one stream besides the one in control.
@@ -365,6 +367,9 @@ pub enum ClientMsg {
     /// `NETWORK_TEST`: send test traffic at this rate for [`NETWORK_TEST_TIME`], as run `run`.
     /// Answered with `HostMsg::NetworkTest` when it has all gone out.
     TestNetwork { run: u32, kbps: u32 },
+    /// `INVITATIONS`: as `PairStart`, with the secret of an [`crate::invite::Invitation`] for the PIN,
+    /// which the host knows. Answered at once with `HostMsg::PairSpake`.
+    PairInvited { client_name: String, spake: Vec<u8> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

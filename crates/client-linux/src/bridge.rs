@@ -329,6 +329,12 @@ fn handle(msg: Value) {
                 });
             });
         }
+        // A host's link pairs without a PIN (TRUST-2); the page then connects to what comes back.
+        "acceptInvitation" => {
+            let link = args["link"].as_str().unwrap_or_default().to_owned();
+            background(id, move || Client::accept_invitation(&link, &crate::hostname(), crate::data_dir())
+                .map(|(address, fingerprint)| json!({ "address": address, "fingerprint": fingerprint })).map_err(err));
+        }
         "disconnect" => {
             end_stream(None);
             UI.with(|u| {

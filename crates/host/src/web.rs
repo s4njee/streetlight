@@ -444,6 +444,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/setup", get(|| async { Json(tokio::task::spawn_blocking(crate::setup::checks).await.unwrap_or_default()) }))
         .route("/api/game/quit", post(service_quit_game))
         .route("/api/support", get(service_support))
+        .route("/api/invite", post(service_invite).delete(service_withdraw_invitation))
         .route("/api/history", get(service_history).delete(service_clear_history))
         .route("/api/clients/{fp}/expiry", post(service_expiry))
         .fallback(get(static_file).with_state(token))
@@ -476,6 +477,8 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
             "permissions": s.access,
             "chat_room": s.chat_room,
             "files_room": s.files_room,
+            // Seconds a pairing code still works (TRUST-2)
+            "invitation": host.service.invitation_left().map(|left| left.as_secs()),
             "output_name": host.kde.virtual_output(),
             "width": format.map_or(0, |f| f.width),
             "height": format.map_or(0, |f| f.height),
@@ -516,6 +519,36 @@ async fn service_pin(State(host): State<Arc<crate::desktop::Host>>, Json(b): Jso
         None => host.service.respond(owner, None, false, false),
     });
     Json(json!({ "ok": ok }))
+}
+
+#[derive(Deserialize)]
+struct InviteBody {
+    #[serde(default)]
+    control: bool,
+    /// How long the device is kept; None until it is unpaired
+    keep_secs: Option<u64>,
+}
+
+/// A link for one device to pair with, and its QR code as an SVG path (TRUST-2).
+async fn service_invite(State(host): ServiceHost, Json(body): Json<InviteBody>) -> Response {
+    let approval = streetlight_host_core::desktop::Approval { remember: true, control: Some(body.control), keep_secs: body.keep_secs, ..Default::default() };
+    let made = host.service.invite(approval).and_then(|link| { let (size, path) = qr(&link)?; Ok((link, size, path)) });
+    match made {
+        Ok((link, size, path)) => Json(json!({ "link": link, "size": size, "path": path,
+            "seconds": streetlight_host_core::control::INVITATION_TIME.as_secs() })).into_response(),
+        Err(error) => { tracing::warn!("could not make a pairing code: {error:#}"); StatusCode::INTERNAL_SERVER_ERROR.into_response() }
+    }
+}
+
+async fn service_withdraw_invitation(State(host): ServiceHost) -> StatusCode { host.service.withdraw_invitation(); StatusCode::NO_CONTENT }
+
+/// The side of the code with its quiet border, and its dark modules.
+fn qr(text: &str) -> anyhow::Result<(i32, String)> {
+    const BORDER: i32 = 4;
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Low).map_err(|_| anyhow::anyhow!("the link is too long for a code"))?;
+    let mut path = String::new();
+    for y in 0..code.size() { for x in 0..code.size() { if code.get_module(x, y) { path += &format!("M{},{}h1v1h-1z", x + BORDER, y + BORDER); } } }
+    Ok((code.size() + 2 * BORDER, path))
 }
 
 async fn service_sharing(State(host): State<Arc<crate::desktop::Host>>, Json(sharing): Json<Sharing>) -> StatusCode {
@@ -609,11 +642,9 @@ async fn service_expiry(State(host): ServiceHost, Path(fp): Path<String>, Json(e
     }
 }
 
-/// Who has connected, the newest first (TRUST-3).
 /// A support file (UX-4). What goes in is listed here one by one, so a new setting or status that
 /// names a person, a device, an app or an address stays out until someone decides otherwise.
 async fn service_support(State(host): ServiceHost) -> Json<serde_json::Value> {
-    use streetlight_host_core::desktop::DesktopPlatform;
     let s = host.settings();
     let status = host.service.status();
     let gpus = tokio::task::spawn_blocking(crate::gpu::choose::gpus).await.unwrap_or_default();
@@ -638,6 +669,7 @@ async fn service_support(State(host): ServiceHost) -> Json<serde_json::Value> {
     }))
 }
 
+/// Who has connected, the newest first (TRUST-3).
 async fn service_history(State(host): ServiceHost) -> Json<serde_json::Value> {
     Json(host.service.history().into_iter().map(|(visit, live)| {
         let mut entry = json!(visit);

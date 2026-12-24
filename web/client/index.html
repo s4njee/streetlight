@@ -181,7 +181,7 @@ let current = {}, connected = null, activeApp = null, flow = 0;
 async function showHosts() {
   connected = null;
   current = {};
-  const manual = h("input", { type: "text", placeholder: "Host address (e.g. 192.168.1.20)", enterkeyhint: "go",
+  const manual = h("input", { type: "text", placeholder: "Host address (e.g. 192.168.1.20) or pairing link", enterkeyhint: "go",
     onkeydown: e => { if (e.key === "Enter" && manual.value.trim()) connect(manual.value.trim()); } });
   const list = h("div", { class: "grid" }, h("div", { class: "muted" }, h("span", { class: "spinner" }), "  Looking for hosts…"));
   screen("Streetlight", "Hosts",
@@ -262,6 +262,15 @@ function editHost(host) {
 
 async function connect(addr, expected) {
   const id = ++flow;
+  if (/^\s*streetlight:/i.test(addr)) {
+    current = {back: () => { ++flow; showHosts(); }};
+    screen("Pairing", "", h("div", { class: "center" }, h("span", { class: "spinner" }), h("p", { class: "muted" }, "Pairing by the host's link…")));
+    try {
+      const host = await sl.call("acceptInvitation", { link: addr });
+      if (id === flow) return connect(host.address, host.fingerprint);
+    } catch (e) { if (id === flow) { toast(e.message, true); showHosts(); } }
+    return;
+  }
   current = {back: async () => { ++flow; await sl.call("disconnect"); showHosts(); }};
   screen("Connecting", addr, h("div", { class: "center" }, h("span", { class: "spinner" }), h("p", { class: "muted" }, `Connecting to ${addr}…`)));
   try {

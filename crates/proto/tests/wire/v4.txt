@@ -29,6 +29,7 @@ ClientMsg
   Microphone#34(bool)
   ListRoutes#35
   TestNetwork#36{run: u32, kbps: u32}
+  PairInvited#37{client_name: &str, spake: [u8]}
 
 HostMsg
   DesktopCapabilities#9(DesktopCapabilities{codecs: [Hevc#1], mirror: bool, virtual_display: bool, keyboard_mouse: bool, touch: bool, gamepad: bool, audio: bool, extensions: [u16]})

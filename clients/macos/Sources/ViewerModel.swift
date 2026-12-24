@@ -215,9 +215,34 @@ final class ViewerModel: ObservableObject {
     func connect() {
         guard canConnect else { return }
         let target = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if PairingLink.isLink(target) { return accept(target) }
         let expected = hosts.first(where: { $0.address == target && $0.fingerprint != nil })?.fingerprint
             ?? aliases[target.lowercased()]
         dial(target, expected: expected)
+    }
+
+    /// Pairs by a host's link (TRUST-2), then connects as to any saved computer.
+    private func accept(_ link: String) {
+        let id = UUID()
+        generation = id
+        address = ""
+        error = nil
+        hostNote = nil
+        phase = .connecting
+        work.async { [weak self] in
+            let name = Host.current().localizedName ?? "Streetlight for Mac"
+            let result = Result { try PairingLink.accept(link, name: name, directory: CorePeer.dataDirectory) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id else { return }
+                switch result {
+                case let .success(host):
+                    self.updateHosts()
+                    self.address = host.address
+                    self.dial(host.address, expected: host.fingerprint)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func dial(_ target: String, expected: String?) {

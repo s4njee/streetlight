@@ -797,7 +797,7 @@ impl Host for State {
         let selection = !self.config.displays.is_empty() || self.platform.supports_display_selection();
         let mut extensions = if selection { vec![streetlight_proto::control::DISPLAY_SELECTION] } else { vec![] };
         extensions.extend([SESSION_CHAT, streetlight_proto::control::SEALED_PROBE, streetlight_proto::control::ROUTES, streetlight_proto::control::NETWORK_TEST,
-            streetlight_proto::control::ADAPTIVE_SENDING]);
+            streetlight_proto::control::ADAPTIVE_SENDING, streetlight_proto::control::INVITATIONS]);
         if self.config.hardware_video.is_some() { extensions.push(streetlight_proto::control::VIDEO_CAPABILITIES); }
         if self.config.hdr_metadata.is_some() { extensions.push(streetlight_proto::control::HDR10_CAPTURE); }
         if self.platform.supports_apps() {
@@ -1996,6 +1996,21 @@ impl Service {
     pub fn approve(&self, owner: u64, approval: Approval) -> bool {
         self.state.pairing.answer(Some(owner), Some(approval))
     }
+
+    /// A link for one device to pair with, as a QR code, without a PIN (TRUST-2). It replaces the
+    /// last one and works for [`crate::control::INVITATION_TIME`].
+    pub fn invite(&self, approval: Approval) -> Result<String> {
+        let port = self.port();
+        let addresses: Vec<String> = if self.state.config.loopback_only { vec![format!("127.0.0.1:{port}")] }
+            else { streetlight_proto::routes::own()?.into_iter().map(|r| SocketAddr::new(r.address, port).to_string()).collect() };
+        ensure!(!addresses.is_empty(), "this computer has no network address");
+        let secret = self.state.pairing.invite(approval);
+        Ok(streetlight_proto::invite::Invitation { fingerprint: self.fingerprint(), secret, addresses, name: self.state.config.name.clone() }.link())
+    }
+
+    pub fn withdraw_invitation(&self) { self.state.pairing.withdraw_invitation(); }
+
+    pub fn invitation_left(&self) -> Option<Duration> { self.state.pairing.invitation_left() }
 
     /// Keeps a trusted device for `keep_secs` from now, or until it is unpaired (TRUST-4).
     pub fn set_device_expiry(&self, fingerprint: &str, keep_secs: Option<u64>) -> Result<()> {

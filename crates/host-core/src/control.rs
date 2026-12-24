@@ -97,10 +97,17 @@ async fn send_test(conn: &quinn::Connection, run: u32, kbps: u32) -> (u32, u32) 
 }
 
 struct PairGrant { remember: bool, guest_chat: bool }
+/// An invitation someone at the host made (TRUST-2)
+struct Invited { secret: String, approval: Approval, until: Instant }
+
+/// How long an invitation works
+pub const INVITATION_TIME: Duration = Duration::from_secs(300);
+
 struct Pending { prompt: PairPrompt, pin: Option<oneshot::Sender<Approval>> }
 
 pub struct Pairing {
     pending: Mutex<Option<Pending>>,
+    invited: Mutex<Option<Invited>>,
     attempts: Mutex<HashMap<IpAddr, Instant>>,
     connections: Mutex<HashMap<u64, (String, quinn::Connection)>>,
     changes: watch::Sender<u64>,
@@ -108,7 +115,7 @@ pub struct Pairing {
 
 impl Pairing {
     pub fn new(changes: watch::Sender<u64>) -> Self {
-        Self { pending: Mutex::new(None), attempts: Mutex::new(HashMap::new()), connections: Mutex::new(HashMap::new()), changes }
+        Self { pending: Mutex::new(None), invited: Mutex::new(None), attempts: Mutex::new(HashMap::new()), connections: Mutex::new(HashMap::new()), changes }
     }
 
     pub fn disconnect_owner(&self, owner: u64, reason: &'static [u8]) {
@@ -153,6 +160,31 @@ impl Pairing {
         let responded = approval.is_none_or(|a| channel.send(Approval { guest_chat: a.guest_chat && !a.remember, ..a }).is_ok());
         self.notify();
         responded
+    }
+
+    /// Makes an invitation, in place of the last one, and returns its secret. The device that uses
+    /// it is approved with `approval`, whose PIN isn't used.
+    pub fn invite(&self, approval: Approval) -> String {
+        let secret = streetlight_proto::invite::random_secret();
+        *self.invited.lock().unwrap() = Some(Invited { secret: secret.clone(), approval, until: Instant::now() + INVITATION_TIME });
+        secret
+    }
+
+    /// Ends the invitation, if any.
+    pub fn withdraw_invitation(&self) { *self.invited.lock().unwrap() = None; }
+
+    /// How long the invitation still works; None once it was used, withdrawn or too old.
+    pub fn invitation_left(&self) -> Option<Duration> {
+        self.invited.lock().unwrap().as_ref().and_then(|i| i.until.checked_duration_since(Instant::now()))
+    }
+
+    fn invitation(&self) -> Option<String> {
+        self.invited.lock().unwrap().as_ref().filter(|i| i.until > Instant::now()).map(|i| i.secret.clone())
+    }
+
+    /// Uses the invitation up; None when someone else was faster, or it changed.
+    fn accept(&self, secret: &str) -> Option<Approval> {
+        self.invited.lock().unwrap().take_if(|i| i.secret == secret && i.until > Instant::now()).map(|i| i.approval)
     }
 
     /// Ticks the change counter that [`Pairing::subscribe`] watches.
@@ -537,13 +569,27 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 }
                 HostMsg::Pong { client_us, host_us: streetlight_proto::now_us() }
             }
-            ClientMsg::PairStart { .. } | ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::StartCurtain(..) | ClientMsg::StartInputOnly | ClientMsg::ListDisplays if !state.sharing_allowed() => HostMsg::Error("sharing is paused on the host".into()),
+            ClientMsg::PairStart { .. } | ClientMsg::PairInvited { .. } | ClientMsg::Start(_) | ClientMsg::StartDisplay(..) | ClientMsg::StartCurtain(..) | ClientMsg::StartInputOnly | ClientMsg::ListDisplays if !state.sharing_allowed() => HostMsg::Error("sharing is paused on the host".into()),
             ClientMsg::PairStart { client_name, spake } if !paired => {
                 let prompt = PairPrompt { owner: id, client_name, fingerprint: fingerprint.clone() };
                 if let Some(grant) = pair_client(&*state, &conn, &mut tx, &mut inbox, prompt, &certificate, &spake).await? {
                     paired = true;
                     guest = !grant.remember;
                     guest_chat = chat && grant.guest_chat;
+                }
+                continue;
+            }
+            ClientMsg::PairInvited { client_name, spake } if !paired => {
+                let prompt = PairPrompt { owner: id, client_name, fingerprint: fingerprint.clone() };
+                let Some(secret) = state.pairing().invitation() else {
+                    net::send_msg(&mut tx, &HostMsg::Error("this pairing code was used or is too old; show a new one on the host".into())).await?;
+                    continue;
+                };
+                if let Some(grant) = finish_pairing(&*state, &mut tx, &mut inbox, prompt, &certificate, &spake, &secret, || state.pairing().accept(&secret)).await? {
+                    paired = true;
+                    guest = !grant.remember;
+                    guest_chat = chat && grant.guest_chat;
+                    state.pairing().notify();
                 }
                 continue;
             }
@@ -970,14 +1016,23 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
             return Ok(None);
         }
     };
-    let (side, spake_b) = PairSide::host(&approval.pin);
+    let pin = approval.pin.clone();
+    finish_pairing(state, tx, inbox, prompt, certificate, spake, &pin, || Some(approval)).await
+}
+
+/// The exchange once the host knows the PIN or secret. `approve` is asked after the viewer has shown
+/// that it knows it too.
+#[allow(clippy::too_many_arguments)]
+async fn finish_pairing<H: Host>(state: &H, tx: &mut quinn::SendStream, inbox: &mut tokio::sync::mpsc::Receiver<Result<Option<ClientMsg>>>,
+    prompt: PairPrompt, certificate: &[u8], spake: &[u8], secret: &str, approve: impl FnOnce() -> Option<Approval>) -> Result<Option<PairGrant>> {
+    let (side, spake_b) = PairSide::host(secret);
     net::send_msg(tx, &HostMsg::PairSpake { spake: spake_b }).await?;
     let confirm = tokio::time::timeout(Duration::from_secs(10), inbox.recv()).await.context("pair confirmation timed out")?;
     let Some(ClientMsg::PairConfirm { mac }) = confirm.transpose()?.flatten() else { bail!("expected PairConfirm") };
     let peer_fp = &pair::fingerprint(certificate);
     let host_fp = state.identity().fingerprint();
     let key = side.finish(spake).filter(|k| k.verify(pair::CLIENT_ID, peer_fp, &host_fp, &mac));
-    if let Some(key) = key {
+    if let Some((key, approval)) = key.and_then(|key| Some((key, approve()?))) {
         if approval.remember {
             let mut permissions = state.new_device_permissions();
             if let Some(control) = approval.control { permissions.control = control; }

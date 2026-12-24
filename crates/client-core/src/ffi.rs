@@ -1024,6 +1024,18 @@ pub unsafe extern "C" fn sl_stats_json(c: *const Client) -> *mut c_char {
     out_string(serde_json::to_string(&unsafe { &*c }.stats()).unwrap_or_default())
 }
 
+/// Pairs by a host's link and returns {address, fingerprint} to connect with, as JSON (TRUST-2).
+/// Blocks. NULL and `err` when it fails; free either with `sl_string_free`.
+/// # Safety
+/// The strings must be null or NUL-terminated and valid for the call; `err` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_accept_invitation(link: *const c_char, client_name: *const c_char, data_dir: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    match Client::accept_invitation(&cstr(link), &cstr(client_name), PathBuf::from(cstr(data_dir))) {
+        Ok((address, fingerprint)) => out_string(serde_json::json!({ "address": address, "fingerprint": fingerprint }).to_string()),
+        Err(e) => { set_err(err, format!("{e:#}")); ptr::null_mut() }
+    }
+}
+
 /// The core's part of a support file (UX-4), as JSON: nothing in it names a person, a device or a
 /// place. Free with `sl_string_free`.
 #[unsafe(no_mangle)]

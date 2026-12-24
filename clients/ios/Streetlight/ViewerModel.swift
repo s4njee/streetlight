@@ -328,6 +328,7 @@ final class ViewerModel: ObservableObject {
 
     func connect(address text: String, expected: String? = nil) {
         guard phase == .hosts else { return }
+        if PairingLink.isLink(text) { return accept(text) }
         guard let route = ViewerAddress.normalize(text) else {
             issue = "Enter a host name, IPv4 address, or bracketed IPv6 address, optionally with a port."
             return
@@ -337,6 +338,27 @@ final class ViewerModel: ObservableObject {
         issue = nil
         hostNote = nil
         dial(route, expected: expected)
+    }
+
+    /// Pairs by a host's link (TRUST-2), then connects as to any saved desktop.
+    private func accept(_ link: String) {
+        address = ""
+        phase = .connecting
+        issue = nil
+        hostNote = nil
+        let attempt = ViewerAttempt(route: "", expected: nil)
+        current = attempt
+        let name = Self.clientName(UIDevice.current.userInterfaceIdiom == .pad ? "Streetlight iPad" : "Streetlight iPhone")
+        work.async { [weak self] in
+            let result = Result { try PairingLink.accept(link, name: name, directory: ViewerIdentity.directory().path) }
+            DispatchQueue.main.async {
+                guard let self, self.current === attempt else { return }
+                switch result {
+                case let .success(host): self.dial(host.address, expected: host.fingerprint)
+                case let .failure(error): self.end(error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func dial(_ route: String, expected: String?) {

@@ -28,6 +28,7 @@ targets:
       - path: ../apple/ViewerMicrophone.swift
       - path: ../apple/PrivacyScreen.swift
       - path: ../apple/NetworkTest.swift
+      - path: ../apple/PairingLink.swift
       - path: ../apple/StreamHealth.swift
       - path: ../../web/client/index.html
         buildPhase: resources
@@ -71,6 +72,10 @@ targets:
         NSMicrophoneUsageDescription: While you turn the microphone on, Streetlight sends your voice to the desktop you control, for games and calls there.
         # Recordings (DESK-15) go in the app's Documents, which the Files app shows.
         UIFileSharingEnabled: true
+        # A host's QR code (TRUST-2), which the Camera app opens here
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.streetlight.pair
+            CFBundleURLSchemes: [streetlight]
         LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true
         GCSupportedGameControllers:

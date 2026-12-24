@@ -89,7 +89,7 @@ check("app grant taken away", code == 204 and not call("GET", "/api/status")[1][
 check("stream kept: only the app grant changed", call("GET", "/api/status")[1]["status"]["streaming"])
 code, _ = call("PUT", "/api/clients/" + dev["fingerprint"], {**dev["permissions"], "control": False})
 after = call("GET", "/api/status")[1]["clients"][0]
-check("control off takes controllers with it", code == 204 and not after["permissions"]["control"] and not after["gamepad"])
+check("control off leaves controllers, which are their own grant (GAME-13)", code == 204 and not after["permissions"]["control"] and after["gamepad"])
 PY
 ./target/release/streetlight-host files status | head -3
 if grep -E 'WARN|ERROR' "$S/host.log"; then echo "FAIL: the host logged warnings"; exit 1; fi

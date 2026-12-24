@@ -18,6 +18,7 @@ struct ViewerRoot: View {
     @ScaledMetric(relativeTo: .body) private var addressLineHeight: CGFloat = 24
     @State private var browse = false
     @State private var reset = false
+    @State private var pairing: PairingLink?
     @State private var editing: SavedViewerHost?
     @State private var trackpad: SavedViewerHost?
     @State private var diagnostics: ViewerDiagnostics?
@@ -91,6 +92,15 @@ struct ViewerRoot: View {
             Button("Reset pairing", role: .destructive) { model.resetTrust() }
         } message: {
             Text("This removes saved desktops and creates a new viewer identity. You’ll need to pair again.")
+        }
+        .onOpenURL { url in
+            if model.phase == .hosts { pairing = PairingLink(url.absoluteString) }
+        }
+        .alert("Pair with this computer?", isPresented: Binding(get: { pairing != nil }, set: { if !$0 { pairing = nil } }), presenting: pairing) { link in
+            Button("Pair") { dial(link.text) }
+            Button("Cancel", role: .cancel) {}
+        } message: { link in
+            Text("The link is for “\(link.name)” at \(link.address). Only go on if you just opened it from your own computer’s code.")
         }
         .sheet(item: $editing) { entry in
             HostProfileEditor(host: entry) { alias, address in

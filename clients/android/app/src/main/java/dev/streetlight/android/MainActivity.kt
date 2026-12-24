@@ -100,12 +100,28 @@ private val Colors = darkColorScheme(primary = Amber, background = Canvas, surfa
 
 class MainActivity : ComponentActivity() {
     internal val viewer by viewModels<ViewerModel>()
+    private var pairing by mutableStateOf<PairingLink?>(null)
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        if (viewer.phase == ViewerModel.Phase.Idle) pairing = intent.dataString?.let(PairingLink::parse)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Not again when Android recreates the activity.
+        if (savedInstanceState == null) pairing = intent?.dataString?.let(PairingLink::parse)
         // Streetlight uses its dark palette even if Android's system theme is light.
         val darkBars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = darkBars, navigationBarStyle = darkBars)
         setContent {
+            pairing?.let { link ->
+                androidx.compose.material3.AlertDialog(onDismissRequest = { pairing = null },
+                    title = { Text("Pair with this computer?") },
+                    text = { Text("The link is for “${link.name}” at ${link.address}. Only go on if you just opened it from your own computer’s code.") },
+                    confirmButton = { TextButton(onClick = { pairing = null; viewer.accept(link.text) }) { Text("Pair") } },
+                    dismissButton = { TextButton(onClick = { pairing = null }) { Text("Cancel") } })
+            }
             val viewing = viewer.phase == ViewerModel.Phase.Viewing
             var immersive by remember { mutableStateOf(false) }
             DisposableEffect(viewing) {
@@ -287,7 +303,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                     } else when (phase) {
                         ViewerModel.Phase.Idle -> {
                             Text("Connect to a computer", style = MaterialTheme.typography.headlineSmall)
-                            Text("Enter a Streetlight host address. New connections start view-only.", color = Muted)
+                            Text("Enter a Streetlight host address, or paste its pairing link. New connections start view-only.", color = Muted)
                             OutlinedTextField(value = model.address, onValueChange = { model.address = it },
                                 label = { Text("Host address") }, placeholder = { Text("hostname or IP:port") },
                                 modifier = Modifier.fillMaxWidth(), singleLine = true,
