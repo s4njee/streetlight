@@ -514,9 +514,13 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { JSONObject(RustBindings.acceptInvitation(link, Build.MODEL.take(60), dataDir.absolutePath)) }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (failure: Throwable) {
+            } catch (failure: Exception) {
                 phase = Phase.Idle
                 error = reason(failure)
+                return@launch
+            } catch (_: LinkageError) {
+                phase = Phase.Idle
+                error = "Could not load the Streetlight native library."
                 return@launch
             }
             phase = Phase.Idle
