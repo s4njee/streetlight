@@ -69,6 +69,7 @@ Streetlight does it the other way round:
 |---|---|---|
 | **KDE Plasma 6, Wayland** | New monitors (one, or a copy of the viewer's layout), existing monitors (one or all), apps, games and the libraries of Steam, Lutris, Heroic and RetroArch, with sound up to 7.1 (a temporary surround sink when the PC's own has fewer speakers), on the viewer only if you like, and all input. A privacy screen turns the PC's own monitors off. A device you allow can unlock a locked PC | An AMD GPU with VA-API |
 | **macOS 14 or newer** | Existing displays, with sound, keyboard and mouse | Screen recording permission, and Accessibility for control |
+| **Any Linux, or no desktop at all** | Games in gamescope, with sound, keyboard, mouse and controllers: `serve --games` | PipeWire, gamescope and an AMD GPU with VA-API. Tested with a test cube, not yet with Steam |
 | Other Wayland desktops | One existing monitor, up to 1080p at 30 Hz, without sound | A suitable desktop portal, and VA-API. Experimental: `serve --portal` |
 
 ### Viewers
@@ -381,6 +382,7 @@ scripts/privacy-desk.sh                                 # the privacy screen and
 scripts/lock-desk.sh                                    # unlocking from a viewer, with a made-up password, in a hidden KWin
 scripts/hidden-desktop.sh scripts/web-api.sh             # the host page's API, on a hidden desktop
 scripts/pair-desk.sh                                    # pairing by notification and by link, and the tray
+scripts/games-only.sh                                   # games from a host with no desktop
 scripts/text-desk.sh                                    # accents, Japanese, emoji and corrections typed, in a hidden KWin
 ```
 
