@@ -44,6 +44,7 @@ internal object RustBindings {
     external fun touchInput(handle: Long, generation: Long, pad: Long, id: Int): Boolean
     external fun gameSettings(handle: Long, app: String, settings: String?): String
     external fun stats(handle: Long): String
+    external fun support(): String
     external fun reportPlayback(handle: Long, decoded: Long, errors: Long)
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
     external fun pollPcm(handle: Long, generation: Long, out: ByteBuffer): Int

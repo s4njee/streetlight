@@ -442,6 +442,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/wake", get(service_wake))
         .route("/api/gpus", get(|| async { Json(tokio::task::spawn_blocking(crate::gpu::choose::gpus).await.unwrap_or_default()) }))
         .route("/api/game/quit", post(service_quit_game))
+        .route("/api/support", get(service_support))
         .route("/api/history", get(service_history).delete(service_clear_history))
         .route("/api/clients/{fp}/expiry", post(service_expiry))
         .fallback(get(static_file).with_state(token))
@@ -608,6 +609,34 @@ async fn service_expiry(State(host): ServiceHost, Path(fp): Path<String>, Json(e
 }
 
 /// Who has connected, the newest first (TRUST-3).
+/// A support file (UX-4). What goes in is listed here one by one, so a new setting or status that
+/// names a person, a device, an app or an address stays out until someone decides otherwise.
+async fn service_support(State(host): ServiceHost) -> Json<serde_json::Value> {
+    use streetlight_host_core::desktop::DesktopPlatform;
+    let s = host.settings();
+    let status = host.service.status();
+    let gpus = tokio::task::spawn_blocking(crate::gpu::choose::gpus).await.unwrap_or_default();
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let system = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let system = system.lines().find_map(|line| line.strip_prefix("PRETTY_NAME=")).unwrap_or_default().trim_matches('"').to_owned();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "system": system,
+        "kernel": kernel.trim(),
+        "gpus": gpus,
+        "settings": {
+            "gpu": if s.render_node.is_empty() { "automatic" } else { &s.render_node },
+            "max_bitrate_kbps": s.max_bitrate_kbps, "rc_mode": s.rc_mode, "embed_cursor": s.embed_cursor,
+            "adaptive_bitrate": s.adaptive_bitrate, "hdr": s.hdr_metadata.is_some(), "surround_sink": s.surround_sink,
+            "private_audio": s.private_audio, "game_keepalive_secs": s.game_keepalive_secs,
+            "reconnect_grace_secs": s.reconnect_grace_secs,
+        },
+        "streaming": status.format.is_some(),
+        "watchers": status.watchers.len(),
+        "events": streetlight_proto::support::log(),
+    }))
+}
+
 async fn service_history(State(host): ServiceHost) -> Json<serde_json::Value> {
     Json(host.service.history().into_iter().map(|(visit, live)| {
         let mut entry = json!(visit);

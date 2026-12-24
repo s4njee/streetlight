@@ -371,6 +371,23 @@ fn handle(msg: Value) {
                 None => Value::Null,
             }));
         }
+        // A support file in Downloads (UX-4); returns its path.
+        "saveSupport" => background(id, || {
+            let mut report = core::support::report();
+            let settings = Settings::load();
+            report["viewer"] = json!({
+                "gtk": format!("{}.{}.{}", gtk4::major_version(), gtk4::minor_version(), gtk4::micro_version()),
+                "hdr_supported": crate::decode::supports_hdr(), "sharp_supported": crate::decode::supports_full_chroma(),
+                "resolution": settings.resolution, "fps": settings.fps, "bitrate_kbps": settings.bitrate_kbps, "codec": settings.codec,
+                "hdr": settings.hdr, "fec_percent": settings.fec_percent, "pace_mbps": settings.pace_mbps,
+                "virtual_display": settings.virtual_display, "pacing": settings.pacing,
+            });
+            let folder = glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let path = folder.join(format!("streetlight-viewer-support-{now}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            Ok(json!(path))
+        }),
         "getSettings" => {
             let mut settings=json!(Settings::load());settings["hdr_supported"]=json!(crate::decode::supports_hdr());
             // Sharp text needs the host's H.264 4:4:4 too: a host without it streams plain H.264.

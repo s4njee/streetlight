@@ -1024,6 +1024,13 @@ pub unsafe extern "C" fn sl_stats_json(c: *const Client) -> *mut c_char {
     out_string(serde_json::to_string(&unsafe { &*c }.stats()).unwrap_or_default())
 }
 
+/// The core's part of a support file (UX-4), as JSON: nothing in it names a person, a device or a
+/// place. Free with `sl_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sl_support_json() -> *mut c_char {
+    out_string(serde_json::to_string_pretty(&crate::support::report()).unwrap_or_default())
+}
+
 /// NULL while the stream is healthy, otherwise the reason it ended.
 /// # Safety
 /// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.

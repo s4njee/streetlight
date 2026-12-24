@@ -14,6 +14,8 @@ pub mod media;
 pub mod net;
 pub mod pair;
 pub mod routes;
+#[cfg(feature = "support")]
+pub mod support;
 pub mod transfer;
 #[cfg(feature = "net")]
 pub mod wake;

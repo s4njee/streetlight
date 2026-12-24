@@ -412,9 +412,9 @@ pub fn print_stats(c: &core::Client) {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter)).with(core::support::Recorder).init();
     let args = parse();
     if args.list_displays {
         let client = connect_cli(&resolve_host(args.host)?)?;

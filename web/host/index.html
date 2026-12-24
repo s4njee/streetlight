@@ -91,6 +91,12 @@
     </details>
   </section>
 
+  <section id="support-section" hidden>
+    <h2>Support file</h2>
+    <p class="muted">Versions, the GPU, stream settings and the latest events by number, for a bug report. No names, addresses, PINs, keys or pictures. Every viewer can save one of its own.</p>
+    <div class="row"><button id="support">Save support file</button></div>
+  </section>
+
   <section id="session-chat" hidden>
     <details id="chat-details">
       <summary>Session chat</summary>
@@ -363,7 +369,7 @@ async function loadHistory() {
   let visits;
   try { visits = await api("/api/history"); } catch { return; }
   if (!Array.isArray(visits)) return;
-  $("history-section").hidden = false;
+  $("history-section").hidden = $("support-section").hidden = false;
   $("nohistory").hidden = visits.length > 0;
   const now = Date.now() / 1000;
   const rows = visits.map(v => {
@@ -493,6 +499,16 @@ function showPairChoices() {
   $("keep-label").hidden = $("allow-control").parentElement.hidden = !remember;
 }
 $("remember").onchange = showPairChoices;
+$("support").onclick = async () => {
+  try {
+    const report = JSON.stringify(await api("/api/support"), null, 2);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([report], { type: "application/json" }));
+    link.download = "streetlight-host-support.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) { alert(`The support file could not be made: ${error.message}`); }
+};
 $("history-details").ontoggle = () => { if ($("history-details").open) void loadHistory(); };
 $("history-clear").onclick = async () => {
   if (!confirm("Clear the connection history?")) return;

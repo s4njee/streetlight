@@ -926,6 +926,11 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_reportPlayback(env:
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_support(env: JNIEnv, _: JObject) -> jstring {
+    call(env, std::ptr::null_mut(), |env| output(env, streetlight_client_core::support::report()))
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_stats(
     env: JNIEnv,
     _: JObject,

@@ -17,6 +17,9 @@ struct StreetlightApp: App {
                 .onAppear { delegate.model = model; delegate.host = host }
         }
         .defaultSize(width: 1080, height: 690)
+        .commands {
+            CommandGroup(after: .help) { Button("Save Support File…") { SupportFile.save() } }
+        }
         Window("Share this Mac", id: "share") {
             MacHostWindow(host: host).frame(minWidth: 550, minHeight: 470)
                 .preferredColorScheme(.dark)

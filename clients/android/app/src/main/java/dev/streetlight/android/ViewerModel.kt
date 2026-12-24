@@ -1480,7 +1480,9 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
             else -> snapshot(DiagnosticOutcome.IN_PROGRESS)
         }
         val env = DiagnosticEnvironment.read(getApplication())
-        return report.render(env)
+        // The core's latest events: places in the source and numbers, no text (UX-4)
+        val events = runCatching { JSONObject(RustBindings.support()).getJSONArray("events") }.getOrNull()
+        return report.render(env) + List(events?.length() ?: 0) { "\n" + events!!.getString(it) }.joinToString("")
     }
 
     override fun onCleared() {

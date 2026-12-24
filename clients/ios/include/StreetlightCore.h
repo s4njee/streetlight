@@ -132,6 +132,8 @@ void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us
 void sl_report_playback(const SLClient *c, uint64_t decoded, uint64_t errors);
 // Among the numbers, health: {lines: [text], problem: text or null}, to show as they are.
 char *sl_stats_json(const SLClient *c);
+// The core's part of a support file, as JSON, with nothing private in it.
+char *sl_support_json(void);
 char *sl_stopped_reason(const SLClient *c);
 char *sl_known_hosts_json(const char *data_dir);
 void sl_forget_host(const char *data_dir, const char *fingerprint);

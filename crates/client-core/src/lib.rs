@@ -21,6 +21,7 @@ pub mod games;
 pub mod touch;
 pub mod network_test;
 pub mod health;
+pub mod support;
 mod pacing;
 pub use pacing::Pacing;
 
@@ -475,6 +476,7 @@ impl Client {
         expected: Option<&str>,
         forwarded: Option<(SocketAddr, SocketAddr)>,
     ) -> Result<(Self, Welcome)> {
+        support::start();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("sl-net").build()?;
         let identity = Identity::load_or_create(&opts.data_dir, "client")?;
         let our_fp = identity.fingerprint();
@@ -1572,6 +1574,7 @@ impl Client {
         s.present_ms = s.queue_to_present_ms;
         s.rtt_ms = self.shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
         s.health = self.shared.health.lock().unwrap().note(Instant::now(), &s);
+        support::note(&s);
         s
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import StreetlightCore
 import SwiftUI
 import VideoToolbox
 
@@ -27,6 +28,8 @@ struct ViewerDiagnostics: Encodable, Identifiable {
     let picture: Picture?
     let access: Access?
     let timing: Timing?
+    /// The core's latest events: places in the source and numbers, no text (UX-4)
+    let events: [String]
 
     // SwiftUI's presentation identity is local UI state and not in the export.
     var id: String { text }
@@ -39,6 +42,8 @@ struct ViewerDiagnostics: Encodable, Identifiable {
     }
 
     @MainActor init(_ model: ViewerModel) {
+        struct Core: Decodable { let events: [String] }
+        events = (CoreClient.take(sl_support_json()).flatMap { try? JSONDecoder().decode(Core.self, from: Data($0.utf8)) })?.events ?? []
         let bundle = Bundle.main
         appVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
         build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Unknown"

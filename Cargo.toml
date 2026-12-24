@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-streetlight-proto = { path = "crates/proto", features = ["net"] }
+streetlight-proto = { path = "crates/proto", features = ["net", "support"] }
 streetlight-client-core = { path = "crates/client-core" }
 streetlight-file-io = { path = "crates/file-io" }
 anyhow = "1"

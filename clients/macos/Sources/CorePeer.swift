@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import StreetlightCore
 
@@ -435,4 +436,18 @@ private let receiveAudio: sl_audio_cb = { context, bytes, count in
     guard let context, let bytes, count > 0 else { return }
     let media = Unmanaged<DesktopMedia>.fromOpaque(context).takeUnretainedValue()
     media.audio(UnsafeBufferPointer(start: bytes, count: count))
+}
+
+/// The viewer's support file (UX-4): numbers and events, no names, addresses, PINs or pictures.
+enum SupportFile {
+    static func save() {
+        guard let pointer = sl_support_json() else { return }
+        let report = String(cString: pointer)
+        sl_string_free(pointer)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Streetlight viewer support.json"
+        panel.message = "Versions, stream numbers and events. No names, addresses, PINs or pictures."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try report.write(to: url, atomically: true, encoding: .utf8) } catch { NSAlert(error: error).runModal() }
+    }
 }

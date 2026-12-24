@@ -779,7 +779,11 @@ async function showSettings() {
       h("button", { class: "btn primary", onclick: async () => {
         try { await sl.call("setSettings", s); } catch (e) { return toast(e.message, true); }
         toast("Saved"); back(); } }, "Save"),
-      h("button", { class: "btn", onclick: back }, "Cancel")));
+      h("button", { class: "btn", onclick: back }, "Cancel"),
+      // UX-4: numbers and events only, no names, addresses, PINs or pictures
+      h("button", { class: "btn", title: "Version, stream numbers and events. No names, addresses, PINs or pictures.", onclick: async () => {
+        try { toast(`Saved ${await sl.call("saveSupport")}`); } catch (e) { toast(e.message, true); }
+      } }, "Save support file")));
 }
 
 /* ---- boot ------------------------------------------------------------------------------- */

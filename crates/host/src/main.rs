@@ -26,9 +26,9 @@ const USAGE: &str = "usage:
                                         --input-test sends keys, pointer, wheel and a tap to CMD through gamescope's libei";
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter)).with(streetlight_proto::support::Recorder).init();
     // `args()` would panic on a game argument that isn't UTF-8; `steam-run` reads the originals.
     let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
