@@ -230,7 +230,7 @@ final class StreamNSView: NSView {
             })
         }
         escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window, event.keyCode == 53,
+            guard let self, let window = self.window, event.window === window, event.keyCode == 53, ReleaseShortcut.escapeReleases || !self.takingInput,
                   window.styleMask.contains(.fullScreen) else { return event }
             self.disarm()
             window.toggleFullScreen(nil)
@@ -375,7 +375,9 @@ final class StreamNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard takingInput else { super.keyDown(with: event); return }
-        if event.keyCode == 53 { disarm(); return } // Escape is always local while controlling.
+        // Ctrl+Option+Shift+Z always releases control; Escape does unless the setting sends it to the host.
+        if ReleaseShortcut.matches(event.keyCode, event.modifierFlags) { disarm(); return }
+        if event.keyCode == 53, ReleaseShortcut.escapeReleases { disarm(); return }
         guard !event.isARepeat, let code = DesktopKeys.evdev[event.keyCode] else { return }
         input.key(code, true)
     }

@@ -44,6 +44,7 @@ internal class RemoteViewport(context: Context, initialSpec: VideoSpec, private 
         override fun key(code: Int, down: Boolean) = send("Key", "code" to code, "down" to down)
         override fun retype(old: String, new: String) = model.retype(spec.generation, old, new)
     })
+    init { keyboard.onRelease = model::pauseControl }
     private var cursor: Point? = null
     private var pending: Pair<Int, Int>? = null
     private var sent: Pair<Int, Int>? = null

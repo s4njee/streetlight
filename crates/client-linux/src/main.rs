@@ -16,6 +16,7 @@ mod dualsense;
 mod session;
 mod selftest;
 mod settings;
+mod shortcuts;
 mod microphone;
 mod monitors;
 mod view;

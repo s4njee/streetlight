@@ -153,6 +153,7 @@ internal class RemotePadView(context: Context, private val pad: RemotePad) : Vie
         override fun key(code: Int, down: Boolean) = pad.send("Key", "code" to code, "down" to down)
         override fun retype(old: String, new: String) = pad.retype(old, new)
     })
+    init { keyboard.onRelease = pad::close }
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var fingers = 0

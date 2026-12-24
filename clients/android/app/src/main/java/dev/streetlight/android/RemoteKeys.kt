@@ -36,6 +36,10 @@ internal object RemoteKeys {
         return value.map { ascii[it] ?: return null }
     }
 
+    /** Ctrl+Alt+Shift+Z, which always lets go of the host (UX-5) */
+    fun releasesControl(event: KeyEvent) =
+        event.keyCode == KeyEvent.KEYCODE_Z && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
+
     fun physical(event: KeyEvent): Int? {
         // Always leave Android's system navigation/media events to Android.
         if (event.isSystem || event.keyCode == KeyEvent.KEYCODE_BACK) return null

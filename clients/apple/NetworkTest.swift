@@ -1,4 +1,5 @@
 import Foundation
+import StreetlightCore
 
 /// What a test of the network to a saved host found (REACH-4).
 struct NetworkTest: Decodable {

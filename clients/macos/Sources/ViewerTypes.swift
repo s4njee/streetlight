@@ -223,3 +223,15 @@ struct DesktopScroll {
         return result
     }
 }
+
+/// How the keyboard is given back to this Mac (UX-5).
+enum ReleaseShortcut {
+    static let escapeKey = "escapeReleasesControl"
+    /// Unless the person chose to send Escape to the host
+    static var escapeReleases: Bool { UserDefaults.standard.object(forKey: escapeKey) as? Bool ?? true }
+
+    /// Ctrl+Option+Shift+Z, which can't be changed, so there is always a way out
+    static func matches(_ keyCode: UInt16, _ modifiers: NSEvent.ModifierFlags) -> Bool {
+        keyCode == 6 && modifiers.isSuperset(of: [.control, .option, .shift])
+    }
+}

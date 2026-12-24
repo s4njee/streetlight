@@ -336,6 +336,7 @@ final class ViewerViewport: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         guard forwarding, let input, input.controlArmed else { return presses }
         return presses.filter { press in
             guard let key = press.key, let code = evdevCode(for: key) else { return true }
+            if down, key.releasesControl { input.pauseControl(); return false }
             // Leave application switching, system search and window commands to iOS.
             let reserved: Set<UIKeyboardHIDUsage> = [.keyboardTab, .keyboardSpacebar, .keyboardH, .keyboardM, .keyboardQ]
             if down, key.modifierFlags.contains(.command), reserved.contains(key.keyCode) {

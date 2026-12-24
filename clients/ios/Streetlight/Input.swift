@@ -151,6 +151,13 @@ func evdevCode(for key: UIKey) -> UInt16? {
     return hidToEvdev[usage]
 }
 
+extension UIKey {
+    /// Ctrl+Option+Shift+Z lets go of the host (UX-5).
+    var releasesControl: Bool {
+        keyCode == .keyboardZ && modifierFlags.isSuperset(of: [.control, .alternate, .shift])
+    }
+}
+
 /// Mice (relative motion while the pointer is locked) and game controllers.
 final class PeripheralInput {
     weak var client: CoreClient?

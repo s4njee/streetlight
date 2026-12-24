@@ -23,6 +23,8 @@ internal class RemoteKeyboard(private val view: View, private val link: Link) {
 
     private var requested = false
     private val keys = mutableSetOf<Int>()
+    /** Ctrl+Alt+Shift+Z lets go of the host, whatever has its keyboard (UX-5). */
+    var onRelease: () -> Unit = {}
     var nextModifiers by mutableStateOf(emptySet<Int>())
         private set
     private val chordModifiers = mutableMapOf<Int, List<Int>>()
@@ -69,6 +71,7 @@ internal class RemoteKeyboard(private val view: View, private val link: Link) {
     }
 
     fun pressed(event: KeyEvent): Boolean {
+        if (link.live && RemoteKeys.releasesControl(event)) { onRelease(); return true }
         val code = RemoteKeys.physical(event)
         if (code != null && link.live) {
             if (event.repeatCount == 0 && code !in physicalModifiers && nextModifiers.isNotEmpty()) {

@@ -13,6 +13,7 @@ use streetlight_client_core::{Client, InputEvent, MouseButton, ColorSpace, Recor
 use anyhow::Context;
 
 use crate::decode::Picture;
+use crate::shortcuts::{Action, Shortcuts};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Viewport { x: f64, y: f64, w: f64, h: f64 }
@@ -264,6 +265,10 @@ pub struct StreamView {
     color: RefCell<gdk::ColorState>,
     pressed: RefCell<HashSet<u32>>,
     input_enabled: Cell<bool>,
+    /// Control was released with its shortcut: nothing goes to the host until a click on the picture (UX-5).
+    released: Cell<bool>,
+    released_note: gtk4::Label,
+    shortcuts: RefCell<Shortcuts>,
     relative_allowed: Cell<bool>,
     pointer_lock: RefCell<Option<crate::pointer_lock::PointerLock>>,
     /// The lock was taken because an app on the host hid its pointer, and goes when it shows it.
@@ -301,7 +306,7 @@ impl StreamView {
         cursor_layer.put(&cursor_picture,0.0,0.0);root.add_overlay(&cursor_layer);
 
         let controls = gtk4::MenuButton::builder().icon_name("emblem-system-symbolic")
-            .tooltip_text("Viewer options (Ctrl+Alt+Shift+V)").halign(gtk4::Align::End)
+            .tooltip_text("Viewer options").halign(gtk4::Align::End)
             .valign(gtk4::Align::Start).margin_end(8).margin_top(8).visible(false).build();
         root.add_overlay(&controls);
         let rec = gtk4::Label::builder().halign(gtk4::Align::Start).valign(gtk4::Align::Start)
@@ -315,6 +320,10 @@ impl StreamView {
             .margin_end(12).margin_top(12).visible(false).can_target(false).build();
         mic.set_markup("<span background=\"#c62828\" foreground=\"white\" weight=\"bold\"> ● MICROPHONE ON </span>");
         root.add_overlay(&mic);
+        let released_note = gtk4::Label::builder().halign(gtk4::Align::Center).valign(gtk4::Align::End)
+            .margin_bottom(12).can_target(false).visible(false).build();
+        released_note.set_markup("<span background=\"#333333\" foreground=\"white\"> Control released. Click the picture to take it back. </span>");
+        root.add_overlay(&released_note);
         let v = Rc::new(Self {
             root, offload, pixels, controls, pixel_mode: Cell::new(false),
             pan: Cell::new((0.0, 0.0)), buttons: RefCell::new(Vec::new()),
@@ -330,6 +339,9 @@ impl StreamView {
             color: RefCell::new(gdk::ColorState::srgb()),
             pressed: RefCell::new(HashSet::new()),
             input_enabled: Cell::new(true),
+            released: Cell::new(false),
+            released_note,
+            shortcuts: RefCell::new(Shortcuts::new(&Default::default())),
             relative_allowed: Cell::new(true),
             pointer_lock: RefCell::new(None),
             lock_automatic: Cell::new(false),
@@ -392,6 +404,8 @@ impl StreamView {
             self.pixels.update(None);
             self.release_all_keys();
         }
+        self.set_released(false);
+        *self.shortcuts.borrow_mut() = Shortcuts::new(&crate::settings::Settings::load().shortcuts);
         *self.client.borrow_mut() = client;
         self.root.grab_focus();
     }
@@ -710,13 +724,20 @@ impl StreamView {
         let popover = gtk4::Popover::new();
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         let options = [
-            "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen (F11)", "Refresh picture",
+            "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen", "Refresh picture",
             "Economy · up to 4 Mbps", "Balanced · up to 10 Mbps", "Sharp · up to 20 Mbps",
-            "Send Escape", "Send Alt–Tab", "Send Super–Space", "Clipboard and chat (Ctrl+Alt+Shift+C)",
-            "Record, or stop (Ctrl+Alt+Shift+R)", "Return / disconnect",
+            "Send Escape", "Send Alt–Tab", "Send Super–Space", "Clipboard and chat",
+            "Record, or stop", "Return / disconnect",
         ];
         for (i, label) in options.into_iter().enumerate() {
             let button = gtk4::Button::with_label(label);
+            let action = match i { 2 => Some(Action::Fullscreen), 10 => Some(Action::Panel), 11 => Some(Action::Record), 12 => Some(Action::Leave), _ => None };
+            if let Some(action) = action {
+                let (weak, button) = (Rc::downgrade(self), button.downgrade());
+                popover.connect_show(move |_| if let (Some(view), Some(button)) = (weak.upgrade(), button.upgrade()) {
+                    button.set_label(&format!("{label} ({})", view.shortcuts.borrow().label(action)));
+                });
+            }
             if i == 1 { button.set_tooltip_text(Some("Scroll to pan in view-only, or hold Alt while scrolling")); }
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -810,7 +831,7 @@ impl StreamView {
         let (x,y)=self.local_pointer.get().map(|(x,y)|(x-f64::from(bitmap.hotspot_x)*sx,y-f64::from(bitmap.hotspot_y)*sy))
             .unwrap_or((r.x+(f64::from(p.x)-f64::from(bitmap.hotspot_x))*sx,r.y+(f64::from(p.y)-f64::from(bitmap.hotspot_y))*sy));
         self.cursor_layer.move_(&self.cursor_picture,x,y);
-        if self.input_enabled.get() {
+        if self.takes_input() {
             let hide = self.local_pointer.get().is_some() || self.pointer_lock.borrow().as_ref().is_some_and(|p| p.active());
             self.root.set_cursor_from_name(hide.then_some("none"));
         }
@@ -825,7 +846,7 @@ impl StreamView {
         if !captured { self.capture_declined.set(false); }
         let requested = self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested());
         if captured && !requested {
-            if self.capture_declined.get() || !self.input_enabled.get() || !self.relative_allowed.get() || self.panel_open.get()
+            if self.capture_declined.get() || !self.takes_input() || !self.relative_allowed.get() || self.panel_open.get()
                 || !self.window_active() || !self.root.has_focus() || self.local_pointer.get().is_none() { return; }
             self.toggle_pointer_lock();
             let locked = self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested());
@@ -864,9 +885,9 @@ impl StreamView {
     }
 
     pub fn toggle_pointer_lock(self: &Rc<Self>) {
-        if !self.input_enabled.get() || !self.relative_allowed.get() || !self.streaming() { return; }
+        if !self.takes_input() || !self.relative_allowed.get() || !self.streaming() { return; }
         if self.pointer_lock.borrow().as_ref().is_some_and(|p| p.requested()) && self.lock_automatic.replace(false) {
-            // Ctrl+Alt+Shift+M lets go of a capture; the next one waits for the host to show its pointer.
+            // The shortcut lets go of a capture; the next one waits for the host to show its pointer.
             self.capture_declined.set(true);
         }
         let mut pointer=self.pointer_lock.borrow_mut();
@@ -907,12 +928,40 @@ impl StreamView {
         if !on { self.pointer_lock.borrow_mut().take(); self.root.set_cursor_from_name(None); }
     }
 
+    fn takes_input(&self) -> bool { self.input_enabled.get() && !self.released.get() }
+
+    /// Stops sending the keyboard and mouse, or starts again.
+    fn set_released(&self, released: bool) {
+        if released {
+            self.release_all_keys();
+            self.pointer_lock.borrow_mut().take();
+            self.local_pointer.set(None);
+            self.root.set_cursor_from_name(None);
+        }
+        self.released.set(released);
+        self.released_note.set_visible(released);
+    }
+
+    /// Does what one of the viewer's own shortcuts asks for.
+    fn shortcut(self: &Rc<Self>, action: Action) {
+        self.release_all_keys();
+        match action {
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Options => { self.controls.set_visible(true); self.controls.popup(); }
+            Action::Panel => self.open_panel(),
+            Action::Record => self.toggle_recording(),
+            Action::Pointer => self.toggle_pointer_lock(),
+            Action::Leave => if let Some(cb) = self.on_escape.borrow().as_ref() { cb(); },
+            Action::Release => if self.input_enabled.get() { self.set_released(true); },
+        }
+    }
+
     fn window_active(&self) -> bool {
         self.root.root().and_downcast::<gtk4::Window>().is_some_and(|w| w.is_active())
     }
 
     fn send(&self, ev: InputEvent) {
-        if !self.input_enabled.get() {
+        if !self.takes_input() {
             return;
         }
         if let Some(c) = self.client.borrow().as_ref() {
@@ -963,35 +1012,9 @@ impl StreamView {
             if !v.streaming() || !v.root.has_focus() || !v.window_active() {
                 return glib::Propagation::Proceed;
             }
-            if keyval == gdk::Key::F11 {
-                v.toggle_fullscreen();
-                return glib::Propagation::Stop;
-            }
-            // Ctrl+Alt+Shift+Q leaves the stream.
-            let combo = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK;
-            if state.contains(combo) && keyval.to_lower() == gdk::Key::v {
-                v.release_all_keys();
-                v.controls.set_visible(true);
-                v.controls.popup();
-                return glib::Propagation::Stop;
-            }
-            if state.contains(combo) && keyval.to_lower() == gdk::Key::c {
-                v.open_panel(); return glib::Propagation::Stop;
-            }
-            if state.contains(combo) && keyval.to_lower() == gdk::Key::r {
-                v.toggle_recording(); return glib::Propagation::Stop;
-            }
-            if state.contains(combo) && keyval.to_lower() == gdk::Key::m {
-                v.release_all_keys(); v.toggle_pointer_lock(); return glib::Propagation::Stop;
-            }
-            if state.contains(combo) && keyval.to_lower() == gdk::Key::q {
-                v.release_all_keys();
-                if let Some(cb) = v.on_escape.borrow().as_ref() {
-                    cb();
-                }
-                return glib::Propagation::Stop;
-            }
-            if !v.input_enabled.get() { return glib::Propagation::Proceed; }
+            let action = v.shortcuts.borrow().action(keyval, keycode.saturating_sub(8), state);
+            if let Some(action) = action { v.shortcut(action); return glib::Propagation::Stop; }
+            if !v.takes_input() { return glib::Propagation::Proceed; }
             let code = keycode.saturating_sub(8);
             if code > 0 && v.pressed.borrow_mut().insert(code) {
                 v.send(InputEvent::Key { code: code as u16, down: true });
@@ -1024,7 +1047,7 @@ impl StreamView {
             let Some(v) = v.upgrade() else { return };
             if v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active()) { v.local_pointer.set(None);return; }
             if !v.root.has_focus() || !v.window_active() || v.over_controls(x, y) { v.local_pointer.set(None); return; }
-            if v.input_enabled.get() && v.streaming() && v.map_abs(x, y).is_some() {v.local_pointer.set(Some((x,y)));}
+            if v.takes_input() && v.streaming() && v.map_abs(x, y).is_some() {v.local_pointer.set(Some((x,y)));}
             else { v.local_pointer.set(None); }
             if !v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active())
                 && let Some((x, y)) = v.map_abs(x, y) {
@@ -1049,6 +1072,12 @@ impl StreamView {
         click.connect_pressed(move |g, _, x, y| {
             let Some(v) = v.upgrade() else { return };
             if v.over_controls(x, y) || !v.streaming() || !v.window_active() || !v.input_enabled.get() { return; }
+            if v.released.get() {
+                // This click only takes control back.
+                v.set_released(false);
+                v.root.grab_focus();
+                return;
+            }
             if !v.pointer_lock.borrow().as_ref().is_some_and(|p| p.active()) {
                 let Some((x, y)) = v.map_abs(x, y) else { return; };
                 v.send(InputEvent::MouseAbs { x, y });
@@ -1081,7 +1110,7 @@ impl StreamView {
         let v = Rc::downgrade(self);
         scroll.connect_scroll(move |controller, dx, dy| {
             let Some(v) = v.upgrade().filter(|v| v.streaming() && !v.panel_open.get()) else { return glib::Propagation::Proceed; };
-            if v.pixel_mode.get() && (!v.input_enabled.get() || controller.current_event_state().contains(gdk::ModifierType::ALT_MASK)) {
+            if v.pixel_mode.get() && (!v.takes_input() || controller.current_event_state().contains(gdk::ModifierType::ALT_MASK)) {
                 let (px, py) = v.pan.get();
                 let (_, pan) = viewport((v.root.width().into(), v.root.height().into()), v.stream_size.get(),
                     Some(display_scale(&v.root)), (px - dx * 32.0, py - dy * 32.0));

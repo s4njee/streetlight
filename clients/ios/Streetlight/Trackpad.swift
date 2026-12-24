@@ -64,6 +64,9 @@ final class TrackpadModel: ObservableObject {
         }
     }
 
+    /// Ctrl+Option+Shift+Z (UX-5); the page offers to connect again.
+    func release() { if state == .live { end("Control was released with the keyboard.") } }
+
     private func end(_ reason: String) {
         close()
         state = .ended(reason)
@@ -249,6 +252,7 @@ final class TrackpadSurface: UIView {
     private func handle(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
         presses.filter { press in
             guard let key = press.key, let code = evdevCode(for: key) else { return true }
+            if down, key.releasesControl { model.release(); return false }
             model.key(code, down: down)
             return false
         }

@@ -18,6 +18,8 @@ pub struct Settings {
     pub virtual_display: bool,
     pub privacy: Privacy,
     pub pacing: Pacing,
+    /// The viewer's own shortcuts that aren't the standard ones (UX-5)
+    pub shortcuts: crate::shortcuts::Changed,
 }
 
 /// The privacy screen (DESK-8): the host's own monitors go dark during a stream.
@@ -50,6 +52,7 @@ impl Default for Settings {
             virtual_display: true,
             privacy: Privacy::Off,
             pacing: Pacing::Latency,
+            shortcuts: Default::default(),
         }
     }
 }

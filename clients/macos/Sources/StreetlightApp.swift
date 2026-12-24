@@ -105,6 +105,8 @@ struct ViewerWindow: View {
         }
     }
 
+    @AppStorage(ReleaseShortcut.escapeKey) private var escapeReleases = true
+
     private var toolbar: some View {
         HStack(spacing: 9) {
             Image(systemName: "display").font(.system(size: 15, weight: .semibold))
@@ -146,6 +148,7 @@ struct ViewerWindow: View {
                     Picker("Frames", selection: $model.pacing) {
                         ForEach(FramePacing.allCases) { Text($0.label).tag($0) }
                     }
+                    Toggle("Esc releases control (⌃⌥⇧Z always does)", isOn: $escapeReleases)
                     Section("Send shortcut to host") {
                         Button("Escape") { model.sendShortcut([1]) }
                         Button("Alt–Tab") { model.sendShortcut([56, 15]) }
@@ -447,7 +450,7 @@ struct ViewerWindow: View {
                     Image(systemName: "speaker.slash").foregroundStyle(Chrome.problem).help(warning).accessibilityLabel(warning)
                 }
                 Spacer(minLength: 6)
-                Text(model.focused ? "Esc releases control" : (model.control ? "Click the picture to control" : "View only"))
+                Text(model.focused ? (escapeReleases ? "Esc releases control" : "⌃⌥⇧Z releases control") : (model.control ? "Click the picture to control" : "View only"))
                     .foregroundStyle(model.control ? Chrome.amberText : Chrome.muted).lineLimit(1)
                 Text(String(format: "%.0f fps · %.0f ms · %llu lost", model.stats.fps, model.stats.rtt_ms, model.stats.frames_lost))
                     .monospacedDigit().foregroundStyle(Chrome.muted).lineLimit(1)

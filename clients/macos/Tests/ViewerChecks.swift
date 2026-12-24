@@ -841,6 +841,8 @@ struct ViewerChecks {
         let count = peer.events.count
         view.keyDown(with: key(.keyDown))
         precondition(peer.events.count == count)
+        precondition(ReleaseShortcut.matches(6, [.control, .option, .shift, .capsLock]))
+        precondition(!ReleaseShortcut.matches(6, [.control, .option]) && !ReleaseShortcut.matches(7, [.control, .option, .shift]))
         if upstream != nil {
             view.mouseDown(with: mouse(.leftMouseDown, x: 250, y: 200))
             view.mouseUp(with: mouse(.leftMouseUp, x: 250, y: 200))

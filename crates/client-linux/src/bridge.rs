@@ -380,7 +380,10 @@ fn handle(msg: Value) {
             resolve(id,Ok(settings));
         },
         "setSettings" => {
-            let r = serde_json::from_value::<Settings>(args).map_err(|e| e.to_string()).and_then(|s| s.save().map_err(|e| e.to_string()));
+            let r = serde_json::from_value::<Settings>(args).map_err(|e| e.to_string()).and_then(|s| {
+                crate::shortcuts::Shortcuts::check(&s.shortcuts)?;
+                s.save().map_err(|e| e.to_string())
+            });
             resolve(id, r.map(|_| Value::Null));
         }
         "displays" => {

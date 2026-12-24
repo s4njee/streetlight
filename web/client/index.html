@@ -711,6 +711,33 @@ function chatPanel(id, say) {
   return [h("h2", {}, "Chat"), log, h("div", { class: "row" }, input, sendButton)];
 }
 
+/* UX-5: the viewer's own shortcuts. Only changed ones are kept, in GTK's notation. */
+const SHORTCUTS = [["fullscreen", "Fullscreen", "F11"], ["options", "Stream menu", "<Control><Alt><Shift>v"],
+  ["panel", "Clipboard and chat", "<Control><Alt><Shift>c"], ["record", "Record, or stop", "<Control><Alt><Shift>r"],
+  ["pointer", "Lock the mouse to the stream", "<Control><Alt><Shift>m"], ["leave", "Leave the stream", "<Control><Alt><Shift>q"]];
+const shortcutLabel = text => text.replace(/<(\w+)>/g, (_, name) => (name === "Control" ? "Ctrl" : name) + "+").replace(/[a-z]$/, key => key.toUpperCase());
+
+function shortcutFields(changed) {
+  const fields = SHORTCUTS.flatMap(([action, label, standard]) => {
+    const show = () => shortcutLabel(changed[action] || standard);
+    const button = h("button", { class: "btn", id: `shortcut-${action}`, onclick: () => { button.textContent = "Press the new shortcut…"; button.dataset.waiting = "1"; },
+      onblur: stop, onkeydown: e => {
+        if (!button.dataset.waiting || ["Control", "Alt", "Shift", "Meta", "Super", "AltGraph"].includes(e.key) || e.key === "Tab") return;
+        e.preventDefault(); e.stopPropagation();
+        if (e.key === "Escape") return stop();
+        const key = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : /^F([1-9]|1[0-2])$/.test(e.key) ? e.key : null;
+        const modifiers = [e.ctrlKey && "<Control>", e.altKey && "<Alt>", e.shiftKey && "<Shift>", e.metaKey && "<Super>"].filter(Boolean);
+        if (!key || (key.length === 1 && modifiers.length < 2)) return toast("Use a function key, or a letter with at least two of Ctrl, Alt, Shift and Super", true);
+        const text = modifiers.join("") + key;
+        if (text === standard) delete changed[action]; else changed[action] = text;
+        stop();
+      } }, show());
+    function stop() { delete button.dataset.waiting; button.textContent = show(); }
+    return [h("label", { for: `shortcut-${action}` }, label), button];
+  });
+  return [...fields, h("span", {}, "Release control (can't be changed)"), h("span", {}, "Ctrl+Alt+Shift+Z")];
+}
+
 async function showSettings() {
   const back = connected ? showApps : showHosts;
   current = { back };
@@ -746,9 +773,12 @@ async function showSettings() {
       sel("pace_mbps", [[4294967295, "Automatic (also adjusts error correction)"], [0, "Off (wired)"], [300, "300 Mbit/s (Wi-Fi 5)"], [600, "600 Mbit/s (Wi-Fi 6)"], [900, "900 Mbit/s"]]),
       ...("touch_mode" in s ? [h("label", { for: "touch_mode" }, "Touch input"),
         sel("touch_mode", [["pointer", "Pointer (tap to click, 2 fingers scroll)"], ["touchscreen", "Touchscreen passthrough"]])] : []),
+      ...("shortcuts" in s ? shortcutFields(s.shortcuts) : []),
     ),
     h("div", { class: "row", style: "margin-top:28px" },
-      h("button", { class: "btn primary", onclick: async () => { await sl.call("setSettings", s); toast("Saved"); back(); } }, "Save"),
+      h("button", { class: "btn primary", onclick: async () => {
+        try { await sl.call("setSettings", s); } catch (e) { return toast(e.message, true); }
+        toast("Saved"); back(); } }, "Save"),
       h("button", { class: "btn", onclick: back }, "Cancel")));
 }
 
