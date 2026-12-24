@@ -186,6 +186,8 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn supports_pen(&self) -> bool { false }
     /// Channel count of the current audio source, bounded by supported layouts.
     fn audio_channels(&self) -> u8 { 2 }
+    /// Why this host streams apps alone, when it has no desktop to share.
+    fn no_desktop(&self) -> Option<&'static str> { None }
     /// The maximum size of the captured region for a virtual-monitor session.
     fn virtual_display_limit(&self) -> Option<(u32, u32)> { None }
     fn supports_h264_444(&self) -> bool { false }
@@ -1499,6 +1501,7 @@ impl State {
             Some(self.platform.app_details().into_iter().find(|app| app.id == id)
                 .with_context(|| format!("app {id:?} is not installed or available"))?)
         } else { None };
+        if app.is_none() && let Some(reason) = self.platform.no_desktop() { bail!("{reason}"); }
         self.ensure_unlocked_for(fingerprint)?;
         let app_limits = app.as_ref().and_then(|app| self.platform.app_capture_limits(app));
         if app_limits.is_some() {

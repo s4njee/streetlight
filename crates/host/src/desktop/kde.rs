@@ -1662,6 +1662,10 @@ impl DesktopPlatform for Kde {
         self.notices.microphone(viewer, false);
     }
 
+    fn no_desktop(&self) -> Option<&'static str> {
+        self.games_only.then_some("this host shares games only; choose one from the app list")
+    }
+
     fn supports_apps(&self) -> bool {
         self.window.is_none()
     }
@@ -1787,7 +1791,6 @@ impl DesktopPlatform for Kde {
     }
 
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
-        if self.games_only { return Err("this host shares games only; choose one from the list".into()); }
         self.begin(epoch, format, None)
     }
 
