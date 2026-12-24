@@ -13,6 +13,7 @@ mod lock;
 pub(crate) mod network;
 mod notice;
 pub(crate) mod steam;
+pub mod tray;
 mod window;
 
 use std::sync::{Arc, Mutex};

@@ -16,5 +16,6 @@ pub mod input;
 pub use streetlight_host_core::media;
 mod placement;
 pub mod server;
+pub mod setup;
 pub mod video;
 pub mod web;

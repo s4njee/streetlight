@@ -1,6 +1,6 @@
 //! streetlight-host: game/desktop streaming server.
 
-use streetlight_host::{capture, config, encode, gpu, input, media, server, video, web};
+use streetlight_host::{capture, config, encode, gpu, input, media, server, setup, video, web};
 
 use std::io::Write;
 
@@ -16,6 +16,8 @@ const USAGE: &str = "usage:
                                         8h or 7d forgets it after that time
   streetlight-host steam-run %command%  Steam launch options for a game the host may stream: runs it in the
                                         stream's headless gamescope, or as usual when no stream asked for it
+  streetlight-host check                what this PC still needs before it can stream, and how to get it
+  streetlight-host udev-rules           print the rule that lets you make virtual input devices; `check` says how to use it
   streetlight-host gpus                 list this PC's GPUs, the one a stream uses first
   streetlight-host files status         inspect the active file exchange
   streetlight-host files offer <path>   offer one local file or folder
@@ -47,6 +49,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("check") => std::process::exit(if setup::print() { 0 } else { 1 }),
+        Some("udev-rules") => { print!("{}", setup::UDEV_RULES); Ok(()) }
         Some("gpus") => {
             for (index, gpu) in gpu::choose::gpus().iter().enumerate() {
                 let facts = [(index == 0, "chosen unless the settings name another"), (gpu.compositor, "draws the desktop"), (gpu.codecs.is_empty(), "can't encode")];
@@ -92,9 +96,11 @@ fn serve_portal() -> Result<()> {
 /// The host on host-core's desktop service, with the KDE platform. The service has its own
 /// runtime, so it is opened before the web server's and stopped after it.
 fn serve() -> Result<()> {
-    let host = std::sync::Arc::new(streetlight_host::desktop::Host::open(config::Settings::load())?);
+    let host = std::sync::Arc::new(streetlight_host::desktop::Host::open(config::Settings::load())
+        .map_err(|error| error.context("the host can't start; `streetlight-host check` says what this PC needs"))?);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = rt.block_on(async {
+        tokio::spawn(streetlight_host::desktop::tray::run(host.clone(), format!("http://127.0.0.1:{WEB_PORT}/")));
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
             r = web::run_desktop(host.clone(), WEB_PORT) => r,

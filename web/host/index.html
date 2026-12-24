@@ -81,6 +81,14 @@
     <p class="muted" id="noclients" hidden>No devices paired yet. Open a Streetlight viewer to start.</p>
   </section>
 
+  <section id="setup-section" hidden>
+    <details id="setup-details">
+      <summary id="setup-summary">This PC's setup</summary>
+      <table><tbody id="setup"></tbody></table>
+      <div class="row" style="margin-top:12px"><button id="setup-again">Check again</button></div>
+    </details>
+  </section>
+
   <section id="history-section" hidden>
     <details id="history-details">
       <summary>Connection history</summary>
@@ -594,6 +602,23 @@ async function loadWake() {
     : `Viewers may be able to wake this PC. ${cards.map(card => card.name).join(" and ")} doesn't say whether it can.`);
 }
 
+async function loadSetup() {
+  const checks = await api("/api/setup").catch(() => []);
+  $("setup-section").hidden = !checks.length;
+  const bad = checks.filter(c => c.state === "bad").length;
+  text($("setup-summary"), bad ? "This PC's setup needs attention" : "This PC's setup");
+  if (bad) $("setup-details").open = true;
+  $("setup").replaceChildren(...checks.map(check => {
+    const row = document.createElement("tr"), detail = document.createElement("div");
+    text(detail, check.detail);
+    if (check.command) detail.append(document.createElement("br"), text(document.createElement("code"), check.command));
+    row.append(td({good:"Ready", note:"Note", bad:"Problem"}[check.state]), td(check.name), td(detail));
+    if (check.state === "bad") row.firstChild.style.color = "var(--bad)";
+    return row;
+  }));
+}
+$("setup-again").onclick = () => loadSetup();
+
 async function loadGpus() {
   // Portal mode has no list of them.
   const gpus = await api("/api/gpus").catch(() => []);
@@ -649,6 +674,7 @@ $("addapp").onclick = () => {
   saveSettings();
 };
 
+loadSetup();
 loadSettings().then(loadLibrary).then(loadSignIn).then(loadHistory).then(loadWake);
 refresh();
 setInterval(refresh, 1000);

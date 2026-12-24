@@ -25,6 +25,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast", "remote_desktop", "file_chooser"] }
 futures-util = "0.3"
+ksni = "0.3.9"
 ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "swscale"] }
 libc = "0.2"
 reis = { version = "0.7.1", default-features = false }

@@ -441,6 +441,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/library", get(service_library))
         .route("/api/wake", get(service_wake))
         .route("/api/gpus", get(|| async { Json(tokio::task::spawn_blocking(crate::gpu::choose::gpus).await.unwrap_or_default()) }))
+        .route("/api/setup", get(|| async { Json(tokio::task::spawn_blocking(crate::setup::checks).await.unwrap_or_default()) }))
         .route("/api/game/quit", post(service_quit_game))
         .route("/api/support", get(service_support))
         .route("/api/history", get(service_history).delete(service_clear_history))
