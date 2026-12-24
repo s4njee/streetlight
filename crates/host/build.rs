@@ -16,7 +16,11 @@ fn main() {
         .expect("bindgen libva")
         .write_to_file(out.join("va.rs"))
         .unwrap();
+    // Fedora keeps FFmpeg's headers in a folder of their own.
+    let include = std::process::Command::new("pkg-config").args(["--cflags-only-I", "libavutil"]).output()
+        .map(|found| String::from_utf8_lossy(&found.stdout).into_owned()).unwrap_or_default();
     bindgen::Builder::default()
+        .clang_args(include.split_whitespace())
         .header_contents("hdr_wrap.h", "#include <libavutil/mastering_display_metadata.h>\n")
         .allowlist_function("av_(mastering_display|content_light)_metadata_create_side_data")
         .allowlist_type("AVMasteringDisplayMetadata|AVContentLightMetadata|AVRational")
