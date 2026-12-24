@@ -11,9 +11,10 @@ JOBS=${JOBS:-$(nproc)}
 [ -z "$(git status --porcelain)" ] || echo "note: uncommitted changes are not in the package"
 W=$(mktemp -d "${TMPDIR:-/tmp}/streetlight-arch.XXXXXX")
 trap 'rm -rf "$W"' EXIT
-git clone -q --bare . "$W/streetlight.git"
-git --git-dir="$W/streetlight.git" update-ref refs/heads/package "$(git rev-parse HEAD)"
-git --git-dir="$W/streetlight.git" symbolic-ref HEAD refs/heads/package
+# Only this commit and what led to it: makepkg takes master when there is one.
+git init -q --bare "$W/streetlight.git"
+git push -q "$W/streetlight.git" HEAD:refs/heads/master
+git --git-dir="$W/streetlight.git" symbolic-ref HEAD refs/heads/master
 git archive HEAD packaging/arch | tar x -C "$W"
 mkdir -p "$OUT" "$W/out"
 chmod -R a+rX "$W"; chmod a+rwx "$W/out"
