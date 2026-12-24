@@ -67,22 +67,25 @@ final class ViewerAudio: @unchecked Sendable {
             }
         }
         watch(AVAudioSession.mediaServicesWereResetNotification) { audio, _ in audio.pause(.failed) }
+        // Xcode 26's SDK doesn't have iOS 27's names; an app built with it keeps the older notification.
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *) {
             watch(AVAudioSession.didBecomeInactiveNotification) { audio, _ in audio.pause(.interrupted, deactivate: false) }
             watch(AVAudioSession.resumptionRecommendationNotification) { audio, note in
                 let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
                 audio.finishInterruption(resume: context?.recommendation == .shouldResume)
             }
-        } else {
-            watch(AVAudioSession.interruptionNotification) { audio, note in
-                let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                switch AVAudioSession.InterruptionType(rawValue: type ?? UInt.max) {
-                case .began: audio.pause(.interrupted, deactivate: false)
-                case .ended:
-                    let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                    audio.finishInterruption(resume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
-                default: break
-                }
+            return
+        }
+        #endif
+        watch(AVAudioSession.interruptionNotification) { audio, note in
+            let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            switch AVAudioSession.InterruptionType(rawValue: type ?? UInt.max) {
+            case .began: audio.pause(.interrupted, deactivate: false)
+            case .ended:
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                audio.finishInterruption(resume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
+            default: break
             }
         }
     }
