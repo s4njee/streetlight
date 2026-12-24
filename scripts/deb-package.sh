@@ -40,7 +40,7 @@ SH
 cat > "$W/build.sh" <<'SH'
 set -euo pipefail
 . /work/apt.sh
-packages="build-essential dpkg-dev file rustup clang libclang-dev cmake ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
+packages="ca-certificates build-essential dpkg-dev file rustup clang libclang-dev cmake ninja-build pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
   libavcodec-dev libavutil-dev libswscale-dev libasound2-dev libudev-dev libwayland-dev"
 crates="-p streetlight-client --features streetlight-client/webview"
 if [ -z "$PI" ]; then
