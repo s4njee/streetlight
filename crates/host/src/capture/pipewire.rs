@@ -16,6 +16,9 @@ use spa::param::video::VideoFormat;
 
 use crate::gpu::va::{DmabufDesc, DmabufPlane, drm_fourcc};
 
+/// `SPA_VIDEO_TRANSFER_SMPTE2084`, which Debian 13's PipeWire headers don't have yet
+const TRANSFER_SMPTE2084: spa::sys::spa_video_transfer_function = 14;
+
 pub struct Frame<'a> {
     pub desc: &'a DmabufDesc,
     /// Stable identity of the underlying PipeWire buffer (for import caching).
@@ -105,7 +108,7 @@ fn enum_format(fmt: VideoFormat, modifiers: &[u64], size: (u32, u32), max_fps: u
         object.properties.extend([
             Property::new(FormatProperties::VideoColorRange.as_raw(),Value::Id(Id(spa::sys::SPA_VIDEO_COLOR_RANGE_0_255))),
             Property::new(FormatProperties::VideoColorMatrix.as_raw(),Value::Id(Id(spa::sys::SPA_VIDEO_COLOR_MATRIX_RGB))),
-            Property::new(FormatProperties::VideoTransferFunction.as_raw(),Value::Id(Id(spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084))),
+            Property::new(FormatProperties::VideoTransferFunction.as_raw(),Value::Id(Id(TRANSFER_SMPTE2084))),
             Property::new(FormatProperties::VideoColorPrimaries.as_raw(),Value::Id(Id(spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020))),
         ]);
     }
@@ -264,7 +267,7 @@ where
                 drm_format: drm,
                 modifier: ud.desc.modifier,
                 hdr: matches!(info.format(),VideoFormat::xRGB_210LE|VideoFormat::xBGR_210LE)
-                    && info.transfer_function()==spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084
+                    && info.transfer_function()==TRANSFER_SMPTE2084
                     && info.color_primaries()==spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
             });
             let b = buffers_param(shm);
