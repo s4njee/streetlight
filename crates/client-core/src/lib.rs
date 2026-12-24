@@ -21,6 +21,7 @@ pub mod games;
 pub mod touch;
 pub mod network_test;
 pub mod health;
+pub mod versions;
 pub mod support;
 mod pacing;
 pub use pacing::Pacing;
@@ -193,6 +194,7 @@ pub struct Welcome {
     pub host_name: String,
     /// Both sides trust each other (host knows our cert, we pinned the host's).
     pub paired: bool,
+    pub host_version: String,
     pub host_fingerprint: String,
     pub capabilities: Option<DesktopCapabilities>,
 }
@@ -309,6 +311,8 @@ struct Shared {
     latency: Mutex<latency::Window>,
     stats: Mutex<Stats>,
     health: Mutex<health::Tracker>,
+    /// The host's version and this viewer's, for the overlay
+    versions: String,
     clock: Mutex<clock::Clock>,
     rtt_us: AtomicU32,
     play_delay: Mutex<Option<(u64, Duration)>>,
@@ -516,14 +520,14 @@ impl Client {
             }
             let (mut tx, mut rx) = conn.open_bi().await?;
             net::send_msg(&mut tx, &ClientMsg::Hello { name: opts.client_name.clone(), caps: opts.caps.clone() }).await?;
-            let Some(HostMsg::Welcome { host_name, paired, .. }) = tokio::time::timeout(Duration::from_secs(5), net::recv_msg(&mut rx)).await.context("host did not finish the handshake")?? else { bail!("unexpected reply") };
+            let Some(HostMsg::Welcome { host_name, paired, host_version }) = tokio::time::timeout(Duration::from_secs(5), net::recv_msg(&mut rx)).await.context("host did not finish the handshake")?? else { bail!("unexpected reply") };
             let caps = if net::is_desktop(&conn) {
                 let Some(HostMsg::DesktopCapabilities(caps)) = tokio::time::timeout(Duration::from_secs(5), net::recv_msg(&mut rx)).await.context("host capabilities timed out")?? else { bail!("host did not send desktop capabilities") };
                 Some(caps)
             } else { None };
-            anyhow::Ok((ep, conn, host_addr, tx, rx, (host_name, paired, caps), host_fp, host_fp_hex, pinned, host_cert))
+            anyhow::Ok((ep, conn, host_addr, tx, rx, (host_name, paired, caps, host_version), host_fp, host_fp_hex, pinned, host_cert))
         })?;
-        let welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_fingerprint: host_fp_hex, capabilities: welcome_host.2 };
+        let welcome = Welcome { host_name: welcome_host.0.clone(), paired: welcome_host.1 && pinned, host_version: welcome_host.3, host_fingerprint: host_fp_hex, capabilities: welcome_host.2 };
         let saved_address = if forwarded.is_some() {
             known.get(&welcome.host_fingerprint).map_or_else(|| opts.host.clone(), |host| host.last_addr.clone())
         } else {
@@ -535,6 +539,7 @@ impl Client {
         }
 
         let shared = Arc::new(Shared {
+            versions: versions::line(&welcome.host_version),
             permissions: Mutex::new(None),
             streaming: AtomicBool::new(false),
             input_only: AtomicBool::new(false),
@@ -1574,6 +1579,7 @@ impl Client {
         s.present_ms = s.queue_to_present_ms;
         s.rtt_ms = self.shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
         s.health = self.shared.health.lock().unwrap().note(Instant::now(), &s);
+        s.health.lines.push(self.shared.versions.clone());
         support::note(&s);
         s
     }
@@ -2371,6 +2377,7 @@ mod media_tests {
 
     fn test_shared() -> Arc<Shared> {
         Arc::new(Shared {
+            versions: String::new(),
             permissions: Mutex::new(None),
             streaming: AtomicBool::new(false),
             input_only: AtomicBool::new(false),

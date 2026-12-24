@@ -209,6 +209,7 @@ pub(super) async fn connect_transport(
             }
         }
         if let Some(stranger) = stranger { return Ok(stranger); }
+        if last_error.as_ref().is_some_and(crate::versions::incompatible) { anyhow::bail!(crate::versions::INCOMPATIBLE); }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no addresses to connect to")))
     })
     .await
