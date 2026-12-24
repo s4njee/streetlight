@@ -195,7 +195,7 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn new_device_permissions(&self) -> Permissions;
     fn capabilities(&self) -> DesktopCapabilities;
     fn hardware_video_profiles(&self) -> Option<&[VideoProfile]> { None }
-    fn wake_targets(&self) -> &[WakeTarget] { &[] }
+    fn wake_targets(&self) -> Vec<WakeTarget> { Vec::new() }
     fn relay_wake(&self, _fingerprint: &str, _targets: &[WakeTarget]) -> streetlight_proto::control::WakeRelayReply {
         streetlight_proto::control::WakeRelayReply::Denied
     }

@@ -3118,6 +3118,7 @@ name = "streetlight-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "if-addrs",
  "postcard",
  "quinn",
  "rand 0.9.5",

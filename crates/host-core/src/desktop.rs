@@ -111,6 +111,10 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     /// scaled monitor captures at its pixel size. Streams fit within it.
     fn source_size(&self, _selected: &[&DisplayInfo]) -> Option<(u32, u32)> { None }
     fn supports_wake_relay(&self) -> bool { false }
+    /// Whether [`Self::wake_targets`] is asked, in place of [`Config::wake_targets`].
+    fn tells_wake_targets(&self) -> bool { false }
+    /// The addresses that wake this PC from sleep now (REACH-1). At most 16.
+    fn wake_targets(&self) -> Vec<WakeTarget> { Vec::new() }
     fn supports_curtain(&self) -> bool { false }
     /// Whether [`Self::recording`] shows the host's user that a viewer records (DESK-15).
     fn shows_recording(&self) -> bool { false }
@@ -774,7 +778,7 @@ impl Host for State {
         if self.platform.supports_apps() {
             extensions.extend([APP_DETAILS, streetlight_proto::control::APP_ARTWORK, streetlight_proto::control::APP_SESSION]);
         }
-        if !self.config.wake_targets.is_empty() { extensions.push(WAKE_TARGETS); }
+        if self.platform.tells_wake_targets() || !self.config.wake_targets.is_empty() { extensions.push(WAKE_TARGETS); }
         if self.platform.supports_wake_relay() { extensions.push(WAKE_RELAY); }
         if self.platform.supports_curtain() { extensions.push(CURTAIN); }
         if self.platform.supports_input_only() { extensions.push(INPUT_ONLY); }
@@ -808,7 +812,9 @@ impl Host for State {
         self.config.hardware_video.as_deref()
     }
 
-    fn wake_targets(&self) -> &[WakeTarget] { &self.config.wake_targets }
+    fn wake_targets(&self) -> Vec<WakeTarget> {
+        if self.platform.tells_wake_targets() { self.platform.wake_targets() } else { self.config.wake_targets.clone() }
+    }
     fn relay_wake(&self, fingerprint: &str, targets: &[WakeTarget]) -> WakeRelayReply {
         // Hold the grant across the local send so a concurrent deny is serialized with it.
         let trust = self.trust.lock().unwrap();

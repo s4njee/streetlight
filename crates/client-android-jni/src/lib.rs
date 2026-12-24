@@ -27,7 +27,7 @@ use streetlight_client_core::{
 use input::Held;
 use media::{AudioDecoder, HEADER_BYTES, Media, STALE};
 
-const ABI_VERSION: jint = 8;
+const ABI_VERSION: jint = 9;
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
@@ -1297,6 +1297,26 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_editProfile(
         }
         hosts.save(&dir)?;
         Ok(1)
+    })
+}
+
+/// Wakes a saved host. The name of the other host that sent the packet, or empty when this device did.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_wakeProfile(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    fingerprint: JString,
+    name: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let dir = PathBuf::from(string(env, &directory)?);
+        let (fingerprint, name) = (string(env, &fingerprint)?, string(env, &name)?);
+        let through = match streetlight_client_core::wake::wake(&dir, &fingerprint, &name)? {
+            streetlight_client_core::wake::Sent::Here => String::new(),
+            streetlight_client_core::wake::Sent::Through(other) => other,
+        };
+        Ok(env.new_string(through)?.into_raw())
     })
 }
 

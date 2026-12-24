@@ -16,6 +16,7 @@ anyhow = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
+if-addrs = { version = "0.15", optional = true }
 
 [features]
-net = ["dep:anyhow", "dep:quinn", "dep:rustls", "dep:rcgen"]
+net = ["dep:anyhow", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:if-addrs"]

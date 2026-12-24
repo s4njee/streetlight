@@ -443,6 +443,18 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         check(HostProfiles.edit(dataDir, host, alias, endpoint)) { "Could not save those profile changes." }
     }
 
+    /** Nothing answers a wake packet: a scan finds the computer once it's awake (REACH-1). */
+    fun wakeHost(host: SavedHost) = editDirectory {
+        discoveryStatus = "Waking ${host.label}…"
+        try {
+            val through = HostProfiles.wake(dataDir, host, Build.MODEL.take(60))
+            discoveryStatus = "Asked ${host.label} to wake${through?.let { ", through $it" }.orEmpty()}. Give it a moment, then connect."
+        } catch (failure: Exception) {
+            discoveryStatus = null
+            throw failure
+        }
+    }
+
     fun forgetHost(host: SavedHost) = editDirectory {
         check(HostProfiles.forget(dataDir, host)) { "That profile no longer exists." }
     }

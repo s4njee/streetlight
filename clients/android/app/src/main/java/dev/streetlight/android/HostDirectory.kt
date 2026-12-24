@@ -21,6 +21,8 @@ internal data class SavedHost(
     val endpoint: String,
     val alias: String?,
     val preferred: String?,
+    /** It has said how to wake it (REACH-1). */
+    val wakes: Boolean = false,
 ) {
     val label get() = alias ?: name
     val route get() = preferred ?: endpoint
@@ -33,13 +35,19 @@ internal object HostProfiles {
             val entry = data.getJSONObject(index)
             SavedHost(entry.getString("fingerprint"), entry.getString("name"), entry.getString("last_addr"),
                 entry.optString("display_name").takeUnless { entry.isNull("display_name") || it.isBlank() },
-                entry.optString("preferred_addr").takeUnless { entry.isNull("preferred_addr") || it.isBlank() })
+                entry.optString("preferred_addr").takeUnless { entry.isNull("preferred_addr") || it.isBlank() },
+                (entry.optJSONArray("wake_targets")?.length() ?: 0) > 0)
         }
     }
 
     suspend fun edit(directory: File, host: SavedHost, alias: String, endpoint: String): Boolean = withContext(Dispatchers.IO) {
         RustBindings.editProfile(directory.absolutePath, host.fingerprint, alias.trim(),
             endpoint.trim().let { if (it.isEmpty()) it else Endpoint.parse(it) })
+    }
+
+    /** Wakes [host]; the name of the other computer that sent the packet, if one did. */
+    suspend fun wake(directory: File, host: SavedHost, name: String): String? = withContext(Dispatchers.IO) {
+        RustBindings.wakeProfile(directory.absolutePath, host.fingerprint, name).ifEmpty { null }
     }
 
     suspend fun forget(directory: File, host: SavedHost): Boolean = withContext(Dispatchers.IO) {

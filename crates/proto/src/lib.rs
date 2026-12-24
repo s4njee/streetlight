@@ -14,6 +14,8 @@ pub mod media;
 pub mod net;
 pub mod pair;
 pub mod transfer;
+#[cfg(feature = "net")]
+pub mod wake;
 
 /// Microseconds on CLOCK_MONOTONIC (host timestamps in media packets).
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

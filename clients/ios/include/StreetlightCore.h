@@ -133,6 +133,10 @@ char *sl_stopped_reason(const SLClient *c);
 char *sl_known_hosts_json(const char *data_dir);
 void sl_forget_host(const char *data_dir, const char *fingerprint);
 bool sl_edit_host(const char *data_dir, const char *fp, const char *name, const char *address);
+// Wakes a saved host that sleeps. Blocks for up to some seconds. Null when the packet went out, and
+// *through then names the other saved host that sent it, if one did; otherwise the reason.
+// Free both with sl_string_free.
+char *sl_wake_host(const char *data_dir, const char *fp, const char *client_name, char **through);
 char *sl_permissions_json(const SLClient *c);
 // On success, a null text value means there was no remote plain text.
 bool sl_clipboard_read(const SLClient *c, char **text, char **err);

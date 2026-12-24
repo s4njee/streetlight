@@ -89,6 +89,14 @@ impl KnownHosts {
         true
     }
 
+    /// Whether that changed anything. A host that names none now keeps what it said before.
+    pub(crate) fn set_wake_targets(&mut self, fp: &str, targets: Vec<WakeTarget>) -> bool {
+        let Some(host) = self.hosts.iter_mut().find(|h| h.fingerprint == fp) else { return false };
+        if targets.is_empty() || host.wake_targets == targets { return false; }
+        host.wake_targets = targets;
+        true
+    }
+
     pub fn remove(&mut self, fp: &str) {
         self.hosts.retain(|h| h.fingerprint != fp);
     }

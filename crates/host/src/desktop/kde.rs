@@ -21,7 +21,7 @@ use streetlight_host_core::desktop::{DesktopPlatform, LockKey, Service, StreamFo
 use streetlight_host_core::history::VisitKind;
 use streetlight_proto::control::{
     AppDetails, ClipboardAction, ClipboardReply, Codec, CurtainMode, DisplayInfo, DisplayList,
-    DisplayTarget, InputEvent,
+    DisplayTarget, InputEvent, WakeTarget,
 };
 use streetlight_proto::display_layout::{DisplayLayout, MAX_LAYOUT_EDGE, VirtualMonitor};
 use streetlight_proto::video_caps::VideoProfile;
@@ -1569,6 +1569,16 @@ impl DesktopPlatform for Kde {
             input.input_only = None;
             input.release();
         }
+    }
+
+    fn tells_wake_targets(&self) -> bool { true }
+
+    fn wake_targets(&self) -> Vec<WakeTarget> { super::network::wake_targets() }
+
+    fn supports_wake_relay(&self) -> bool { true }
+
+    fn send_wake(&self, targets: &[WakeTarget]) -> Result<bool, String> {
+        streetlight_proto::wake::send(targets).map_err(|error| error.to_string())
     }
 
     fn supports_curtain(&self) -> bool {

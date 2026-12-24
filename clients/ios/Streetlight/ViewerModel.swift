@@ -72,6 +72,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var phase: Phase = .hosts
     @Published private(set) var saved: [SavedViewerHost] = []
     @Published private(set) var issue: String?
+    /// What came of waking a saved desktop (REACH-1)
+    @Published private(set) var wakeNote: String?
     @Published private(set) var host = ""
     @Published private(set) var pin = ""
     @Published private(set) var media: ViewerMedia?
@@ -250,6 +252,28 @@ final class ViewerModel: ObservableObject {
         }
     }
 
+    /// Nothing answers a wake packet: the desktop shows up under Nearby once it's awake.
+    func wake(_ entry: SavedViewerHost) {
+        guard phase == .hosts else { return }
+        (issue, wakeNote) = (nil, "Waking \(entry.title)…")
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "Streetlight iPad" : "Streetlight iPhone"
+        let name = Self.clientName(device)
+        // Not on `work`: looking for another desktop to ask takes seconds, and connecting needn't wait.
+        DispatchQueue.global(qos: .userInitiated).async { [backend, weak self] in
+            let result = Result { try backend.wake(entry.fingerprint, name) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case let .success(through):
+                    self.wakeNote = "Asked \(entry.title) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
+                case let .failure(error):
+                    self.wakeNote = nil
+                    if self.phase == .hosts { self.issue = error.localizedDescription }
+                }
+            }
+        }
+    }
+
     func forget(_ entry: SavedViewerHost) { changeTrust { try $0.forget(entry.fingerprint) } }
     func resetTrust() { changeTrust { try $0.reset() } }
 
@@ -295,6 +319,7 @@ final class ViewerModel: ObservableObject {
         address = text
         phase = .connecting
         issue = nil
+        wakeNote = nil
         dial(route, expected: expected)
     }
 

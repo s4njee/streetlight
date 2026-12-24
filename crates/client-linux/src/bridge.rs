@@ -282,6 +282,12 @@ fn handle(msg: Value) {
                 resolve(id, k.save(&dir).map(|_| Value::Null).map_err(|e| e.to_string()));
             } else { resolve(id, Err("invalid saved name or address".into())); }
         }
+        // Turn a sleeping computer on (REACH-1)
+        "wakeHost" => {
+            let fingerprint = args["fingerprint"].as_str().unwrap_or_default().to_owned();
+            background(id, move || core::wake::wake(&crate::data_dir(), &fingerprint, &crate::hostname()).map_err(err).map(|sent| json!({
+                "through": match sent { core::wake::Sent::Here => None, core::wake::Sent::Through(other) => Some(other) } })));
+        }
         "forgetHost" => {
             let mut k = core::store::KnownHosts::load(&crate::data_dir());
             k.remove(args["fingerprint"].as_str().unwrap_or(""));

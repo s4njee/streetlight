@@ -435,6 +435,7 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                     Row {
                         TextButton(onClick = { model.connect(host) }) { Text("Connect") }
                         TextButton(onClick = { model.openPad(host) }) { Text("Trackpad") }
+                        if (host.wakes) TextButton(onClick = { model.wakeHost(host) }) { Text("Wake") }
                         TextButton(onClick = { editing = host }) { Text("Edit") }
                         TextButton(onClick = { forgetting = host }) { Text("Forget") }
                     }

@@ -10,6 +10,7 @@ mod held;
 mod kde;
 pub(crate) mod library;
 mod lock;
+pub(crate) mod network;
 mod notice;
 pub(crate) mod steam;
 mod window;

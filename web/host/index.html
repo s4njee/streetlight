@@ -148,6 +148,19 @@
     </details>
   </section>
 
+  <section id="wake" hidden>
+    <h2>Waking this PC</h2>
+    <p id="wake-note" class="muted"></p>
+    <details id="wake-help">
+      <summary>Turn it on</summary>
+      <ol>
+        <li>In the PC's firmware settings, turn on Wake-on-LAN, sometimes called “Power on by PCI-E”.</li>
+        <li>Have the network card listen while the PC sleeps. With NetworkManager, use the connection's name from <code>nmcli connection</code>:<br><code>nmcli connection modify "NAME" 802-3-ethernet.wake-on-lan magic</code><br>Then turn that connection off and on, or restart.</li>
+        <li>Connect each viewer once more, so that it knows this PC's network address.</li>
+      </ol>
+    </details>
+  </section>
+
   <section>
     <h2>Apps</h2>
     <table><thead><tr><th>Name</th><th>Command</th><th></th></tr></thead><tbody id="apps"></tbody></table>
@@ -428,7 +441,7 @@ async function refresh() {
     if (s.files_available) grants.push(["file_send", "Offer host files"], ["file_receive", "Accept incoming file requests"]);
     // Grants beyond permissions, on hosts that have them.
     const extra = {};
-    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"], ["unlock", "Connect while locked"], ["microphone", "Microphone"]]) {
+    for (const [key, name] of [["gamepad", "Controllers"], ["apps", "Launch apps"], ["curtain", "Privacy screen"], ["unlock", "Connect while locked"], ["microphone", "Microphone"], ["wake", "Wake other PCs"]]) {
       if (s.grants?.[key]) { grants.push([key, name]); extra[key] = !!c[key]; }
     }
     const current = {...rules, ...extra};
@@ -437,6 +450,7 @@ async function refresh() {
       input.type = "checkbox"; input.checked = !!current[key];
       input.disabled = (key !== "view" && !rules.view) || (key === "unlock" && !rules.control);
       if (key === "unlock") label.title = "While this PC is locked, the device sees the lock screen and can type the password there, and nothing else. Without this, its picture pauses.";
+      if (key === "wake") label.title = "While this PC is on, the device can have it wake other PCs on this PC's network that the device is paired with.";
       if (key === "microphone") label.title = "While the device is in control, it can turn its microphone on. It is then this PC's default microphone, and a notification here says so.";
       input.onchange = async () => {
         const next = {...current, [key]:input.checked};
@@ -550,6 +564,20 @@ async function loadSignIn() {
   text($("sign-in-step"), signInSteps[how.manager] || `Turn on automatic sign-in in ${how.manager}'s settings.`);
 }
 
+// Whether a packet from a viewer can wake this PC (REACH-1)
+async function loadWake() {
+  let cards;
+  try { cards = await api("/api/wake"); } catch { return; }
+  if (!Array.isArray(cards)) return;
+  $("wake").hidden = false;
+  const ready = cards.filter(card => card.wakes), off = cards.filter(card => card.wakes === false);
+  $("wake-help").hidden = ready.length > 0 || !cards.length;
+  text($("wake-note"), !cards.length ? "This PC has no wired network card, so viewers can't wake it."
+    : ready.length ? `Paired viewers on this network can wake this PC from sleep, through ${ready.map(card => card.name).join(" and ")}.`
+    : off.length ? `Viewers can't wake this PC yet: ${off.map(card => card.name).join(" and ")} isn't set to.`
+    : `Viewers may be able to wake this PC. ${cards.map(card => card.name).join(" and ")} doesn't say whether it can.`);
+}
+
 async function loadSettings() {
   settings = await api("/api/settings");
   savedCommands = commands();
@@ -595,7 +623,7 @@ $("addapp").onclick = () => {
   saveSettings();
 };
 
-loadSettings().then(loadLibrary).then(loadSignIn).then(loadHistory);
+loadSettings().then(loadLibrary).then(loadSignIn).then(loadHistory).then(loadWake);
 refresh();
 setInterval(refresh, 1000);
 </script>

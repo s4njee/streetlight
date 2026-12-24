@@ -84,6 +84,7 @@ internal object RustBindings {
     external fun fileJobEnd(handle: Long, generation: Long, job: Long)
     external fun profiles(directory: String): String
     external fun editProfile(directory: String, fingerprint: String, alias: String, endpoint: String): Boolean
+    external fun wakeProfile(directory: String, fingerprint: String, name: String): String
     external fun forgetProfile(directory: String, fingerprint: String): Boolean
 }
 

@@ -303,6 +303,24 @@ pub unsafe extern "C" fn sl_edit_host(dir: *const c_char, fp: *const c_char, nam
     known.edit(&cstr(fp), &cstr(name), &cstr(address)) && known.save(&dir).is_ok()
 }
 
+/// Wakes the saved host `fp` (REACH-1). Blocks for up to some seconds. Null when the packet went
+/// out, with in `*through` the name of the other host that sent it, if one did; else the reason.
+///
+/// # Safety
+/// Every non-null C string must be valid and NUL-terminated, and `through` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_wake_host(dir: *const c_char, fp: *const c_char, name: *const c_char, through: *mut *mut c_char) -> *mut c_char {
+    if !through.is_null() { unsafe { *through = ptr::null_mut() }; }
+    match crate::wake::wake(&PathBuf::from(cstr(dir)), &cstr(fp), &cstr(name)) {
+        Ok(crate::wake::Sent::Here) => ptr::null_mut(),
+        Ok(crate::wake::Sent::Through(other)) => {
+            if !through.is_null() { unsafe { *through = out_string(other) }; }
+            ptr::null_mut()
+        }
+        Err(error) => out_string(format!("{error:#}")),
+    }
+}
+
 /// # Safety
 /// `c` must be null or an exclusively owned live handle from `sl_connect`; no concurrent calls may use it.
 #[unsafe(no_mangle)]

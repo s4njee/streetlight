@@ -203,6 +203,10 @@ struct SavedViewerHost: Decodable, Identifiable {
     let fingerprint, name, last_addr: String
     let display_name, preferred_addr: String?
     let last_used: UInt64?
+    var wake_targets: [WakeAddress]? = nil
+    struct WakeAddress: Decodable {}
+    /// It has said how to wake it (REACH-1).
+    var wakes: Bool { !(wake_targets ?? []).isEmpty }
     var id: String { fingerprint }
     var title: String { display_name ?? name }
     var address: String { preferred_addr ?? last_addr }
@@ -373,6 +377,8 @@ struct ViewerBackend: Sendable {
     var edit: @Sendable (String, String, String) throws -> Void
     var forget: @Sendable (String) throws -> Void
     var reset: @Sendable () throws -> Void
+    /// Wakes a saved desktop; returns the other desktop that sent the packet, if one did.
+    var wake: @Sendable (String, String) throws -> String? = { _, _ in nil }
 
     static let live = Self(
         connect: { try NativeViewerPeer.connect(address: $0, expected: $1, name: $2) },
@@ -387,7 +393,14 @@ struct ViewerBackend: Sendable {
             }
         },
         forget: { sl_forget_host(try ViewerIdentity.directory().path, $0) },
-        reset: { try ViewerIdentity.reset() }
+        reset: { try ViewerIdentity.reset() },
+        wake: { fingerprint, name in
+            var through: UnsafeMutablePointer<CChar>?
+            let failure = CoreClient.take(sl_wake_host(try ViewerIdentity.directory().path, fingerprint, name, &through))
+            let other = CoreClient.take(through)
+            if let failure { throw CoreError(failure) }
+            return other
+        }
     )
 }
 

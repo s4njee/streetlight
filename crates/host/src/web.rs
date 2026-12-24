@@ -439,6 +439,7 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/settings", get(service_settings).put(service_save_settings))
         .route("/api/sign-in", get(service_sign_in))
         .route("/api/library", get(service_library))
+        .route("/api/wake", get(service_wake))
         .route("/api/game/quit", post(service_quit_game))
         .route("/api/history", get(service_history).delete(service_clear_history))
         .route("/api/clients/{fp}/expiry", post(service_expiry))
@@ -491,10 +492,11 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
         "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
             "paired_at": d.paired_at, "permissions": d.permissions, "gamepad": d.gamepad, "apps": d.apps,
             "curtain": d.curtain, "unlock": d.unlock, "microphone": d.microphone,
-            "expires_at": d.expires_at })).collect::<Vec<_>>(),
+            "wake": d.wake, "expires_at": d.expires_at })).collect::<Vec<_>>(),
         // The grants beyond `permissions` this host offers
         "grants": { "gamepad": host.kde.accepts_gamepads(), "apps": host.kde.supports_apps(),
-            "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock(), "microphone": host.kde.supports_microphone() },
+            "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock(), "microphone": host.kde.supports_microphone(),
+            "wake": host.kde.supports_wake_relay() },
         "clipboard_available": s.clipboard_available,
         "files_available": s.files_available,
         "sharing": s.sharing,
@@ -569,6 +571,8 @@ struct DevicePolicy {
     unlock: Option<bool>,
     /// Its microphone may be this PC's (GAME-10)
     microphone: Option<bool>,
+    /// It may have this PC wake others on its network (REACH-1)
+    wake: Option<bool>,
 }
 
 async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(policy): Json<DevicePolicy>) -> StatusCode {
@@ -577,7 +581,7 @@ async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(p
     };
     let result = tokio::task::spawn_blocking(move || {
         host.service.set_device_extended_grants(&fp, policy.permissions,
-            policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), device.wake,
+            policy.gamepad.unwrap_or(device.gamepad), policy.apps.unwrap_or(device.apps), policy.wake.unwrap_or(device.wake),
             policy.curtain.unwrap_or(device.curtain))?;
         host.service.set_device_unlock(&fp, policy.unlock.unwrap_or(device.unlock))?;
         host.service.set_device_microphone(&fp, policy.microphone.unwrap_or(device.microphone))
@@ -635,6 +639,14 @@ async fn service_library(State(host): ServiceHost) -> Response {
         Ok(games) => Json(games.into_iter().map(|game| json!({
             "id": game.id, "name": game.name, "hidden": hidden.contains(&game.id),
         })).collect::<Vec<_>>()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// The wired network cards, and whether the system lets each wake this PC (REACH-1).
+async fn service_wake() -> Response {
+    match tokio::task::spawn_blocking(crate::desktop::network::cards).await {
+        Ok(cards) => Json(cards).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

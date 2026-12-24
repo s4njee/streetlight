@@ -34,6 +34,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var info: StreamInfo?
     @Published private(set) var hostName: String?
     @Published private(set) var error: String?
+    /// What came of waking a saved host (REACH-1)
+    @Published private(set) var wakeNote: String?
     @Published private(set) var stats = LinkStats()
     @Published private(set) var media: DesktopMedia?
     @Published private(set) var access: AccessFlags?
@@ -157,6 +159,26 @@ final class ViewerModel: ObservableObject {
         error = nil
     }
 
+    /// Nothing answers a wake packet: the host is discovered again once it's awake.
+    func wake(_ host: HostEntry) {
+        guard phase == .idle, let fingerprint = host.fingerprint else { return }
+        (error, wakeNote) = (nil, "Waking \(host.name)…")
+        let name = Host.current().localizedName ?? "Mac"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try CorePeer.wake(fingerprint, name: name) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case let .success(through):
+                    self.wakeNote = "Asked \(host.name) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
+                case let .failure(error):
+                    self.wakeNote = nil
+                    if self.phase == .idle { self.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
     func forget(_ host: HostEntry) {
         guard phase == .idle, let fp = host.fingerprint else { return }
         CorePeer.forget(fp)
@@ -186,6 +208,7 @@ final class ViewerModel: ObservableObject {
         let id = UUID()
         generation = id
         error = nil
+        wakeNote = nil
         hostName = nil
         stats = LinkStats()
         phase = .connecting

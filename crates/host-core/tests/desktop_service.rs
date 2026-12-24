@@ -223,6 +223,8 @@ fn wake_addresses_require_a_remembered_view_grant() {
         let client = pairing.join().unwrap();
         if remember {
             assert_eq!(client.wake_targets().unwrap().unwrap(), [target]);
+            let known = streetlight_client_core::store::KnownHosts::load(dir);
+            assert_eq!(known.hosts[0].wake_targets, [target], "kept for when the host sleeps");
             let matched = service.status().devices.remove(0);
             service.set_device_policy(&matched.fingerprint, Some(Permissions::default())).unwrap();
             assert!(connect(port, dir).wake_targets().is_err());

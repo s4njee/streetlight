@@ -61,12 +61,16 @@ struct HostEntry: Identifiable, Equatable {
     let fingerprint: String?
     var online: Bool
     var lastUsed: UInt64 = 0
+    /// It has said how to wake it (REACH-1).
+    var wakes = false
 }
 
 private struct SavedHost: Decodable {
     let name, last_addr, fingerprint: String
     let display_name, preferred_addr: String?
     let last_used: UInt64?
+    let wake_targets: [WakeAddress]?
+    struct WakeAddress: Decodable {}
 }
 private struct DiscoveredHost: Decodable { let name, addr: String }
 
@@ -330,13 +334,24 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     static func knownHosts() -> [HostEntry] {
         let saved = (try? decode([SavedHost].self, take(sl_known_hosts_json(dataDirectory)))) ?? []
         return saved.map { HostEntry(name: $0.display_name ?? $0.name, address: $0.preferred_addr ?? $0.last_addr,
-                                    fingerprint: $0.fingerprint, online: false, lastUsed: $0.last_used ?? 0) }
+                                    fingerprint: $0.fingerprint, online: false, lastUsed: $0.last_used ?? 0,
+                                    wakes: !($0.wake_targets ?? []).isEmpty) }
             .sorted { $0.lastUsed == $1.lastUsed ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.lastUsed > $1.lastUsed }
     }
 
     static func discover() -> [HostEntry] {
         let found = (try? decode([DiscoveredHost].self, take(sl_discover_json(1_800)))) ?? []
         return found.map { HostEntry(name: $0.name, address: $0.addr, fingerprint: nil, online: true) }
+    }
+
+    /// Asks a sleeping host to wake, and returns the name of the other host that did the asking, if one
+    /// did. Blocks for up to some seconds.
+    static func wake(_ fingerprint: String, name: String) throws -> String? {
+        var through: UnsafeMutablePointer<CChar>?
+        let failure = take(sl_wake_host(dataDirectory, fingerprint, name, &through))
+        let other = take(through)
+        if let failure { throw ViewerError(failure) }
+        return other
     }
 
     static func forget(_ fingerprint: String) { sl_forget_host(dataDirectory, fingerprint) }

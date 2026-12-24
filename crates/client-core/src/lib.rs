@@ -61,6 +61,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use streetlight_proto::control::CONTROL_PORT;
 mod routes;
+pub mod wake;
 mod record;
 mod microphone;
 pub use record::RecordingStatus;
@@ -579,6 +580,7 @@ impl Client {
             game: Mutex::new((None, games::PadLayout::Standard)),
         };
         let _ = client.our_fp;
+        if welcome.paired { client.remember_how_to_wake(); }
         Ok((client, welcome))
     }
 
@@ -601,8 +603,19 @@ impl Client {
             let certificate = net::peer_certificate(&self.conn).context("host sent no certificate")?;
             k.insert_with_certificate(certificate.to_vec(), self.host_name.clone(), self.saved_address.clone());
             k.save(&self.data_dir)?;
+            self.remember_how_to_wake();
         }
         Ok(outcome)
+    }
+
+    /// Keeps the addresses that wake this host (REACH-1), for when it is asleep.
+    fn remember_how_to_wake(&self) {
+        // A guest isn't told, and an older host doesn't know.
+        let Ok(Some(targets)) = self.wake_targets() else { return };
+        let mut known = store::KnownHosts::load(&self.data_dir);
+        if known.set_wake_targets(&self.host_fingerprint, targets) && let Err(error) = known.save(&self.data_dir) {
+            tracing::warn!("could not save how to wake the host: {error}");
+        }
     }
 
     pub fn apps(&self) -> Result<Vec<AppInfo>> {

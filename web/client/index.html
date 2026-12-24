@@ -195,7 +195,7 @@ async function showHosts() {
     const byAddr = new Map();
     for (const k of [...known].sort((a,b) => (b.last_used || 0) - (a.last_used || 0))) {
       const addr = k.preferred_addr || k.last_addr;
-      byAddr.set(addr, { name: k.display_name || k.name, addr, fingerprint:k.fingerprint, paired: true, online: false });
+      byAddr.set(addr, { name: k.display_name || k.name, addr, fingerprint:k.fingerprint, paired: true, online: false, wakes: !!k.wake_targets?.length });
     }
     for (const f of found) {
       const k = byAddr.get(f.addr);
@@ -208,10 +208,21 @@ async function showHosts() {
         h("span", { class: "title" }, hst.name),
         h("span", { class: "sub" }, h("span", { class: "dot" + (hst.online ? " on" : "") }), hst.online ? "Online" : "Saved", " · ", hst.addr),
         h("span", { class: "sub" }, hst.paired ? "Paired" : "Not paired")),
+      ...(desktop && hst.wakes && !hst.online ? [h("button", {class:"btn", onclick:e => wakeHost(hst, e.currentTarget)}, "Wake")] : []),
       ...(desktop && hst.paired ? [h("button", {class:"btn", onclick:() => editHost(hst)}, "Edit saved host")] : [])))
       : [h("div", { class: "muted" }, "No hosts found. Make sure streetlight-host is running, or enter its address below.")]));
     list.querySelector(".card")?.focus();
   } catch (e) { list.replaceChildren(h("div", { class: "muted" }, String(e.message || e))); }
+}
+
+// Nothing answers a wake packet: the computer shows up as online once it's awake.
+async function wakeHost(host, button) {
+  button.disabled = true;
+  try {
+    const { through } = await sl.call("wakeHost", { fingerprint: host.fingerprint });
+    toast(`Asked ${host.name} to wake${through ? `, through ${through}` : ""}. Give it a moment, then connect.`);
+  } catch (e) { toast(e.message, true); }
+  button.disabled = false;
 }
 
 function editHost(host) {
