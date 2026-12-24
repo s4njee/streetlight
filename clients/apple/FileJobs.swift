@@ -43,7 +43,7 @@ final class FileJob: @unchecked Sendable {
     private init(_ job: OpaquePointer, sending: Bool) {
         self.job = job
         self.sending = sending
-        name = sl_file_job_name(job).map { defer { sl_string_free($0) }; return String(cString: $0) } ?? ""
+        name = sl_file_job_name(job).map { text in defer { sl_string_free(text) }; return String(cString: text) } ?? ""
         total = sl_file_job_total(job)
     }
 

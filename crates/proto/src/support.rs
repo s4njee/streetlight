@@ -22,7 +22,7 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
         if *about.level() > tracing::Level::INFO || !about.target().starts_with("streetlight") { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 86_400;
         let mut line = format!("{:02}:{:02}:{:02} UTC {} {}:{}", now / 3600, now / 60 % 60, now % 60, about.level(),
-            about.file().unwrap_or("?"), about.line().unwrap_or(0));
+            about.file().unwrap_or("?").replace('\\', "/"), about.line().unwrap_or(0));
         event.record(&mut Numbers(&mut line));
         let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
         if log.len() == KEPT { log.pop_front(); }
