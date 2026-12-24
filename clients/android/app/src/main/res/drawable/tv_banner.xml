@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The tile on a TV's home screen: a lamp over a monitor -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp" android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#101214" android:pathData="M0,0h320v180h-320z" />
+    <path android:strokeColor="#E8EAED" android:strokeWidth="6" android:strokeLineJoin="round" android:pathData="M100,40h120v78h-120z" />
+    <path android:strokeColor="#E8EAED" android:strokeWidth="6" android:strokeLineCap="round" android:pathData="M160,118v20M132,140h56" />
+    <path android:fillColor="#55F59E0B" android:pathData="M160,62l34,53h-68z" />
+    <path android:fillColor="#F59E0B" android:pathData="M148,62a12,12 0,0 1,24 0z" />
+</vector>

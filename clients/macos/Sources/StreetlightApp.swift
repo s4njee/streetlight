@@ -18,6 +18,14 @@ struct StreetlightApp: App {
         }
         .defaultSize(width: 1080, height: 690)
         .commands {
+            // Another viewer beside this one, for another host (VIEW-6). Each is an app of its own.
+            CommandGroup(replacing: .newItem) {
+                Button("New Viewer") {
+                    let another = NSWorkspace.OpenConfiguration()
+                    another.createsNewApplicationInstance = true
+                    NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: another)
+                }.keyboardShortcut("n")
+            }
             CommandGroup(after: .help) { Button("Save Support File…") { SupportFile.save() } }
         }
         Window("Share this Mac", id: "share") {
@@ -79,7 +87,7 @@ struct ViewerWindow: View {
     var preview = false
     @FocusState private var addressFocused: Bool
     @State private var editing: HostEntry?
-    @State private var pairing: PairingLink?
+    @State private var pairingLink: PairingLink?
     @State private var sessionPanel = false
     @State private var launcher = false
     @State private var viewersPanel = false
@@ -105,9 +113,9 @@ struct ViewerWindow: View {
         .onReceive(timer) { _ in model.tick() }
         .onDisappear { model.end() }
         .onOpenURL { url in
-            if model.phase == .idle { pairing = PairingLink(url.absoluteString) }
+            if model.phase == .idle { pairingLink = PairingLink(url.absoluteString) }
         }
-        .alert("Pair with this computer?", isPresented: Binding(get: { pairing != nil }, set: { if !$0 { pairing = nil } }), presenting: pairing) { link in
+        .alert("Pair with this computer?", isPresented: Binding(get: { pairingLink != nil }, set: { if !$0 { pairingLink = nil } }), presenting: pairingLink) { link in
             Button("Pair") { model.address = link.text; model.connect() }
             Button("Cancel", role: .cancel) {}
         } message: { link in

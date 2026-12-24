@@ -1,0 +1,41 @@
+# The Linux viewer as a Flatpak. Build it with scripts/flatpak-package.sh. Its cargo step uses the
+# network, which Flathub doesn't allow: a build there needs a generated list of the crates.
+id: dev.streetlight.Client
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm20
+command: streetlight-client
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  # The GPU's decoder, and controllers with their gyro and lights
+  - --device=all
+  # Recordings
+  - --filesystem=xdg-videos
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm20/lib
+  env:
+    LIBCLANG_PATH: /usr/lib/sdk/llvm20/lib
+    CARGO_HOME: /run/build/streetlight/cargo
+modules:
+  - name: streetlight
+    buildsystem: simple
+    build-options:
+      build-args: [--share=network]
+    build-commands:
+      - cargo build --locked --release -p streetlight-client --features streetlight-client/webview
+      - install -Dm755 target/release/streetlight-client -t /app/bin
+      - install -Dm644 packaging/streetlight-client.desktop /app/share/applications/dev.streetlight.Client.desktop
+      - for size in 48 64 128 256 512; do install -Dm644 packaging/icons/$size.png /app/share/icons/hicolor/${size}x$size/apps/dev.streetlight.Client.png; done
+      - install -Dm644 packaging/flatpak/dev.streetlight.Client.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 LICENSE-MIT LICENSE-APACHE -t /app/share/licenses/dev.streetlight.Client
+    sources:
+      - type: dir
+        path: ../..

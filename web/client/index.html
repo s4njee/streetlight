@@ -187,7 +187,8 @@ async function showHosts() {
   screen("Streetlight", "Hosts",
     h("h2", {}, "On this network"), list,
     h("h2", {}, "Add manually"),
-    h("div", { class: "row" }, manual, h("button", { class: "btn primary", onclick: () => manual.value.trim() && connect(manual.value.trim()) }, "Connect")),
+    h("div", { class: "row" }, manual, h("button", { class: "btn primary", onclick: () => manual.value.trim() && connect(manual.value.trim()) }, "Connect"),
+      h("button", { class: "btn", title: "Another viewer, for another host at the same time", onclick: () => sl.call("newWindow").catch(e => toast(e.message, true)) }, "New window")),
     h("p", { class: "hint" }, "While streaming, press ", h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Alt"), " ", h("kbd", {}, "Shift"), " ", h("kbd", {}, "Q"), " to return here, or ",
       h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Alt"), " ", h("kbd", {}, "Shift"), " ", h("kbd", {}, "C"), " for clipboard and chat."));
   try {

@@ -54,6 +54,7 @@ internal object RemoteKeys {
             KeyEvent.KEYCODE_FORWARD_DEL -> 111
             KeyEvent.KEYCODE_ESCAPE -> ESC
             KeyEvent.KEYCODE_TAB -> TAB
+            KeyEvent.KEYCODE_DPAD_CENTER -> 28 // a TV remote's OK
             KeyEvent.KEYCODE_DPAD_UP -> 103
             KeyEvent.KEYCODE_DPAD_DOWN -> 108
             KeyEvent.KEYCODE_DPAD_LEFT -> 105

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.streetlight.Client</id>
+  <name>Streetlight</name>
+  <summary>Stream games and a desktop from your own computer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer id="dev.streetlight"><name>Streetlight</name></developer>
+  <description>
+    <p>Streetlight shows a PC's or Mac's desktop, games and apps on this computer, with low delay. The computer that shares needs the Streetlight host. No account and no cloud service.</p>
+  </description>
+  <launchable type="desktop-id">dev.streetlight.Client.desktop</launchable>
+  <url type="homepage">https://github.com/s4njee/streetlight</url>
+  <url type="bugtracker">https://github.com/s4njee/streetlight/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases><release version="0.1.0" date="2026-12-24" /></releases>
+</component>
