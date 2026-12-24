@@ -160,7 +160,19 @@ screen, 4K60 on the Pi takes 39.5 ms (p95). Bursts of lost packets still show.
 
 ## Quick start
 
-There are no ready-made packages yet, so you build from source with a current stable Rust.
+There are no ready-made downloads yet, so you build from source, with a current stable Rust or as a package.
+
+**As a package**, with Docker and nothing else installed. Each script builds in a clean container, checks that the
+result installs in another, and puts it in `target/`:
+
+```bash
+scripts/arch-package.sh        # or cd packaging/arch && makepkg -si, without Docker
+scripts/deb-package.sh         # Debian 13
+scripts/fedora-package.sh      # Fedora; encoding and decoding need RPM Fusion's FFmpeg and Mesa
+scripts/flatpak-package.sh     # the viewer alone, for any Linux
+```
+
+**From source**, step by step:
 
 **On the KDE PC**, with the development packages for FFmpeg, PipeWire, VA-API and libxkbcommon:
 

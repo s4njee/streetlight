@@ -44,7 +44,8 @@ for package in host client; do
   pacman -U --noconfirm "$file" > /tmp/pacman.log 2>&1 || { tail -20 /tmp/pacman.log; exit 1; }
   if ldd /usr/bin/streetlight-$package | grep 'not found'; then exit 1; fi
 done
-pacman -Qkk streetlight-host-git streetlight-client-git
+# The container's pacman leaves /usr/share/doc out of every package.
+if pacman -Qkk streetlight-host-git streetlight-client-git 2>&1 | grep '^warning' | grep -v /usr/share/doc; then exit 1; fi
 for tool in kscreen-doctor busctl pw-dump xdg-open pactl; do command -v $tool > /dev/null || { echo "missing: $tool"; exit 1; }; done
 streetlight-host help 2>&1 | grep -q 'streetlight-host \[serve\]'
 streetlight-client --help 2>&1 | grep -qi usage

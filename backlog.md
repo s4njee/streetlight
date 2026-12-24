@@ -505,8 +505,9 @@ review before REACH-3 or DESK-13 ships.
 
 ## SHIP: install and update
 
-**SHIP-1 · Linux packages (M).** Arch/AUR first, then Flatpak for the viewer and packages for
+**SHIP-1 · Linux packages (M). Built 2026-12-24.** Arch/AUR first, then Flatpak for the viewer and packages for
 Fedora, Debian and Raspberry Pi OS. Today every install builds from source.
+`scripts/{arch,deb,fedora,flatpak}-package.sh` build each in a clean container and install it in another. Left: the Raspberry Pi package (`PI=1`, on an arm64 computer), publishing to the AUR and Flathub, and streaming from an installed package.
 
 **SHIP-2 · Signed mobile and Mac apps (M).** TestFlight, a Play testing track and a notarized
 Mac app. Signing accounts and keys are yours to provide.

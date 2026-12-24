@@ -5,5 +5,5 @@ Comment=Stream games and a desktop from your Streetlight host
 Exec=streetlight-client
 Icon=dev.streetlight.Client
 Terminal=false
-Categories=Network;Game;
+Categories=Network;RemoteAccess;
 StartupNotify=true

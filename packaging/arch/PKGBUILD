@@ -11,7 +11,7 @@ url="https://github.com/s4njee/streetlight"
 license=('MIT OR Apache-2.0')
 # Opus is built from the crate's own copy, with CMake; bindgen needs clang.
 makedepends=(git cargo clang cmake pkgconf
-  ffmpeg libva mesa libglvnd libpipewire
+  ffmpeg libva mesa libglvnd libpipewire libxkbcommon
   gtk4 webkitgtk-6.0 graphene glib2 wayland alsa-lib systemd-libs)
 # `!lto`: makepkg's -flto turns ring's C and assembly into objects Rust's linker can't read.
 # Cargo.toml has the Rust side of LTO.
@@ -47,7 +47,7 @@ check() {
 package_streetlight-host-git() {
   pkgdesc="Shares a KDE Plasma desktop, games and apps with Streetlight viewers"
   # kscreen-doctor is libkscreen's, busctl systemd's, pw-dump pipewire's
-  depends=(glibc libgcc ffmpeg libva mesa libglvnd libpipewire pipewire
+  depends=(glibc libgcc ffmpeg libva mesa libglvnd libpipewire pipewire libxkbcommon wayland
     kwin libkscreen systemd xdg-utils)
   optdepends=('wl-clipboard: share the clipboard with viewers'
     'gamescope: run games away from the desktop'
