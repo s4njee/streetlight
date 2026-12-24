@@ -68,6 +68,18 @@ pub fn install(window: &gtk4::ApplicationWindow, view: Rc<StreamView>) {
             }
         });
     }
+    crate::menu_pad::spawn(|press| {
+        glib::idle_add_once(move || {
+            // Only for the window in front: another viewer or a game may be using the controller.
+            let Some((window, streaming)) = UI.with(|u| u.borrow().as_ref().map(|u| (u.window.clone(), u.session.is_some()))) else { return };
+            if !window.is_active() { return; }
+            match press {
+                crate::menu_pad::Press::Leave if streaming => end_stream(Some("returned to menu".into())),
+                crate::menu_pad::Press::Key(key) if !streaming => event("pad", json!(key)),
+                _ => {}
+            }
+        });
+    });
     webview.load_html(INDEX_HTML, Some("streetlight://app/"));
     view.root.add_overlay(&webview);
     // Over the stream while the PC is locked (DESK-13)

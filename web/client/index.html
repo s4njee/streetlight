@@ -175,6 +175,19 @@ if (window.matchMedia) document.addEventListener("keydown", e => {
   else if (current.back) current.back();
 });
 
+/* A controller's buttons (VIEW-2), as the keys above. */
+sl.on("pad", key => {
+  const at = document.activeElement || document.body;
+  if (at.tagName === "SELECT" && (key === "ArrowLeft" || key === "ArrowRight")) {
+    const to = at.selectedIndex + (key === "ArrowLeft" ? -1 : 1);
+    if (to >= 0 && to < at.options.length) { at.selectedIndex = to; at.dispatchEvent(new Event("change", { bubbles: true })); }
+    return;
+  }
+  if (key === "Enter" && at.matches("button, input[type=checkbox]")) return at.click();
+  at.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  document.activeElement?.scrollIntoView({ block: "nearest" });
+});
+
 /* ---- screens ---------------------------------------------------------------------------- */
 let current = {}, connected = null, activeApp = null, flow = 0;
 

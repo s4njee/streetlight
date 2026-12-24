@@ -7,6 +7,8 @@
 mod audio;
 #[cfg(feature = "webview")]
 mod bridge;
+#[cfg(feature = "webview")]
+mod menu_pad;
 mod clip;
 #[cfg(feature = "webview")]
 mod files;

@@ -268,6 +268,9 @@ streetlight-client 192.168.1.20 --record desk.mkv      # save the stream as it p
 
 The settings change every shortcut but **Ctrl+Alt+Shift+Z**.
 
+Every menu works with a controller: D-pad or stick, **A** to choose and **B** to go back. **L1 + R1 + Select + Start**
+together leave a stream. **New window** opens another viewer for another host; on the Mac it is **New Viewer**.
+
 The phone, tablet and Mac viewers start **view-only**. Choose **Take control** to use the host.
 
 ### Games and Steam
