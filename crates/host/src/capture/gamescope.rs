@@ -168,7 +168,7 @@ fn any_process(found: impl Fn(&Path) -> bool) -> bool {
     })
 }
 
-fn installed() -> bool {
+pub fn installed() -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| is_executable(&d.join("gamescope"))))
 }
 

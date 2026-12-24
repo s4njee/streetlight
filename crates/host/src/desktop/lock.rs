@@ -38,6 +38,11 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    /// For a host that shares no desktop: nothing to lock.
+    pub(super) fn never() -> Arc<Self> {
+        Arc::new(Self { locked: AtomicBool::new(false), since: Mutex::new(Instant::now()), changed: OnceLock::new() })
+    }
+
     /// Waits a moment for the first answer.
     pub(super) fn start() -> Arc<Self> {
         let watch = Arc::new(Self { locked: AtomicBool::new(true), since: Mutex::new(Instant::now()), changed: OnceLock::new() });

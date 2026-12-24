@@ -394,6 +394,7 @@ it from bitrate and measured link behaviour.
 Automatic is the standard choice against hosts with `ADAPTIVE_SENDING`.
 
 **VIDEO-4 · Skip a conversion for games (S).** Take NV12 straight from gamescope. Same as G4.
+Left: measure on a quiet PC whether the conversion costs anything worth saving. Also, a repeated still picture needs a copy, since gamescope draws into its buffers again.
 
 **VIDEO-5 · Idle desktop savings (S). Done 2026-12-24, but for battery use.** Measure bitrate, GPU and battery use on a still
 desktop, then lower the frame rate when nothing changes.
@@ -416,15 +417,17 @@ Intel first, since it also uses VA-API, then add NVENC.
 can be the wrong GPU on a laptop or multi-GPU PC.
 The host takes the GPU that draws the desktop. Not yet tried on a PC with two that both encode.
 
-**HOST-3 · GNOME, Hyprland and other desktops (L).** The portal mode is limited to 1080p30
+**HOST-3 · GNOME, Hyprland and other desktops (L). Games built 2026-12-24.** The portal mode is limited to 1080p30
 with no audio, gamepads or app launch. Lift those limits one at a time. gamescope streams
 shouldn't need KDE and could come first.
+`streetlight-host serve --games` shares games in gamescope and needs no KDE (`scripts/games-only.sh`). Left: the desktop itself through the portal, beyond 1080p30.
 
 **HOST-4 · Windows host (XL).** Opens Streetlight to most gaming PCs. Deferred as DT-402. The
 shared desktop service already gives it a starting point.
 
-**HOST-5 · Headless Linux host (L).** Stream from a PC with no monitor or signed-in desktop,
+**HOST-5 · Headless Linux host (L). Games built 2026-12-24.** Stream from a PC with no monitor or signed-in desktop,
 starting with games in gamescope.
+`serve --games` needs no monitor and no signed-in desktop, only PipeWire and the GPU. Left: starting it at boot (`loginctl enable-linger`) and trying Steam that way.
 
 **HOST-6 · Better Mac host (M).** Verify several monitors and real input, then add virtual
 displays if macOS allows it.
@@ -434,18 +437,21 @@ displays if macOS allows it.
 **VIEW-1 · Windows viewer (XL).** Already planned in full in
 [backlog-windows.md](backlog-windows.md).
 
-**VIEW-2 · Steam Deck (M).** Package the Linux viewer, make it fully usable with a controller,
+**VIEW-2 · Steam Deck (M). Controller menus built 2026-12-24.** Package the Linux viewer, make it fully usable with a controller,
 and launch it from Gaming Mode.
+Every menu works with a controller, and L1 + R1 + Select + Start leaves a stream. The Flatpak is what a Deck installs. Left: a real Deck, and Gaming Mode.
 
-**VIEW-3 · Android TV and Google TV (M).** Adapt the Android app for a remote and controller.
+**VIEW-3 · Android TV and Google TV (M). First step 2026-12-24.** Adapt the Android app for a remote and controller.
+The Android app installs on a TV and has a tile there; its menus follow the D-pad. Left: a layout for a TV, and trying one.
 
 **VIEW-4 · Apple TV (M).** Reuse the iOS core and renderer with a focus-based interface.
 
 **VIEW-5 · Browser viewer (XL).** Useful for quick help sessions. It needs a WebRTC or
 WebTransport gateway and will have higher latency.
 
-**VIEW-6 · Several hosts at once (M).** Tabs or windows with separate connections. Same as
+**VIEW-6 · Several hosts at once (M). Done 2026-12-24 for Linux and the Mac.** Tabs or windows with separate connections. Same as
 DT-802.
+**New window** and **New Viewer** open another viewer beside the first.
 
 ---
 
@@ -471,8 +477,9 @@ addresses or screen contents.
 **UX-5 · Customizable shortcuts (S). Done 2026-12-24, for the Linux viewer.** Including one to release control that always works.
 Ctrl+Alt+Shift+Z always releases control and can't be changed.
 
-**UX-6 · Accessibility and translation (M).** Full keyboard, controller and screen-reader use.
+**UX-6 · Accessibility and translation (M). Partly.** Full keyboard, controller and screen-reader use.
 Move text into translation files before there's much more of it.
+The Linux viewer's fields have names for screen readers, and its menus work by keyboard and controller. Left: a run with a real screen reader, and translation, which needs a choice of languages.
 
 ## TRUST: security
 

@@ -70,6 +70,8 @@ pub struct Kde {
     /// KWin takes any text (DESK-11)
     types_text: bool,
     window: Option<Window>,
+    /// No desktop to share: games in gamescope alone (HOST-3, HOST-5)
+    games_only: bool,
     /// `settings.embed_cursor`: show the cursor, in the picture or apart from it. Off hides it.
     embed_cursor: AtomicBool,
     rc_mode: Mutex<String>,
@@ -469,6 +471,7 @@ impl Kde {
             }),
             types_text: false,
             window: None,
+            games_only: false,
             embed_cursor: AtomicBool::new(true),
             rc_mode: Mutex::new("VBR".into()),
             clipboard: None,
@@ -483,9 +486,46 @@ impl Kde {
         })
     }
 
+    /// A host of games in gamescope alone. It needs no KDE, and no desktop at all: PipeWire and the
+    /// GPU are enough (HOST-3, HOST-5). There is no lock screen to ask, as nothing of a desktop shows.
+    pub fn games(render_node: &str) -> Result<Self> {
+        anyhow::ensure!(std::path::Path::new(render_node).exists(), "no GPU render node at {render_node}");
+        anyhow::ensure!(gamescope::installed(), "gamescope is not installed");
+        Ok(Self {
+            notices: Default::default(),
+            notify_connections: Default::default(),
+            microphone: Mutex::new(None),
+            lock: super::lock::Watch::never(),
+            lock_keys: Default::default(),
+            lock_again: AtomicBool::new(false),
+            output: String::new(),
+            size: (1920, 1080),
+            render_node: render_node.into(),
+            can_arrange: false,
+            types_text: false,
+            window: None,
+            games_only: true,
+            embed_cursor: AtomicBool::new(false),
+            rc_mode: Mutex::new("VBR".into()),
+            clipboard: None,
+            service: OnceLock::new(),
+            session: Mutex::new(None),
+            input: Arc::new(Mutex::new(Input::default())),
+            parked: Arc::new(Mutex::new(None)),
+            parkings: Arc::new(AtomicU64::new(0)),
+            keep_game: Mutex::new(Duration::from_secs(300)),
+            kept_desk: Arc::new(Mutex::new(None)),
+            keep_desk: Mutex::new(Duration::from_secs(90)),
+        })
+    }
+
+    /// Whether there is a whole desktop to share.
+    fn desktop(&self) -> bool { self.window.is_none() && !self.games_only }
+
     /// Applies the host's settings and finds the clipboard tools.
     pub fn configure(mut self, settings: &Settings) -> Self {
         self.apply(settings);
+        if self.games_only { return self; }
         self.clipboard = DesktopClipboard::probe();
         self.types_text = match crate::input::text::TextSender::connect() {
             Ok(_) => true,
@@ -1099,6 +1139,9 @@ impl Kde {
         Ok(())
     }
 
+    /// The apps that open on the desktop, if there is one.
+    fn kwin_apps(&self) -> Vec<App> { if self.games_only { Vec::new() } else { kwin_apps() } }
+
     fn release_input(&self) {
         self.input.lock().unwrap().release();
     }
@@ -1489,7 +1532,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_unlock(&self) -> bool {
-        self.window.is_none()
+        self.desktop()
     }
 
     fn type_on_lock(&self, key: LockKey) -> Result<bool, String> {
@@ -1532,7 +1575,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_input_only(&self) -> bool {
-        self.window.is_none()
+        self.desktop()
     }
 
     fn start_input_only(&self, epoch: u64, _fingerprint: &str) -> Result<(), String> {
@@ -1582,7 +1625,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_curtain(&self) -> bool {
-        self.can_arrange && self.window.is_none()
+        self.can_arrange && self.desktop()
     }
 
     fn shows_recording(&self) -> bool { true }
@@ -1624,7 +1667,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_display_selection(&self) -> bool {
-        self.window.is_none()
+        self.desktop()
     }
 
     fn display_list(&self) -> Result<DisplayList, String> {
@@ -1686,7 +1729,7 @@ impl DesktopPlatform for Kde {
         let hidden = stored_settings().map(|settings| settings.hidden_apps).unwrap_or_default();
         let mut apps = super::library::apps();
         apps.retain(|app| !hidden.contains(&app.id));
-        apps.extend(configured_games().into_iter().chain(kwin_apps()).map(|app| AppDetails {
+        apps.extend(configured_games().into_iter().chain(self.kwin_apps()).map(|app| AppDetails {
             id: app.id,
             name: app.name,
             launch_uri: None,
@@ -1703,7 +1746,7 @@ impl DesktopPlatform for Kde {
     fn draws_app_pointer(&self) -> bool { true }
 
     fn app_capture_limits(&self, app: &AppDetails) -> Option<(u32, u32)> {
-        (!kwin_apps().iter().any(|kwin| kwin.id == app.id)).then_some((3840, 2160))
+        (!self.kwin_apps().iter().any(|kwin| kwin.id == app.id)).then_some((3840, 2160))
     }
 
     fn capture_path(&self) -> Option<&'static str> {
@@ -1726,7 +1769,7 @@ impl DesktopPlatform for Kde {
         if self.window.is_some() {
             return Err("this server shares one window".into());
         }
-        if let Some(kwin) = kwin_apps().into_iter().find(|kwin| kwin.id == app.id) {
+        if let Some(kwin) = self.kwin_apps().into_iter().find(|kwin| kwin.id == app.id) {
             if !allowed() {
                 return Err("this device is not allowed to launch apps".into());
             }
@@ -1744,6 +1787,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn start(&self, epoch: u64, format: &StreamFormat) -> Result<(), String> {
+        if self.games_only { return Err("this host shares games only; choose one from the list".into()); }
         self.begin(epoch, format, None)
     }
 
@@ -1821,7 +1865,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn supports_pen(&self) -> bool {
-        self.window.is_none()
+        self.desktop()
     }
 
     fn supports_touch(&self) -> bool {
@@ -1837,7 +1881,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn resizes_displays(&self) -> bool {
-        self.window.is_none() && self.can_arrange
+        self.desktop() && self.can_arrange
     }
 
     fn resize_display(&self, old_epoch: u64, epoch: u64, format: &StreamFormat, previous: &StreamFormat) -> Result<bool, String> {
@@ -1845,8 +1889,7 @@ impl DesktopPlatform for Kde {
     }
 
     fn virtual_display_limit(&self) -> Option<(u32, u32)> {
-        self.window
-            .is_none()
+        self.desktop()
             .then_some((MAX_LAYOUT_EDGE, MAX_LAYOUT_EDGE))
     }
 

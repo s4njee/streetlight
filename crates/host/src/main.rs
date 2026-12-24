@@ -9,6 +9,7 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 
 const USAGE: &str = "usage:
   streetlight-host [serve]              run the host on KDE Plasma (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
+  streetlight-host serve --games        share games in gamescope only: needs no KDE, nor any desktop
   streetlight-host serve --portal       run the host through the XDG desktop portal, for other desktops
   streetlight-host pair <PIN> [--control] [--for <time>]
                                         approve a pending pairing with the PIN shown on the client: the device sees
@@ -34,8 +35,9 @@ fn main() -> Result<()> {
     // `args()` would panic on a game argument that isn't UTF-8; `steam-run` reads the originals.
     let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
-        None => serve(),
-        Some("serve") if args.len() == 1 => serve(),
+        None => serve(false),
+        Some("serve") if args.len() == 1 => serve(false),
+        Some("serve") if args.get(1).is_some_and(|a| a == "--games") && args.len() == 2 => serve(true),
         Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve_portal(),
         Some("pair") => {
             let pin = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
@@ -95,8 +97,8 @@ fn serve_portal() -> Result<()> {
 
 /// The host on host-core's desktop service, with the KDE platform. The service has its own
 /// runtime, so it is opened before the web server's and stopped after it.
-fn serve() -> Result<()> {
-    let host = std::sync::Arc::new(streetlight_host::desktop::Host::open(config::Settings::load())
+fn serve(games_only: bool) -> Result<()> {
+    let host = std::sync::Arc::new(streetlight_host::desktop::Host::open_as(config::Settings::load(), games_only)
         .map_err(|error| error.context("the host can't start; `streetlight-host check` says what this PC needs"))?);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = rt.block_on(async {

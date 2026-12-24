@@ -39,10 +39,14 @@ pub struct Host {
 impl Host {
     /// Opens the service on the KDE host's ports, identity and trusted devices
     /// (`~/.config/streetlight`). Must not run inside a Tokio runtime: the service has its own.
-    pub fn open(settings: Settings) -> Result<Self> {
+    pub fn open(settings: Settings) -> Result<Self> { Self::open_as(settings, false) }
+
+    /// As [`Self::open`], or a host of games alone, which needs no KDE desktop (HOST-3).
+    pub fn open_as(settings: Settings, games_only: bool) -> Result<Self> {
         let node = crate::gpu::choose::resolve(&settings.render_node)?;
-        let kde = Arc::new(Kde::probe(&node).map(|kde| kde.configure(&settings))?);
-        lock::lock_at_start(settings.start_locked, settings.lock_after_remote)?;
+        let kde = if games_only { Kde::games(&node)? } else { Kde::probe(&node)? };
+        let kde = Arc::new(kde.configure(&settings));
+        if !games_only { lock::lock_at_start(settings.start_locked, settings.lock_after_remote)?; }
         let config = config(&settings, &node, &kde)?;
         let service = Arc::new(Service::open(config, kde.clone())?);
         // With the ports ours, no other host of this user is streaming.
