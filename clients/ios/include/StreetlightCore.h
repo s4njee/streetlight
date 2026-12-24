@@ -137,6 +137,10 @@ bool sl_edit_host(const char *data_dir, const char *fp, const char *name, const 
 // *through then names the other saved host that sent it, if one did; otherwise the reason.
 // Free both with sl_string_free.
 char *sl_wake_host(const char *data_dir, const char *fp, const char *client_name, char **through);
+// Measures the network to a saved host. Blocks for about four seconds. JSON with kbps, at_least,
+// loss_percent, rtt_ms, extra_ms, vpn, address and advice {bitrate_kbps, fec_percent, height, fps,
+// text}, or null with *err set. Free both with sl_string_free.
+char *sl_test_network(const char *data_dir, const char *fp, const char *client_name, char **err);
 char *sl_permissions_json(const SLClient *c);
 // On success, a null text value means there was no remote plain text.
 bool sl_clipboard_read(const SLClient *c, char **text, char **err);

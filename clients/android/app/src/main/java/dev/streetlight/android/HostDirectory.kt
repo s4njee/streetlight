@@ -11,6 +11,8 @@ import android.os.Looper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.roundToInt
 import java.io.File
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -48,6 +50,15 @@ internal object HostProfiles {
     /** Wakes [host]; the name of the other computer that sent the packet, if one did. */
     suspend fun wake(directory: File, host: SavedHost, name: String): String? = withContext(Dispatchers.IO) {
         RustBindings.wakeProfile(directory.absolutePath, host.fingerprint, name).ifEmpty { null }
+    }
+
+    /** Measures the network to [host], and says in words what it takes (REACH-4). */
+    suspend fun testNetwork(directory: File, host: SavedHost, name: String): String = withContext(Dispatchers.IO) {
+        val test = JSONObject(RustBindings.testNetwork(directory.absolutePath, host.fingerprint, name))
+        val most = if (test.getBoolean("at_least")) "at least " else "about "
+        "$most${test.getInt("kbps") / 1000} Mbit/s, ${"%.1f".format(test.getDouble("loss_percent"))} % lost, " +
+            "${test.getDouble("rtt_ms").roundToInt()} ms${if (test.getBoolean("vpn")) ", through a VPN" else ""}. " +
+            test.getJSONObject("advice").getString("text")
     }
 
     suspend fun forget(directory: File, host: SavedHost): Boolean = withContext(Dispatchers.IO) {

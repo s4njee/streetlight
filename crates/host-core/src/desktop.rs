@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, net::{IpAddr, SocketAddr}, path::Pa
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use streetlight_proto::{control::AUTOMATIC_PACING, fec::FecConfig};
 use streetlight_proto::control::{APP_DETAILS, AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, Feedback, InputEvent, Permissions, StreamInfo, StreamRequest, WakeTarget, WAKE_TARGETS};
 use streetlight_proto::control::{WAKE_RELAY, WakeRelayReply};
 use streetlight_proto::net::{self, Identity};
@@ -21,7 +22,7 @@ use streetlight_proto::control::{
 use streetlight_proto::control::{MAX_WATCHERS, MULTI_VIEWER, RoomViewer, ViewerAsk, ViewerRoom};
 use tokio::sync::{oneshot, watch};
 
-use crate::{adaptive::Controller, control::{self, Host, PairPrompt, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys}};
+use crate::{adaptive::{Controller, Link}, control::{self, Host, PairPrompt, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys, shard_for_path}};
 use crate::chat::{ChatRoom, LocalRequest as LocalChat};
 use crate::history::{History, Visit, VisitKind};
 pub use crate::control::Approval;
@@ -442,6 +443,8 @@ struct Ask { owner: u64, client: String, fingerprint: String, control: bool, off
 /// settings.
 fn watcher_keys(stream: &SessionKeys, request: &StreamRequest) -> SessionKeys {
     let mut keys = SessionKeys::new(request);
+    // Its reports don't steer the stream, so spread packets a little and leave it at that.
+    if request.pace_mbps == AUTOMATIC_PACING { keys.pace_mbps = (request.bitrate_kbps / 100).max(20); }
     keys.token[..8].copy_from_slice(&stream.token[..8]);
     keys
 }
@@ -463,12 +466,30 @@ fn unplayable(format: &StreamFormat, caps: &ClientCaps, full_chroma: bool) -> Op
     else { None }
 }
 
+/// Fits a viewer's packets to its path; returns whether that changed their size.
+fn fit_path(keys: &mut SessionKeys, asked: u16, mtu: u16) -> bool {
+    let shard = shard_for_path(asked.clamp(256, 1400), mtu);
+    std::mem::replace(&mut keys.fec.max_shard_bytes, shard) != shard
+}
+
 struct VideoSession {
     format: StreamFormat,
     native_size: (u32, u32),
     keys: SessionKeys,
     adaptive: Controller,
+    /// Pacing and repair that follow the network, when the viewer leaves them to the host
+    link: Option<Link>,
+    /// The bitrate `adaptive` chose. The encoder's differs from it by what `link` spends on repair.
+    kbps: u32,
     play_quality: bool,
+}
+
+impl VideoSession {
+    /// Takes a new bitrate, and returns the encoder's.
+    fn rate(&mut self, kbps: u32) -> u32 {
+        self.kbps = kbps;
+        self.link.as_ref().filter(|_| !self.play_quality).map_or(kbps, |link| link.encoder_kbps(kbps))
+    }
 }
 
 struct Pcm {
@@ -477,6 +498,9 @@ struct Pcm {
     pending: Vec<f32>,
     next_us: u32,
 }
+
+/// The bitrate a stream through a VPN begins at (REACH-2)
+const VPN_START_KBPS: u32 = 15_000;
 
 /// How long a dropped viewer's transfers wait for it: as long as a transfer may sit idle.
 const KEEP_FILES: Duration = Duration::from_secs(120);
@@ -772,7 +796,8 @@ impl Host for State {
     fn capabilities(&self) -> DesktopCapabilities {
         let selection = !self.config.displays.is_empty() || self.platform.supports_display_selection();
         let mut extensions = if selection { vec![streetlight_proto::control::DISPLAY_SELECTION] } else { vec![] };
-        extensions.extend([SESSION_CHAT, streetlight_proto::control::SEALED_PROBE]);
+        extensions.extend([SESSION_CHAT, streetlight_proto::control::SEALED_PROBE, streetlight_proto::control::ROUTES, streetlight_proto::control::NETWORK_TEST,
+            streetlight_proto::control::ADAPTIVE_SENDING]);
         if self.config.hardware_video.is_some() { extensions.push(streetlight_proto::control::VIDEO_CAPABILITIES); }
         if self.config.hdr_metadata.is_some() { extensions.push(streetlight_proto::control::HDR10_CAPTURE); }
         if self.platform.supports_apps() {
@@ -815,6 +840,7 @@ impl Host for State {
     fn wake_targets(&self) -> Vec<WakeTarget> {
         if self.platform.tells_wake_targets() { self.platform.wake_targets() } else { self.config.wake_targets.clone() }
     }
+    fn streaming(&self) -> bool { self.session.lock().unwrap().is_some() }
     fn relay_wake(&self, fingerprint: &str, targets: &[WakeTarget]) -> WakeRelayReply {
         // Hold the grant across the local send so a concurrent deny is serialized with it.
         let trust = self.trust.lock().unwrap();
@@ -1066,7 +1092,8 @@ impl Host for State {
     }
     fn set_bitrate(&self, id: u64, value: u32) {
         if let Some(video) = self.session.lock().unwrap().as_mut().filter(|s| s.owner == id).and_then(|s| s.video.as_mut()) {
-            self.bitrate.store(video.adaptive.set(value, Instant::now()), Ordering::Release);
+            let kbps = video.adaptive.set(value, Instant::now());
+            self.bitrate.store(video.rate(kbps), Ordering::Release);
         }
     }
     fn set_video_quality(&self, id: u64, epoch: u64, kbps: u32, fps: u32, play: bool) {
@@ -1082,13 +1109,13 @@ impl Host for State {
                 ceiling
             } else {
                 if video.play_quality {
-                    let current = self.bitrate.load(Ordering::Acquire).min(ceiling);
+                    let current = video.kbps.min(ceiling);
                     video.adaptive = Controller::new(current, now);
                 }
                 video.adaptive.set_ceiling(ceiling, now)
             };
             video.play_quality = play;
-            self.bitrate.store(bitrate, Ordering::Release);
+            self.bitrate.store(video.rate(bitrate), Ordering::Release);
             self.fps.store(fps, Ordering::Release);
             tracing::debug!(epoch, ceiling, fps, play, "live video quality");
         }
@@ -1127,13 +1154,40 @@ impl Host for State {
         }, |old, new, format, previous| self.platform.resize_display(old, new, format, previous))
     }
     fn feedback(&self, id: u64, fb: Feedback) {
+        let path = self.pairing.path(id);
         let mut session = self.session.lock().unwrap();
-        let Some(video) = session.as_mut().filter(|s| s.owner == id).and_then(|s| s.video.as_mut()) else { return };
-        *self.feedback.lock().unwrap() = Some(fb.clone());
-        if self.config.adaptive_bitrate && !video.play_quality
-            && let Some(value) = video.adaptive.observe(fb, Instant::now()) {
-            self.bitrate.store(value, Ordering::Release);
+        let Some(session) = session.as_mut() else { return };
+        if let Some(watcher) = session.watchers.iter_mut().find(|w| w.owner == id) {
+            if let Some((_, mtu)) = path && fit_path(&mut watcher.keys, watcher.seat.request.max_shard_bytes, mtu) {
+                self.media.configure(id, watcher.keys.fec, watcher.keys.pace_mbps);
+            }
+            return;
         }
+        let asked_shard = session.seat.as_ref().map(|seat| seat.request.max_shard_bytes);
+        let Some(video) = Some(session).filter(|s| s.owner == id).and_then(|s| s.video.as_mut()) else { return };
+        *self.feedback.lock().unwrap() = Some(fb.clone());
+        let now = Instant::now();
+        let mut changed = match (path, asked_shard) {
+            (Some((_, mtu)), Some(asked)) => fit_path(&mut video.keys, asked, mtu),
+            _ => false,
+        };
+        if video.play_quality {
+            if changed { self.media.configure(id, video.keys.fec, video.keys.pace_mbps); }
+            return;
+        }
+        let linked = video.link.as_mut().is_some_and(|link| link.observe(&fb, now));
+        let value = if self.config.adaptive_bitrate { video.adaptive.observe(fb, now) } else { None };
+        if linked || value.is_some() {
+            let kbps = video.rate(value.unwrap_or(video.kbps));
+            self.bitrate.store(kbps, Ordering::Release);
+        }
+        if let Some(link) = &video.link {
+            let (fec, pace) = (link.fec_percent(), link.pace_mbps(video.kbps));
+            changed |= (video.keys.fec.percent, video.keys.pace_mbps) != (fec, pace);
+            (video.keys.fec.percent, video.keys.fec.min_parity, video.keys.pace_mbps) = (fec, 2, pace);
+            if linked { tracing::info!("the link gets {fec} % repair data and {}", if pace == 0 { "no pacing".into() } else { format!("{pace} Mbit/s pacing") }); }
+        }
+        if changed { self.media.configure(id, video.keys.fec, video.keys.pace_mbps); }
     }
     fn follow_viewers(&self, owner: u64) { self.followers.lock().unwrap().insert(owner); }
 
@@ -1536,12 +1590,23 @@ impl State {
         let format = StreamFormat { width, height, fps, codec, color: req.color, hdr_metadata, hardware_required: req.codec == Codec::Auto && self.config.hardware_video.is_some(), audio: audio.is_some(), audio_channels, displays: selected.iter().map(|d| d.id.clone()).collect(), layout, curtain, cursor_metadata, viewer: fingerprint.to_owned() };
         let audio_enabled = format.audio;
         self.stop_locked(Some(owner), SessionEnd::Replaced);
-        let keys = SessionKeys::new(&req);
+        let mut keys = SessionKeys::new(&req);
+        let (rtt, mtu) = self.pairing.path(owner).unwrap_or((Duration::ZERO, 1200));
+        fit_path(&mut keys, req.max_shard_bytes, mtu);
+        let now = Instant::now();
+        // A VPN is mostly someone's home upload or a phone: begin low and let clean seconds raise it.
+        let start = if self.config.adaptive_bitrate && streetlight_proto::routes::through_vpn(peer.ip()) { bitrate.min(VPN_START_KBPS) } else { bitrate };
+        let link = (req.pace_mbps == AUTOMATIC_PACING).then(|| Link::new(req.fec_percent, rtt, now));
+        if let Some(link) = &link {
+            keys.fec = FecConfig { percent: link.fec_percent(), min_parity: 2, ..keys.fec };
+            keys.pace_mbps = link.pace_mbps(start);
+        }
+        let encoder_kbps = link.as_ref().map_or(start, |link| link.encoder_kbps(start));
         let (key, token) = (keys.key, keys.token);
         let epoch = u64::from_le_bytes(token[..8].try_into().unwrap()).max(1);
         self.media.begin_for(owner, keys.clone(), peer.ip(), true);
         *self.audio.lock().unwrap() = audio;
-        self.bitrate.store(bitrate, Ordering::Release);
+        self.bitrate.store(encoder_kbps, Ordering::Release);
         self.fps.store(fps, Ordering::Release);
         self.force_idr.store(true, Ordering::Release);
         self.video_frames.store(0, Ordering::Relaxed);
@@ -1558,7 +1623,7 @@ impl State {
         };
         let granted = self.grant(access, audio_enabled);
         let seat = Seat::new(peer, caps, codec == Codec::H264444, &req);
-        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::new(bitrate, Instant::now()), play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted),
+        *self.session.lock().unwrap() = Some(Session { owner, epoch, ready: false, scoped: target.is_some(), client, fingerprint: fingerprint.into(), video: Some(VideoSession { format, native_size: (width, height), keys, adaptive: Controller::starting_at(bitrate, start, now), link, kbps: start, play_quality: false }), access: granted, chat: ChatRoom::new(granted.chat), files: self.files_for(fingerprint, granted),
             offered: access, seat: Some(seat), watchers: Vec::new(), asks: Vec::new(), play: Default::default() });
         if let Err(reason) = started {
             self.stop_locked(Some(owner), SessionEnd::Replaced);

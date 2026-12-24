@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use streetlight_proto::control::{AppInfo, WakeTarget};
+use streetlight_proto::control::{AppInfo, HostRoute, WakeTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnownHost {
@@ -20,6 +20,9 @@ pub struct KnownHost {
     pub last_used: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wake_targets: Vec<WakeTarget>,
+    /// Every address it says it can be reached at (REACH-2)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<HostRoute>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<AppInfo>,
 }
@@ -38,6 +41,20 @@ mod tests {
         assert_eq!(saved.preferred_addr.as_deref(), Some("studio.local:48970"));
         assert_eq!(saved.last_addr, "10.0.0.8:48970");
         assert!(saved.last_used > 0);
+    }
+
+    #[test]
+    fn a_vpn_that_is_off_is_not_forgotten() {
+        let mut known = KnownHosts::default();
+        known.insert("fp".into(), "PC".into(), "10.0.0.8:47800".into());
+        let route = |address: &str, vpn| HostRoute { address: address.parse().unwrap(), vpn };
+        assert!(known.set_routes("fp", vec![route("10.0.0.8", false), route("100.64.0.8", true)]));
+        assert!(!known.set_routes("fp", vec![route("10.0.0.8", false)]), "nothing new");
+        assert!(!known.set_routes("fp", vec![]));
+        assert!(known.set_routes("fp", vec![route("10.0.0.9", false)]));
+        assert_eq!(known.get("fp").unwrap().routes, [route("10.0.0.9", false), route("100.64.0.8", true)]);
+        assert!(known.set_routes("fp", vec![route("10.0.0.9", false), route("100.64.0.9", true)]));
+        assert_eq!(known.get("fp").unwrap().routes.len(), 2);
     }
 }
 
@@ -75,7 +92,7 @@ impl KnownHosts {
         self.hosts.push(match old {
             Some(old) => KnownHost { name, last_addr, last_used, certificate_der: certificate_der.unwrap_or(old.certificate_der), ..old },
             None => KnownHost { fingerprint, name, last_addr, last_used, certificate_der: certificate_der.unwrap_or_default(),
-                display_name: None, preferred_addr: None, wake_targets: Vec::new(), apps: Vec::new() },
+                display_name: None, preferred_addr: None, wake_targets: Vec::new(), routes: Vec::new(), apps: Vec::new() },
         });
     }
 
@@ -94,6 +111,18 @@ impl KnownHosts {
         let Some(host) = self.hosts.iter_mut().find(|h| h.fingerprint == fp) else { return false };
         if targets.is_empty() || host.wake_targets == targets { return false; }
         host.wake_targets = targets;
+        true
+    }
+
+    /// Whether that changed anything. A VPN that is off for now keeps its address: a host that
+    /// names only its own network's doesn't take away how to reach it from elsewhere.
+    pub(crate) fn set_routes(&mut self, fp: &str, mut routes: Vec<HostRoute>) -> bool {
+        let Some(host) = self.hosts.iter_mut().find(|h| h.fingerprint == fp) else { return false };
+        if routes.is_empty() { return false; }
+        if !routes.iter().any(|route| route.vpn) { routes.extend(host.routes.iter().filter(|route| route.vpn)); }
+        routes.truncate(streetlight_proto::routes::MAX_ROUTES);
+        if host.routes == routes { return false; }
+        host.routes = routes;
         true
     }
 

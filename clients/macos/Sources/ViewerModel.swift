@@ -34,8 +34,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var info: StreamInfo?
     @Published private(set) var hostName: String?
     @Published private(set) var error: String?
-    /// What came of waking a saved host (REACH-1)
-    @Published private(set) var wakeNote: String?
+    /// What came of waking a saved host (REACH-1), or of testing the network to it (REACH-4)
+    @Published private(set) var hostNote: String?
     @Published private(set) var stats = LinkStats()
     @Published private(set) var media: DesktopMedia?
     @Published private(set) var access: AccessFlags?
@@ -162,7 +162,7 @@ final class ViewerModel: ObservableObject {
     /// Nothing answers a wake packet: the host is discovered again once it's awake.
     func wake(_ host: HostEntry) {
         guard phase == .idle, let fingerprint = host.fingerprint else { return }
-        (error, wakeNote) = (nil, "Waking \(host.name)…")
+        (error, hostNote) = (nil, "Waking \(host.name)…")
         let name = Host.current().localizedName ?? "Mac"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try CorePeer.wake(fingerprint, name: name) }
@@ -170,10 +170,26 @@ final class ViewerModel: ObservableObject {
                 guard let self else { return }
                 switch result {
                 case let .success(through):
-                    self.wakeNote = "Asked \(host.name) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
+                    self.hostNote = "Asked \(host.name) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
                 case let .failure(error):
-                    self.wakeNote = nil
+                    self.hostNote = nil
                     if self.phase == .idle { self.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    func testNetwork(_ host: HostEntry) {
+        guard phase == .idle, let fingerprint = host.fingerprint else { return }
+        (error, hostNote) = (nil, "Testing the network to \(host.name)…")
+        let name = Host.current().localizedName ?? "Mac"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = NetworkTest.run(directory: CorePeer.dataDirectory, fingerprint: fingerprint, name: name)
+            DispatchQueue.main.async {
+                guard let self, self.phase == .idle else { return }
+                switch result {
+                case let .success(test): self.hostNote = "\(host.name): \(test.summary)"
+                case let .failure(failure): (self.hostNote, self.error) = (nil, failure.reason)
                 }
             }
         }
@@ -208,7 +224,7 @@ final class ViewerModel: ObservableObject {
         let id = UUID()
         generation = id
         error = nil
-        wakeNote = nil
+        hostNote = nil
         hostName = nil
         stats = LinkStats()
         phase = .connecting

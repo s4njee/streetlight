@@ -27,6 +27,7 @@ targets:
       - path: ../apple/Recording.swift
       - path: ../apple/ViewerMicrophone.swift
       - path: ../apple/PrivacyScreen.swift
+      - path: ../apple/NetworkTest.swift
       - path: ../../web/client/index.html
         buildPhase: resources
     dependencies:

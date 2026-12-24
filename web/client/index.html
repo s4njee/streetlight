@@ -209,7 +209,8 @@ async function showHosts() {
         h("span", { class: "sub" }, h("span", { class: "dot" + (hst.online ? " on" : "") }), hst.online ? "Online" : "Saved", " · ", hst.addr),
         h("span", { class: "sub" }, hst.paired ? "Paired" : "Not paired")),
       ...(desktop && hst.wakes && !hst.online ? [h("button", {class:"btn", onclick:e => wakeHost(hst, e.currentTarget)}, "Wake")] : []),
-      ...(desktop && hst.paired ? [h("button", {class:"btn", onclick:() => editHost(hst)}, "Edit saved host")] : [])))
+      ...(desktop && hst.paired ? [h("button", {class:"btn", onclick:e => testNetwork(hst, e.currentTarget)}, "Test network"),
+        h("button", {class:"btn", onclick:() => editHost(hst)}, "Edit saved host")] : [])))
       : [h("div", { class: "muted" }, "No hosts found. Make sure streetlight-host is running, or enter its address below.")]));
     list.querySelector(".card")?.focus();
   } catch (e) { list.replaceChildren(h("div", { class: "muted" }, String(e.message || e))); }
@@ -223,6 +224,28 @@ async function wakeHost(host, button) {
     toast(`Asked ${host.name} to wake${through ? `, through ${through}` : ""}. Give it a moment, then connect.`);
   } catch (e) { toast(e.message, true); }
   button.disabled = false;
+}
+
+async function testNetwork(host, button) {
+  button.disabled = true;
+  button.textContent = "Testing…";
+  try {
+    const test = await sl.call("testNetwork", { fingerprint: host.fingerprint });
+    const { bitrate_kbps, fec_percent, text } = test.advice;
+    current = {back:showHosts};
+    screen(host.name, "Network test", h("div", {class:"settings"},
+      h("label", {}, "Speed"), h("div", {}, `${test.at_least ? "At least" : "About"} ${Math.floor(test.kbps / 1000)} Mbit/s`),
+      h("label", {}, "Packets lost"), h("div", {}, `${test.loss_percent.toFixed(1)} %`),
+      h("label", {}, "Delay"), h("div", {}, `${test.rtt_ms.toFixed(1)} ms${test.extra_ms >= 5 ? `, ${Math.round(test.extra_ms)} ms more when busy` : ""}`),
+      h("label", {}, "Reached at"), h("div", {}, `${test.address}${test.vpn ? ", through a VPN" : ""}`)),
+      h("p", {}, text),
+      h("div", {class:"row", style:"margin-top:28px"}, h("button", {class:"btn primary", onclick:async () => {
+        const settings = await sl.call("getSettings");
+        await sl.call("setSettings", {...settings, bitrate_kbps, fec_percent, pace_mbps: 4294967295});
+        toast(`Streams now use ${bitrate_kbps / 1000} Mbit/s.`);
+        showHosts();
+      }}, `Use ${bitrate_kbps / 1000} Mbit/s`), h("button", {class:"btn", onclick:showHosts}, "Back")));
+  } catch (e) { toast(e.message, true); button.disabled = false; button.textContent = "Test network"; }
 }
 
 function editHost(host) {
@@ -720,7 +743,7 @@ async function showSettings() {
       h("label", { for: "fec_percent" }, "Error correction"),
       sel("fec_percent", [[0, "Off (wired only)"], [10, "10 %"], [20, "20 %"], [35, "35 % (Wi-Fi)"], [50, "50 %"]]),
       h("label", { for: "pace_mbps" }, "Packet pacing"),
-      sel("pace_mbps", [[0, "Off (wired)"], [300, "300 Mbit/s (Wi-Fi 5)"], [600, "600 Mbit/s (Wi-Fi 6)"], [900, "900 Mbit/s"]]),
+      sel("pace_mbps", [[4294967295, "Automatic (also adjusts error correction)"], [0, "Off (wired)"], [300, "300 Mbit/s (Wi-Fi 5)"], [600, "600 Mbit/s (Wi-Fi 6)"], [900, "900 Mbit/s"]]),
       ...("touch_mode" in s ? [h("label", { for: "touch_mode" }, "Touch input"),
         sel("touch_mode", [["pointer", "Pointer (tap to click, 2 fingers scroll)"], ["touchscreen", "Touchscreen passthrough"]])] : []),
     ),

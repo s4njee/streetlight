@@ -124,7 +124,7 @@ struct ViewerRoot: View {
                 Section("Manual connection") { manual }
             }
             Section("Saved desktops") {
-                if let note = model.wakeNote { Label(note, systemImage: "power").font(.subheadline).foregroundStyle(Palette.muted) }
+                if let note = model.hostNote { Label(note, systemImage: "info.circle").font(.subheadline).foregroundStyle(Palette.muted) }
                 if model.saved.isEmpty {
                     Text("Desktops you pair with appear here.").foregroundStyle(Palette.muted)
                 }
@@ -140,6 +140,7 @@ struct ViewerRoot: View {
                     }
                     .contextMenu {
                         if entry.wakes { Button("Wake", systemImage: "power") { model.wake(entry) } }
+                        Button("Test network", systemImage: "gauge.with.dots.needle.50percent") { model.testNetwork(entry) }
                         Button("Use as trackpad and keyboard", systemImage: "rectangle.and.hand.point.up.left") { trackpad = entry }
                         Button("Edit saved desktop", systemImage: "pencil") { editing = entry }
                         Button("Forget desktop", systemImage: "trash", role: .destructive) { model.forget(entry) }

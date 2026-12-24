@@ -87,6 +87,37 @@ pub fn microphone_sound(datagram: &[u8]) -> Option<(u32, &[u8])> {
     let (number, opus) = datagram.strip_prefix(MICROPHONE_TAG)?.split_at_checked(4)?;
     (1..=MAX_MICROPHONE_OPUS).contains(&opus.len()).then_some((u32::from_le_bytes(number.try_into().ok()?), opus))
 }
+/// The host tells a remembered viewer every address it can be reached at, those on its own network
+/// and those through a VPN (REACH-2): `ClientMsg::ListRoutes`.
+pub const ROUTES: u16 = 30;
+/// The host sends test traffic, so a viewer can measure the network before streaming (REACH-4):
+/// `ClientMsg::TestNetwork`, then [`network_test_packet`] datagrams.
+pub const NETWORK_TEST: u16 = 31;
+/// Starts a datagram of test traffic; no other datagram can start so.
+pub const NETWORK_TEST_TAG: &[u8] = b"\x7fSLnet\x01";
+/// The fastest test the host agrees to, in kbit/s
+pub const MAX_NETWORK_TEST_KBPS: u32 = 200_000;
+/// How long one lasts
+pub const NETWORK_TEST_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The `number`th datagram of test `run`, `size` bytes in all.
+pub fn network_test_packet(run: u32, number: u32, size: usize) -> Vec<u8> {
+    let mut packet = [NETWORK_TEST_TAG, &run.to_le_bytes(), &number.to_le_bytes()].concat();
+    packet.resize(size.max(packet.len()), 0);
+    packet
+}
+
+/// The run and number of such a datagram.
+pub fn network_test_number(datagram: &[u8]) -> Option<(u32, u32)> {
+    let (run, rest) = datagram.strip_prefix(NETWORK_TEST_TAG)?.split_first_chunk::<4>()?;
+    Some((u32::from_le_bytes(*run), u32::from_le_bytes(*rest.first_chunk()?)))
+}
+
+/// The host chooses pacing and repair by itself: [`AUTOMATIC_PACING`].
+pub const ADAPTIVE_SENDING: u16 = 32;
+/// The host's own choice of pacing and repair, which follow the network while it streams (VIDEO-2,
+/// VIDEO-3), as a `StreamRequest::pace_mbps`. Needs `ADAPTIVE_SENDING`.
+pub const AUTOMATIC_PACING: u32 = u32::MAX;
 /// The controllers one stream has, from all its viewers together.
 pub const MAX_PADS: usize = 4;
 /// The most viewers watching one stream besides the one in control.
@@ -181,7 +212,7 @@ pub struct StreamRequest {
     pub fec_percent: u16,
     pub max_shard_bytes: u16,
     /// Pace video sends at this rate (Mbit/s); 0 = send each frame as one burst.
-    /// Use ~2-4x the bitrate on Wi-Fi to avoid burst loss.
+    /// [`AUTOMATIC_PACING`] leaves this to the host, and the repair share after the start too.
     pub pace_mbps: u32,
     /// Optional app id to launch (from `AppList`).
     pub app: Option<String>,
@@ -196,6 +227,14 @@ pub struct CurtainMode {
 pub struct AppInfo {
     pub id: String,
     pub name: String,
+}
+
+/// An address a host can be reached at (REACH-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRoute {
+    pub address: std::net::IpAddr,
+    /// Through a VPN, so from anywhere the VPN reaches
+    pub vpn: bool,
 }
 
 /// An IPv4 address and its local NIC, provided to remembered viewers for Wake-on-LAN.
@@ -321,6 +360,11 @@ pub enum ClientMsg {
     /// `MICROPHONE`: this viewer, in control, turns its microphone on for the PC, or off. Answered
     /// with `HostMsg::Microphone`, or an error when the device may not.
     Microphone(bool),
+    /// `ROUTES`: answered with `HostMsg::Routes`.
+    ListRoutes,
+    /// `NETWORK_TEST`: send test traffic at this rate for [`NETWORK_TEST_TIME`], as run `run`.
+    /// Answered with `HostMsg::NetworkTest` when it has all gone out.
+    TestNetwork { run: u32, kbps: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +399,10 @@ pub enum HostMsg {
     /// `MICROPHONE`: whether the PC takes this viewer's microphone. Sent unasked when it stops to,
     /// as when control moves or the PC locks.
     Microphone(bool),
+    /// `ROUTES`
+    Routes(Vec<HostRoute>),
+    /// `NETWORK_TEST`: how many datagrams the run had, and the bytes in each
+    NetworkTest { sent: u32, size: u32 },
 }
 
 /// The PC's lock, as one viewer finds it (DESK-13).

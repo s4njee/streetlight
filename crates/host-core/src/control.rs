@@ -75,6 +75,27 @@ pub struct PairPrompt {
     pub fingerprint: String,
 }
 
+/// Test traffic at `kbps` for a moment (REACH-4). QUIC holds back what the network doesn't take, and
+/// drops the oldest of it, so a rate that is too high shows as datagrams that never come.
+async fn send_test(conn: &quinn::Connection, run: u32, kbps: u32) -> (u32, u32) {
+    use streetlight_proto::control::{MAX_NETWORK_TEST_KBPS, NETWORK_TEST_TIME, network_test_packet};
+    const STEP: Duration = Duration::from_millis(2);
+    let kbps = kbps.clamp(1_000, MAX_NETWORK_TEST_KBPS);
+    let size = conn.max_datagram_size().unwrap_or(1_000).min(1_200);
+    let (start, mut sent) = (tokio::time::Instant::now(), 0u32);
+    let mut tick = tokio::time::interval(STEP);
+    loop {
+        tick.tick().await;
+        let elapsed = start.elapsed().min(NETWORK_TEST_TIME);
+        let due = (elapsed.as_micros() as u64 * u64::from(kbps) / 8_000 / size as u64) as u32;
+        while sent < due {
+            if conn.send_datagram(network_test_packet(run, sent, size).into()).is_err() { return (sent, size as u32); }
+            sent += 1;
+        }
+        if elapsed == NETWORK_TEST_TIME { return (sent, size as u32); }
+    }
+}
+
 struct PairGrant { remember: bool, guest_chat: bool }
 struct Pending { prompt: PairPrompt, pin: Option<oneshot::Sender<Approval>> }
 
@@ -99,6 +120,11 @@ impl Pairing {
     pub(crate) fn send_datagram(&self, owner: u64, bytes: Vec<u8>) -> bool {
         self.connections.lock().unwrap().get(&owner)
             .is_some_and(|(_, conn)| conn.send_datagram(bytes.into()).is_ok())
+    }
+
+    /// The round trip to a connection's viewer, and the most UDP payload its path carries.
+    pub(crate) fn path(&self, owner: u64) -> Option<(Duration, u16)> {
+        self.connections.lock().unwrap().get(&owner).map(|(_, conn)| (conn.rtt(), conn.stats().path.current_mtu))
     }
 
     pub fn pending(&self) -> Option<PairPrompt> {
@@ -196,6 +222,8 @@ pub trait Host: Send + Sync + Sized + 'static {
     fn capabilities(&self) -> DesktopCapabilities;
     fn hardware_video_profiles(&self) -> Option<&[VideoProfile]> { None }
     fn wake_targets(&self) -> Vec<WakeTarget> { Vec::new() }
+    /// Whether a network test would disturb a stream (REACH-4).
+    fn streaming(&self) -> bool { false }
     fn relay_wake(&self, _fingerprint: &str, _targets: &[WakeTarget]) -> streetlight_proto::control::WakeRelayReply {
         streetlight_proto::control::WakeRelayReply::Denied
     }
@@ -524,6 +552,17 @@ pub async fn handle<H: Host>(state: Arc<H>, conn: quinn::Connection, id: u64) ->
                 && state.device_permissions(&fingerprint).is_some_and(|access| access.view) =>
                     HostMsg::WakeTargets(state.wake_targets().iter().copied().filter(WakeTarget::valid).take(16).collect()),
             ClientMsg::ListWakeTargets => HostMsg::Error("wake addresses are unavailable".into()),
+            ClientMsg::ListRoutes if !guest && state.device_permissions(&fingerprint).is_some_and(|access| access.view) =>
+                HostMsg::Routes(tokio::task::spawn_blocking(streetlight_proto::routes::own).await?.unwrap_or_else(|error| {
+                    tracing::warn!("could not read this computer's addresses: {error}");
+                    Vec::new()
+                })),
+            ClientMsg::ListRoutes => HostMsg::Error("this host's addresses are unavailable".into()),
+            ClientMsg::TestNetwork { .. } if state.streaming() => HostMsg::Error("the network can't be tested while something streams from this host".into()),
+            ClientMsg::TestNetwork { run, kbps } => {
+                let (sent, size) = send_test(&conn, run, kbps).await;
+                HostMsg::NetworkTest { sent, size }
+            }
             ClientMsg::RelayWake(targets) if wake_relay && !guest => {
                 let (state, fingerprint) = (state.clone(), fingerprint.clone());
                 let reply = tokio::task::spawn_blocking(move || state.relay_wake(&fingerprint, &targets)).await?;

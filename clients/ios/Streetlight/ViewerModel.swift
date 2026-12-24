@@ -72,8 +72,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var phase: Phase = .hosts
     @Published private(set) var saved: [SavedViewerHost] = []
     @Published private(set) var issue: String?
-    /// What came of waking a saved desktop (REACH-1)
-    @Published private(set) var wakeNote: String?
+    /// What came of waking a saved desktop (REACH-1), or of testing the network to it (REACH-4)
+    @Published private(set) var hostNote: String?
     @Published private(set) var host = ""
     @Published private(set) var pin = ""
     @Published private(set) var media: ViewerMedia?
@@ -255,7 +255,7 @@ final class ViewerModel: ObservableObject {
     /// Nothing answers a wake packet: the desktop shows up under Nearby once it's awake.
     func wake(_ entry: SavedViewerHost) {
         guard phase == .hosts else { return }
-        (issue, wakeNote) = (nil, "Waking \(entry.title)…")
+        (issue, hostNote) = (nil, "Waking \(entry.title)…")
         let device = UIDevice.current.userInterfaceIdiom == .pad ? "Streetlight iPad" : "Streetlight iPhone"
         let name = Self.clientName(device)
         // Not on `work`: looking for another desktop to ask takes seconds, and connecting needn't wait.
@@ -265,10 +265,26 @@ final class ViewerModel: ObservableObject {
                 guard let self else { return }
                 switch result {
                 case let .success(through):
-                    self.wakeNote = "Asked \(entry.title) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
+                    self.hostNote = "Asked \(entry.title) to wake" + (through.map { ", through \($0)" } ?? "") + ". Give it a moment, then connect."
                 case let .failure(error):
-                    self.wakeNote = nil
+                    self.hostNote = nil
                     if self.phase == .hosts { self.issue = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    func testNetwork(_ entry: SavedViewerHost) {
+        guard phase == .hosts else { return }
+        (issue, hostNote) = (nil, "Testing the network to \(entry.title)…")
+        let name = Self.clientName(UIDevice.current.userInterfaceIdiom == .pad ? "Streetlight iPad" : "Streetlight iPhone")
+        DispatchQueue.global(qos: .userInitiated).async { [backend, weak self] in
+            let result = Result { try backend.testNetwork(entry.fingerprint, name) }
+            DispatchQueue.main.async {
+                guard let self, self.phase == .hosts else { return }
+                switch result {
+                case let .success(test): self.hostNote = "\(entry.title): \(test.summary)"
+                case let .failure(error): (self.hostNote, self.issue) = (nil, error.localizedDescription)
                 }
             }
         }
@@ -319,7 +335,7 @@ final class ViewerModel: ObservableObject {
         address = text
         phase = .connecting
         issue = nil
-        wakeNote = nil
+        hostNote = nil
         dial(route, expected: expected)
     }
 

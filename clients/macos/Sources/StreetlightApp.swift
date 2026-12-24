@@ -279,6 +279,7 @@ struct ViewerWindow: View {
             .contextMenu {
                 if host.fingerprint != nil && model.phase == .idle {
                     if host.wakes && !host.online { Button("Wake") { model.wake(host) } }
+                    Button("Test network") { model.testNetwork(host) }
                     Button("Edit saved host…") { editing = host }
                     Button("Forget paired host", role: .destructive) { model.forget(host) }
                 }
@@ -388,8 +389,8 @@ struct ViewerWindow: View {
             }.padding(16)
                 .background(Chrome.elevated, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Chrome.rule, lineWidth: 1))
-            if let note = model.wakeNote {
-                Label(note, systemImage: "power").font(.system(size: 12)).foregroundStyle(Chrome.muted)
+            if let note = model.hostNote {
+                Label(note, systemImage: "info.circle").font(.system(size: 12)).foregroundStyle(Chrome.muted)
             }
             if let error = model.error {
                 Label(error, systemImage: "exclamationmark.circle")

@@ -288,6 +288,11 @@ fn handle(msg: Value) {
             background(id, move || core::wake::wake(&crate::data_dir(), &fingerprint, &crate::hostname()).map_err(err).map(|sent| json!({
                 "through": match sent { core::wake::Sent::Here => None, core::wake::Sent::Through(other) => Some(other) } })));
         }
+        // What the network to a saved computer takes (REACH-4)
+        "testNetwork" => {
+            let fingerprint = args["fingerprint"].as_str().unwrap_or_default().to_owned();
+            background(id, move || core::network_test::test_saved(&crate::data_dir(), &fingerprint, &crate::hostname()).map_err(err).map(|test| json!(test)));
+        }
         "forgetHost" => {
             let mut k = core::store::KnownHosts::load(&crate::data_dir());
             k.remove(args["fingerprint"].as_str().unwrap_or(""));

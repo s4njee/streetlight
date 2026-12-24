@@ -980,6 +980,42 @@ fn status_has_the_bitrate_and_the_viewers_latest_report() {
     assert_eq!((service.status().bitrate_kbps, service.status().feedback.is_none()), (None, true));
 }
 
+/// REACH-2 and REACH-4: a remembered viewer learns the host's addresses, and can measure the way there.
+#[test]
+fn a_viewer_learns_the_hosts_addresses_and_measures_the_network() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, fingerprint) = paired(&fake, |_| {});
+    let client = connect(service.port(), viewer.path());
+    let routes = client.routes().unwrap();
+    assert_eq!(routes, streetlight_proto::routes::own().unwrap());
+    let known = streetlight_client_core::store::KnownHosts::load(viewer.path());
+    assert_eq!(known.hosts[0].routes, routes, "kept for when it's elsewhere");
+    let test = streetlight_client_core::network_test::test_saved(viewer.path(), &known.hosts[0].fingerprint, "test").unwrap();
+    assert!(test.kbps >= 5_000 && !test.vpn, "{test:?}");
+    // Not over someone's stream
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let refused = streetlight_client_core::network_test::test_saved(viewer.path(), &known.hosts[0].fingerprint, "test").unwrap_err();
+    assert!(refused.to_string().contains("while something streams"), "{refused}");
+    client.stop();
+    service.set_device_policy(&fingerprint, Some(Permissions::default())).unwrap();
+    assert!(connect(service.port(), viewer.path()).routes().is_err());
+}
+
+/// VIDEO-2 and VIDEO-3: only a viewer that leaves pacing to the host has its repair data adjusted,
+/// and the encoder's rate makes up for it.
+#[test]
+fn repair_data_shrinks_on_a_clean_network_within_the_same_rate() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, _) = paired(&fake, |c| c.adaptive_bitrate = false);
+    let client = connect(service.port(), viewer.path());
+    let request = StreamRequest { fec_percent: 80, pace_mbps: streetlight_client_core::AUTOMATIC_PACING, ..small_request() };
+    client.start(request, Count(Default::default())).unwrap();
+    // It has 50 % at the most, so the picture gets the rest: 5000 × 180 / 150.
+    assert_eq!(service.status().bitrate_kbps, Some(6000));
+    client.set_bitrate(2500);
+    wait("the new rate", || service.status().bitrate_kbps == Some(3000));
+}
+
 /// A game in its own compositor has no pointer in the picture: its stream sends one only when the
 /// platform draws it (gamescope G5).
 #[test]

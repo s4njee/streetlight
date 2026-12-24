@@ -13,6 +13,7 @@ pub mod media;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod pair;
+pub mod routes;
 pub mod transfer;
 #[cfg(feature = "net")]
 pub mod wake;

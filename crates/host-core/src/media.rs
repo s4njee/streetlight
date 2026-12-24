@@ -47,7 +47,8 @@ impl SessionKeys {
         Self { key: MediaCipher::random_key(), token,
             fec: FecConfig { max_shard_bytes: req.max_shard_bytes.clamp(256, 1400) & !1,
                 percent: req.fec_percent.min(100), min_parity: if req.fec_percent > 0 { 2 } else { 0 } },
-            pace_mbps: req.pace_mbps,
+            // Until the network says otherwise, `adaptive::Link` starts here.
+            pace_mbps: if req.pace_mbps == streetlight_proto::control::AUTOMATIC_PACING { 0 } else { req.pace_mbps },
         }
     }
 
@@ -56,6 +57,13 @@ impl SessionKeys {
         rand::fill(&mut token);
         Self { key: MediaCipher::random_key(), token, ..self.clone() }
     }
+}
+
+/// The largest shard whose packet fits a path that carries `mtu` bytes of UDP payload, at most
+/// `asked`. A VPN's path is often narrower than a home network's, and what doesn't fit is lost.
+pub fn shard_for_path(asked: u16, mtu: u16) -> u16 {
+    use streetlight_proto::media::{HEADER_LEN, TAG_LEN};
+    asked.min(mtu.saturating_sub((HEADER_LEN + TAG_LEN) as u16)).max(256) & !1
 }
 
 /// One viewer of the stream: its keys, and where its probes say it is.
@@ -209,6 +217,14 @@ impl MediaServer {
         true
     }
 
+    /// How one viewer's packets go out from the next frame on. The keys stay.
+    pub fn configure(&self, id: u64, fec: FecConfig, pace_mbps: u32) {
+        if let Some(destination) = self.shared.lock().unwrap().viewers.get_mut(&id) {
+            destination.keys.fec = fec;
+            destination.keys.pace_mbps = pace_mbps;
+        }
+    }
+
     /// Stop sending to one viewer; the stream goes on for the others.
     pub fn unwatch(&self, id: u64) {
         self.shared.lock().unwrap().viewers.remove(&id);
@@ -317,10 +333,11 @@ struct Sender {
 
 impl Sender {
     fn new(keys: &SessionKeys) -> Self {
-        let afec = FecConfig { percent: 50, min_parity: 1, ..keys.fec };
         Self { key: keys.key, video: Packetizer::new(keys.fec, MediaCipher::new(&keys.key)),
-            audio: Packetizer::new(afec, MediaCipher::new(&keys.key)), vseq: 0, aseq: 0 }
+            audio: Packetizer::new(Self::audio_fec(keys.fec), MediaCipher::new(&keys.key)), vseq: 0, aseq: 0 }
     }
+
+    fn audio_fec(video: FecConfig) -> FecConfig { FecConfig { percent: 50, min_parity: 1, ..video } }
 }
 
 fn send_loop(
@@ -374,6 +391,7 @@ fn send_loop(
         }
         for (id, keys, peer) in targets {
             let sender = senders.entry(id).or_insert_with(|| Sender::new(&keys));
+            if is_audio { sender.audio.configure(Sender::audio_fec(keys.fec)); } else { sender.video.configure(keys.fec); }
             let (batch, paced) = match &msg {
                 MediaMsg::Video { data, keyframe, capture_us } | MediaMsg::TaggedVideo { data, keyframe, capture_us, .. } => {
                     let f = origin | if *keyframe { flags::KEYFRAME } else { 0 };

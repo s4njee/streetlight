@@ -140,12 +140,40 @@ fn interleave(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+/// The addresses a saved host is known by, besides those in `first`: where it last was, then those
+/// on a network this device is on, then the rest.
+pub(super) fn known_routes(host: &crate::store::KnownHost, first: &[SocketAddr]) -> Vec<SocketAddr> {
+    let networks = streetlight_proto::wake::local_networks().unwrap_or_default();
+    known_routes_on(host, first, &networks)
+}
+
+fn known_routes_on(host: &crate::store::KnownHost, first: &[SocketAddr], networks: &[streetlight_proto::wake::LocalNetwork]) -> Vec<SocketAddr> {
+    let last: Option<SocketAddr> = host.last_addr.parse().ok();
+    // The host listens on one port at all its addresses.
+    let port = first.first().or(last.as_ref()).map_or(CONTROL_PORT, SocketAddr::port);
+    let near = |address: std::net::IpAddr| matches!(address, std::net::IpAddr::V4(v4) if networks.iter().any(|n| n.holds(v4)));
+    let mut routes: Vec<_> = host.routes.iter().map(|route| (!near(route.address), route.vpn, SocketAddr::new(route.address, port))).collect();
+    routes.sort_by_key(|&(far, vpn, _)| (far, vpn));
+    let mut seen: HashSet<_> = first.iter().copied().collect();
+    last.into_iter().chain(routes.into_iter().map(|(.., address)| address)).filter(|address| seen.insert(*address)).collect()
+}
+
+/// Connects to whichever address answers first. `others` are tried after `addresses`, and count
+/// only when the host there is `wanted`: someone else's network may have another at the same one.
 pub(super) async fn connect_transport(
     addresses: Vec<SocketAddr>,
+    others: Vec<SocketAddr>,
+    wanted: Option<&str>,
     config: quinn::ClientConfig,
 ) -> Result<(quinn::Endpoint, quinn::Connection, SocketAddr)> {
     let mut attempts = JoinSet::new();
-    for (index, address) in interleave(addresses).into_iter().enumerate() {
+    let mut candidates = interleave(addresses);
+    // Each waits for those before it, so more than this would take longer than is worth waiting.
+    candidates.truncate(MAX_CANDIDATES - others.len().min(MAX_CANDIDATES / 2));
+    let named = candidates.len();
+    candidates.extend(others);
+    candidates.truncate(MAX_CANDIDATES);
+    for (index, address) in candidates.into_iter().enumerate() {
         let config = config.clone();
         attempts.spawn(async move {
             if index != 0 {
@@ -159,19 +187,28 @@ pub(super) async fn connect_transport(
             let mut endpoint = quinn::Endpoint::client(bind.parse()?)?;
             endpoint.set_default_client_config(config);
             let conn = endpoint.connect(address, "streetlight")?.await?;
-            Ok::<_, anyhow::Error>((endpoint, conn, address))
+            Ok::<_, anyhow::Error>((endpoint, conn, address, index < named))
         });
     }
     // Drop the other handshakes as soon as one route responds. The caller
     // checks its certificate before sending Hello or considering pairing.
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut last_error = None;
+        let (mut last_error, mut stranger) = (None, None);
         while let Some(attempt) = attempts.join_next().await {
             match attempt? {
-                Ok(connected) => return Ok(connected),
+                Ok((endpoint, conn, address, named)) => {
+                    let right = wanted.is_none_or(|wanted| streetlight_proto::net::peer_fingerprint(&conn)
+                        .is_some_and(|fp| streetlight_proto::pair::fingerprint_hex(&fp) == wanted));
+                    if right { return Ok((endpoint, conn, address)); }
+                    // At the address the person chose, a different host is for the caller to
+                    // report, unless the right one answers elsewhere.
+                    if named { stranger.get_or_insert((endpoint, conn, address)); }
+                    else { conn.close(0u32.into(), PROBE_CLOSE); }
+                }
                 Err(error) => last_error = Some(error),
             }
         }
+        if let Some(stranger) = stranger { return Ok(stranger); }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no addresses to connect to")))
     })
     .await
@@ -324,6 +361,8 @@ mod tests {
         let capture = tokio::spawn(async move { other.accept().await.unwrap().await.unwrap() });
         let client = connect_transport(
             vec![ignored.local_addr().unwrap(), peer],
+            Vec::new(),
+            None,
             net::desktop_client_config(&viewer_identity).unwrap(),
         );
         let (_endpoint, connection, selected) =
@@ -337,5 +376,44 @@ mod tests {
             server_identity.fingerprint()
         );
         capture.await.unwrap();
+    }
+
+    fn saved(routes: &[(&str, bool)]) -> crate::store::KnownHost {
+        serde_json::from_value(serde_json::json!({ "fingerprint": "fp", "name": "PC", "last_addr": "192.168.1.96:47800",
+            "routes": routes.iter().map(|(address, vpn)| serde_json::json!({ "address": address, "vpn": vpn })).collect::<Vec<_>>() })).unwrap()
+    }
+
+    #[test]
+    fn a_saved_hosts_other_addresses_are_tried_nearest_first() {
+        let host = saved(&[("192.168.1.96", false), ("10.1.0.5", false), ("100.64.0.8", true)]);
+        let network = |address: &str| streetlight_proto::wake::LocalNetwork { address: address.parse().unwrap(), mask: "255.255.255.0".parse().unwrap() };
+        let to = |first: &[&str], networks: &[streetlight_proto::wake::LocalNetwork]| {
+            let first: Vec<SocketAddr> = first.iter().map(|a| a.parse().unwrap()).collect();
+            known_routes_on(&host, &first, networks).into_iter().map(|a| a.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(to(&["100.64.0.8:47800"], &[network("10.1.0.20")]), ["192.168.1.96:47800", "10.1.0.5:47800"]);
+        assert_eq!(to(&[], &[network("10.1.0.20")]), ["192.168.1.96:47800", "10.1.0.5:47800", "100.64.0.8:47800"]);
+        assert_eq!(to(&["192.168.1.96:5000"], &[])[1], "10.1.0.5:5000", "the same port everywhere");
+    }
+
+    #[tokio::test]
+    async fn only_the_wanted_host_counts_at_another_address() {
+        use streetlight_proto::{net::{self, Identity}, pair::fingerprint_hex};
+        let scratch = tempfile::tempdir().unwrap();
+        let viewer = Identity::load_or_create(scratch.path(), "client").unwrap();
+        let host = |name: &str| {
+            let identity = Identity::load_or_create(scratch.path(), name).unwrap();
+            let endpoint = quinn::Endpoint::server(net::desktop_server_config(&identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = endpoint.local_addr().unwrap();
+            tokio::spawn(async move { while let Some(incoming) = endpoint.accept().await { tokio::spawn(async move { if let Ok(conn) = incoming.await { conn.closed().await; } }); } });
+            (address, fingerprint_hex(&identity.fingerprint()))
+        };
+        let ((right, wanted), (stranger, _)) = (host("right"), host("stranger"));
+        let connect = async |named: Vec<SocketAddr>, others: Vec<SocketAddr>| connect_transport(named, others, Some(&wanted), net::desktop_client_config(&viewer).unwrap()).await;
+        assert_eq!(connect(vec![stranger], vec![right]).await.unwrap().2, right);
+        assert_eq!(connect(vec![], vec![stranger, right]).await.unwrap().2, right);
+        // Only the address the person chose may lead to a host they haven't met.
+        assert_eq!(connect(vec![stranger], vec![]).await.unwrap().2, stranger);
+        assert!(connect(vec![], vec![stranger]).await.is_err());
     }
 }

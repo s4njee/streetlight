@@ -14,6 +14,8 @@
 //!   5 ms floor made 14 ms look like congestion.
 //!
 //! Clean windows for 3 s raise the rate 10 % at a time, up to the request.
+//!
+//! [`Link`] chooses how the packets go out at that rate: how much repair data, and how fast.
 use std::time::{Duration, Instant};
 use streetlight_proto::control::Feedback;
 
@@ -65,6 +67,11 @@ impl Controller {
             rtt_bucket_start: now,
             rtt_rising: false,
         }
+    }
+
+    /// Like [`Self::new`], beginning at `start` and rising to `ceiling` as the network allows.
+    pub fn starting_at(ceiling: u32, start: u32, now: Instant) -> Self {
+        Self { current: start.min(ceiling), ..Self::new(ceiling, now) }
     }
 
     pub fn set(&mut self, kbps: u32, now: Instant) -> u32 {
@@ -188,6 +195,98 @@ impl Controller {
     }
 }
 
+/// How long a link must be clean before it gets less repair data
+const FEC_CLEAN: Duration = Duration::from_secs(10);
+/// How long before looser pacing is tried again, at first and at most
+const PACE_CLEAN: Duration = Duration::from_secs(30);
+const PACE_CLEAN_MAX: Duration = Duration::from_secs(600);
+/// The repair share stays within these, in percent
+const FEC_RANGE: (u16, u16) = (10, 50);
+/// Pacing, loosest first: how many times the stream's own rate a frame's packets go out at. Zero
+/// sends them all at once.
+const PACES: [u32; 4] = [0, 12, 8, 5];
+/// A round trip a wired network stays under and Wi-Fi rarely does
+const WIRED_RTT: Duration = Duration::from_millis(2);
+
+/// Automatic pacing and repair (VIDEO-2, VIDEO-3).
+///
+/// A frame sent as one burst arrives soonest, and a wired network takes it. Wi-Fi drops the end of
+/// a long burst, so there the packets start out spread, and are spread further when some are lost.
+///
+/// Repair data grows by half when a frame is lost, and shrinks while nothing is. It comes out of
+/// the stream's rate: [`Self::encoder_kbps`] gives the encoder less when there is more of it.
+pub struct Link {
+    /// The repair share the viewer asked for, which its bitrate comes on top of
+    asked: u16,
+    fec: u16,
+    /// Where in [`PACES`]
+    pace: usize,
+    previous: Option<Feedback>,
+    window_start: Instant,
+    last_bad: Instant,
+    /// When a frame last couldn't be repaired
+    last_lost: Instant,
+    fec_changed: Instant,
+    pace_changed: Instant,
+    /// The last change of pace was to a looser one
+    loosened: bool,
+    pace_clean: Duration,
+}
+
+impl Link {
+    pub fn new(asked_fec: u16, rtt: Duration, now: Instant) -> Self {
+        Self { asked: asked_fec.min(100), fec: asked_fec.clamp(FEC_RANGE.0, FEC_RANGE.1), pace: if rtt < WIRED_RTT { 0 } else { 2 },
+            previous: None, window_start: now, last_bad: now, last_lost: now, fec_changed: now, pace_changed: now,
+            loosened: false, pace_clean: PACE_CLEAN }
+    }
+
+    /// Whether the viewer's report changed either.
+    pub fn observe(&mut self, fb: &Feedback, now: Instant) -> bool {
+        let Some(old) = &self.previous else { self.previous = Some(fb.clone()); self.window_start = now; return false };
+        if now.duration_since(self.window_start) < Duration::from_secs(1) { return false; }
+        let frames = fb.last_frame.wrapping_sub(old.last_frame).min(1000);
+        // The viewer's counts start over with a new stream.
+        let lost = fb.frames_lost.checked_sub(old.frames_lost);
+        let repaired = fb.frames_recovered.checked_sub(old.frames_recovered);
+        self.previous = Some(fb.clone());
+        self.window_start = now;
+        let (Some(lost), Some(repaired)) = (lost, repaired) else { return false };
+        let before = (self.fec, self.pace);
+        let bad = lost > 0 || repaired > (frames / 20).max(2);
+        if bad { self.last_bad = now; }
+        if lost > 0 {
+            self.last_lost = now;
+            self.fec = (self.fec * 3 / 2).next_multiple_of(5).min(FEC_RANGE.1);
+            self.fec_changed = now;
+        } else if self.fec > FEC_RANGE.0 && !bad && now.duration_since(self.last_bad.max(self.fec_changed)) >= FEC_CLEAN {
+            self.fec = (self.fec - 5).max(FEC_RANGE.0);
+            self.fec_changed = now;
+        }
+        let since = now.duration_since(self.pace_changed);
+        if bad && self.pace + 1 < PACES.len() && since >= Duration::from_secs(2) {
+            // Looser pacing that soon brings loss back is left alone for longer each time.
+            if self.loosened && since < Duration::from_secs(10) { self.pace_clean = (self.pace_clean * 2).min(PACE_CLEAN_MAX); }
+            (self.pace, self.loosened, self.pace_changed) = (self.pace + 1, false, now);
+        } else if !bad && self.pace > 0 && now.duration_since(self.last_bad.max(self.pace_changed)) >= self.pace_clean {
+            (self.pace, self.loosened, self.pace_changed) = (self.pace - 1, true, now);
+        }
+        before != (self.fec, self.pace)
+    }
+
+    pub fn fec_percent(&self) -> u16 { self.fec }
+
+    /// How fast to send, in Mbit/s, for a stream of `kbps` before its repair data; 0 for at once.
+    pub fn pace_mbps(&self, kbps: u32) -> u32 {
+        let wire = u64::from(kbps) * (100 + u64::from(self.asked)) / 100;
+        match PACES[self.pace] { 0 => 0, times => ((wire * u64::from(times)).div_ceil(1000) as u32).max(20) }
+    }
+
+    /// What the encoder gets of `kbps`, so that with its repair data the stream stays what it was.
+    pub fn encoder_kbps(&self, kbps: u32) -> u32 {
+        (u64::from(kbps) * (100 + u64::from(self.asked)) / (100 + u64::from(self.fec))) as u32
+    }
+}
+
 /// Gates raw pictures before encoding. The native capture cadence is left intact
 /// when the negotiated rate is in use.
 #[derive(Default)]
@@ -283,6 +382,68 @@ mod tests {
         // While the delay lasts the baseline rises to it; either way, never
         // below half the request
         assert!(rate >= 5000, "rate {rate}");
+    }
+
+    /// Feeds a link one report a second and returns its settings after each.
+    fn drive(link: &mut Link, now: Instant, seconds: std::ops::Range<u64>, counts: &mut (u32, u32), each: (u32, u32)) -> Vec<(u16, u32)> {
+        seconds.map(|t| {
+            (counts.0, counts.1) = (counts.0 + each.0, counts.1 + each.1);
+            let report = Feedback { frames_recovered: counts.1, ..fb(t as u32 * 60, counts.0, 0) };
+            link.observe(&report, secs(now, t));
+            (link.fec_percent(), link.pace_mbps(10_000))
+        }).collect()
+    }
+
+    #[test]
+    fn a_clean_wire_is_never_paced_and_needs_less_repair() {
+        let now = Instant::now();
+        let mut link = Link::new(20, Duration::from_micros(400), now);
+        let seen = drive(&mut link, now, 0..60, &mut (0, 0), (0, 0));
+        assert!(seen.iter().all(|&(_, pace)| pace == 0));
+        assert_eq!(seen.last().unwrap().0, 10);
+        // The bandwidth it no longer needs goes to the picture.
+        assert_eq!(link.encoder_kbps(10_000), 10_909);
+    }
+
+    #[test]
+    fn loss_brings_repair_and_spreads_packets_within_the_same_rate() {
+        let now = Instant::now();
+        let mut link = Link::new(20, Duration::from_millis(5), now);
+        assert_eq!(link.pace_mbps(10_000), 96, "Wi-Fi starts out paced");
+        let mut counts = (0, 0);
+        let seen = drive(&mut link, now, 0..8, &mut counts, (1, 0));
+        assert_eq!(*seen.last().unwrap(), (50, 60));
+        assert_eq!(link.encoder_kbps(10_000), 8_000);
+        assert_eq!(8_000 * 150, 10_000 * 120, "the same with its repair data");
+        // Repairs alone show it's enough: no more, and no less while they go on.
+        let seen = drive(&mut link, now, 8..40, &mut counts, (0, 10));
+        assert!(seen.iter().all(|&s| s == (50, 60)));
+        let seen = drive(&mut link, now, 40..300, &mut counts, (0, 0));
+        assert_eq!(*seen.last().unwrap(), (10, 0));
+    }
+
+    #[test]
+    fn looser_pacing_that_fails_is_tried_less_and_less_often() {
+        let now = Instant::now();
+        let mut link = Link::new(20, Duration::from_millis(5), now);
+        let (mut counts, mut tries) = ((0, 0), Vec::new());
+        let mut last = link.pace;
+        for t in 0..900 {
+            // This link takes 8 times the rate and no more.
+            drive(&mut link, now, t..t + 1, &mut counts, (u32::from(last < 2), 0));
+            if link.pace < last { tries.push(t); }
+            last = link.pace;
+        }
+        let gaps: Vec<_> = tries.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 3 && gaps.windows(2).all(|w| w[1] >= w[0]) && *gaps.last().unwrap() > 2 * gaps[0], "{gaps:?}");
+    }
+
+    #[test]
+    fn a_new_streams_counts_change_nothing() {
+        let now = Instant::now();
+        let mut link = Link::new(20, Duration::ZERO, now);
+        link.observe(&fb(100, 50, 0), now);
+        assert!(!link.observe(&fb(10, 0, 0), secs(now, 1)));
     }
 
     #[test]

@@ -115,7 +115,6 @@ enum ViewerPictureMode: Equatable, Sendable {
     var width: Int { self == .highMotion ? 1920 : 1280 }
     var height: Int { self == .highMotion ? 1080 : 720 }
     var fps: Int { self == .highMotion ? 60 : 30 }
-    var paceMbps: Int { self == .highMotion ? 60 : 40 }
 
     /// A monitor for the host in this screen's shape, as large as this mode plays: turned with
     /// the screen, so a desktop of its own stays sharp (DESK-2). Even pixels; nil for no screen.
@@ -379,6 +378,9 @@ struct ViewerBackend: Sendable {
     var reset: @Sendable () throws -> Void
     /// Wakes a saved desktop; returns the other desktop that sent the packet, if one did.
     var wake: @Sendable (String, String) throws -> String? = { _, _ in nil }
+    var testNetwork: @Sendable (String, String) throws -> NetworkTest = {
+        try NetworkTest.run(directory: ViewerIdentity.directory().path, fingerprint: $0, name: $1).get()
+    }
 
     static let live = Self(
         connect: { try NativeViewerPeer.connect(address: $0, expected: $1, name: $2) },
@@ -583,7 +585,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         // The host takes only the network settings: the picture is the stream's.
         let request = """
         {"display":{"width":\(mode.width),"height":\(mode.height),"fps":\(mode.fps),"scale":1,"virtual_display":false},
-        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":null}
+        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(UInt32.max),"app":null}
         """
         let ctx = Unmanaged.passUnretained(media).toOpaque()
         guard let json = CoreClient.take(sl_watch(handle, request, fullChroma, viewerConfigure, viewerVideo, viewerAudio, ctx, &error)) else {
@@ -644,7 +646,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
         let (width, height) = size ?? (mode.width, mode.height)
         let request = """
         {"display":{"width":\(width),"height":\(height),"fps":\(mode.fps),"scale":1,"virtual_display":\(app != nil || size != nil)},
-        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(mode.paceMbps),"app":\(appJSON)}
+        "codec":"\(media.codec.rawValue)","color":"Sdr709","bitrate_kbps":\(quality.bitrate(for: mode)),"fec_percent":20,"max_shard_bytes":1200,"pace_mbps":\(UInt32.max),"app":\(appJSON)}
         """
         let ctx = Unmanaged.passUnretained(media).toOpaque()
         let raw: UnsafeMutablePointer<CChar>?

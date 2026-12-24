@@ -19,6 +19,7 @@ pub mod ffi;
 pub mod store;
 pub mod games;
 pub mod touch;
+pub mod network_test;
 mod pacing;
 pub use pacing::Pacing;
 
@@ -37,7 +38,7 @@ pub const POINTER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
 pub use typing::retype;
 pub use clock::{ClockReport, MAX_ONE_WAY_ERROR_US};
 pub use streetlight_proto::control::{
-    AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, PenState, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, DISPLAY_SELECTION,
+    AppDetails, AppInfo, ClientCaps, Codec, ColorSpace, DesktopCapabilities, DisplayInfo, DisplayList, DisplayRequest, DisplayTarget, GamepadState, InputEvent, MouseButton, PadKind, PadMotion, PenState, Permissions, StreamInfo, StreamRequest, TouchPhase, WakeTarget, AUTOMATIC_PACING, DISPLAY_SELECTION,
     pad_buttons,
 };
 pub use streetlight_proto::control::{ChatAction, ChatReply, ClipboardAction, ClipboardContent,
@@ -247,6 +248,8 @@ enum Cmd {
     AppArtwork { id: String, reply: oneshot::Sender<Result<Option<Vec<u8>>>> },
     AppSession { quit: Option<String>, reply: oneshot::Sender<Result<Option<control::AppSession>>> },
     ListWakeTargets { reply: oneshot::Sender<Result<Vec<WakeTarget>>> },
+    ListRoutes { reply: oneshot::Sender<Result<Vec<control::HostRoute>>> },
+    TestNetwork { run: u32, kbps: u32, reply: oneshot::Sender<Result<(u32, u32)>> },
     RelayWake { targets: Vec<WakeTarget>, reply: oneshot::Sender<Result<control::WakeRelayReply>> },
     ListDisplays { reply: oneshot::Sender<Result<DisplayList>> },
     VideoCapabilities { decoder: Vec<VideoProfile>, reply: oneshot::Sender<Result<Vec<VideoProfile>>> },
@@ -279,6 +282,9 @@ pub struct KeyframeRequester(mpsc::UnboundedSender<Cmd>);
 impl KeyframeRequester {
     pub fn request(&self) { let _ = self.0.send(Cmd::RequestIdr); }
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestCount { run: u32, datagrams: u32, first: Option<Instant>, last: Option<Instant> }
 
 struct Shared {
     permissions: Mutex<Option<Permissions>>,
@@ -322,6 +328,8 @@ struct Shared {
     recording: Mutex<Option<record::Recording>>,
     /// The size of the stream being received; it changes when a watched stream goes on at another
     size: Mutex<(u32, u32)>,
+    /// What has arrived of the network test that is running (REACH-4)
+    network_test: Mutex<Option<TestCount>>,
 }
 
 struct RumbleSlot {
@@ -468,11 +476,19 @@ impl Client {
         let our_fp = identity.fingerprint();
         let addresses = match forwarded {
             Some((control, _)) => vec![control],
-            None => routes::resolve_candidates(&opts.host)?,
+            None => routes::resolve_candidates(&opts.host).unwrap_or_default(),
         };
         let mut known = store::KnownHosts::load(&opts.data_dir);
+        // A saved host is tried at every address it is known by, wherever this device is now.
+        let saved = known.hosts.iter().find(|h| match expected {
+            Some(fp) => h.fingerprint == fp,
+            None => h.preferred_addr.as_deref() == Some(opts.host.as_str()) || addresses.iter().any(|a| h.last_addr == a.to_string()),
+        }).filter(|_| forwarded.is_none());
+        let others = saved.map(|host| routes::known_routes(host, &addresses)).unwrap_or_default();
+        if addresses.is_empty() && others.is_empty() { routes::resolve_candidates(&opts.host)?; }
+        let wanted = saved.map(|host| host.fingerprint.clone());
         let (endpoint, conn, host_addr, tx, rx, welcome_host, host_fp, host_fp_hex, pinned, host_cert) = rt.block_on(async {
-            let (ep, conn, host_addr) = routes::connect_transport(addresses, net::desktop_client_config(&identity)?).await?;
+            let (ep, conn, host_addr) = routes::connect_transport(addresses, others, wanted.as_deref(), net::desktop_client_config(&identity)?).await?;
             let resolved = host_addr.to_string();
             let pin_address = if forwarded.is_some() { &opts.host } else { &resolved };
             let host_cert = net::peer_certificate(&conn).context("host sent no certificate")?;
@@ -544,6 +560,7 @@ impl Client {
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
+            network_test: Mutex::new(None),
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -580,7 +597,7 @@ impl Client {
             game: Mutex::new((None, games::PadLayout::Standard)),
         };
         let _ = client.our_fp;
-        if welcome.paired { client.remember_how_to_wake(); }
+        if welcome.paired { client.remember_how_to_reach(); }
         Ok((client, welcome))
     }
 
@@ -603,18 +620,21 @@ impl Client {
             let certificate = net::peer_certificate(&self.conn).context("host sent no certificate")?;
             k.insert_with_certificate(certificate.to_vec(), self.host_name.clone(), self.saved_address.clone());
             k.save(&self.data_dir)?;
-            self.remember_how_to_wake();
+            self.remember_how_to_reach();
         }
         Ok(outcome)
     }
 
-    /// Keeps the addresses that wake this host (REACH-1), for when it is asleep.
-    fn remember_how_to_wake(&self) {
+    /// Keeps the addresses that reach this host (REACH-2), and those that wake it (REACH-1), for
+    /// when this device or the host is elsewhere, or asleep.
+    fn remember_how_to_reach(&self) {
         // A guest isn't told, and an older host doesn't know.
-        let Ok(Some(targets)) = self.wake_targets() else { return };
+        let targets = self.wake_targets().ok().flatten().unwrap_or_default();
+        let routes = self.routes().unwrap_or_default();
         let mut known = store::KnownHosts::load(&self.data_dir);
-        if known.set_wake_targets(&self.host_fingerprint, targets) && let Err(error) = known.save(&self.data_dir) {
-            tracing::warn!("could not save how to wake the host: {error}");
+        let changed = known.set_wake_targets(&self.host_fingerprint, targets) | known.set_routes(&self.host_fingerprint, routes);
+        if changed && let Err(error) = known.save(&self.data_dir) {
+            tracing::warn!("could not save how to reach the host: {error}");
         }
     }
 
@@ -667,6 +687,51 @@ impl Client {
         } else {
             Ok(None)
         }
+    }
+
+    /// Every address the host says it can be reached at (REACH-2); none from an older host.
+    pub fn routes(&self) -> Result<Vec<control::HostRoute>> {
+        if self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::ROUTES)) {
+            self.call(|reply| Cmd::ListRoutes { reply })
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn host_addr(&self) -> SocketAddr { self.host_addr }
+
+    pub fn supports_network_test(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::NETWORK_TEST))
+    }
+
+    /// The shortest round trip seen over `time`.
+    pub(crate) fn quietest_rtt(&self, time: Duration) -> Duration {
+        let (start, mut best) = (Instant::now(), self.conn.rtt());
+        while start.elapsed() < time {
+            thread::sleep(Duration::from_millis(20));
+            best = best.min(self.conn.rtt());
+        }
+        best
+    }
+
+    /// Has the host send test traffic at one rate, and counts what arrives (REACH-4).
+    pub(crate) fn network_test_run(&self, run: u32, kbps: u32) -> Result<network_test::Run> {
+        let count = || self.shared.network_test.lock().unwrap().unwrap_or_default();
+        *self.shared.network_test.lock().unwrap() = Some(TestCount { run, ..Default::default() });
+        let (sent, size) = self.call(|reply| Cmd::TestNetwork { run, kbps, reply })?;
+        // The last of it may still be on its way.
+        let mut rtt = self.conn.rtt();
+        let deadline = Instant::now() + Duration::from_millis(300).max(rtt * 2);
+        while Instant::now() < deadline && count().datagrams < sent {
+            thread::sleep(Duration::from_millis(10));
+            rtt = rtt.max(self.conn.rtt());
+        }
+        let count = count();
+        *self.shared.network_test.lock().unwrap() = None;
+        let time = count.first.zip(count.last).map_or(0.0, |(first, last)| (last - first).as_secs_f32())
+            .max(control::NETWORK_TEST_TIME.as_secs_f32());
+        Ok(network_test::Run { kbps, received_kbps: (count.datagrams as f32 * size as f32 * 8.0 / 1000.0 / time) as u32,
+            loss_percent: sent.saturating_sub(count.datagrams) as f32 * 100.0 / sent.max(1) as f32, rtt_ms: rtt.as_secs_f32() * 1000.0 })
     }
 
     pub fn relay_wake(&self, targets: Vec<WakeTarget>) -> Result<Option<control::WakeRelayReply>> {
@@ -934,7 +999,17 @@ impl Client {
     }
 
     /// Starts a stream with an optional curtain request. The host must advertise and grant it.
+    /// An older host doesn't choose its pacing, so it gets one that Wi-Fi takes.
+    fn paced(&self, mut req: StreamRequest) -> StreamRequest {
+        if req.pace_mbps == control::AUTOMATIC_PACING
+            && !self.capabilities.as_ref().is_some_and(|c| c.extensions.contains(&control::ADAPTIVE_SENDING)) {
+            req.pace_mbps = (req.bitrate_kbps / 125).max(40);
+        }
+        req
+    }
+
     pub fn start_session(&self, req: StreamRequest, target: Option<DisplayTarget>, curtain: Option<control::CurtainMode>, sink: impl MediaSink) -> Result<StreamInfo> {
+        let req = self.paced(req);
         let curtain = curtain.or(*self.privacy.lock().unwrap());
         if curtain.is_some() {
             anyhow::ensure!(self.supports_privacy_screen(), "this host has no privacy screen; turn it off to connect");
@@ -1105,6 +1180,7 @@ impl Client {
     /// is called again, on a worker thread.
     pub fn watch(&self, request: StreamRequest, full_chroma: bool, sink: impl MediaSink) -> Result<StreamInfo> {
         anyhow::ensure!(self.supports_viewers(), "this host takes one viewer at a time");
+        let request = self.paced(request);
         self.shared.streaming.store(false, Ordering::Release);
         self.shared.input_only.store(false, Ordering::Release);
         *self.shared.permissions.lock().unwrap() = None;
@@ -1726,6 +1802,29 @@ async fn handle_cmd(cmd: Cmd, tx: &mut quinn::SendStream, rx: &mut Inbox, shared
             }.await;
             let _ = reply.send(result);
         }
+        Cmd::ListRoutes { reply } => {
+            let result = async {
+                net::send_msg(tx, &ClientMsg::ListRoutes).await?;
+                match next_reply(rx, shared, follow, Expect::Other).await? {
+                    HostMsg::Routes(routes) if routes.len() <= streetlight_proto::routes::MAX_ROUTES =>
+                        Ok(routes.into_iter().filter(|route| streetlight_proto::routes::usable(route.address)).collect()),
+                    HostMsg::Error(error) => bail!("{error}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(result);
+        }
+        Cmd::TestNetwork { run, kbps, reply } => {
+            let result = async {
+                net::send_msg(tx, &ClientMsg::TestNetwork { run, kbps }).await?;
+                match next_reply(rx, shared, follow, Expect::Other).await? {
+                    HostMsg::NetworkTest { sent, size } => Ok((sent, size)),
+                    HostMsg::Error(error) => bail!("{error}"),
+                    other => bail!("unexpected {other:?}"),
+                }
+            }.await;
+            let _ = reply.send(result);
+        }
         Cmd::RelayWake { targets, reply } => {
             let result = async {
                 net::send_msg(tx, &ClientMsg::RelayWake(targets)).await?;
@@ -1880,6 +1979,15 @@ async fn cursor_positions(conn:quinn::Connection,shared:Arc<Shared>) {
                 if sample.is_none_or(|(previous, _)| sent > previous) {
                     *sample = Some((sent, Duration::from_micros(elapsed)));
                 }
+            }
+            continue;
+        }
+        if let Some((run, _)) = control::network_test_number(&bytes) {
+            if let Some(count) = shared.network_test.lock().unwrap().as_mut().filter(|count| count.run == run) {
+                let now = Instant::now();
+                count.datagrams += 1;
+                count.first.get_or_insert(now);
+                count.last = Some(now);
             }
             continue;
         }
@@ -2277,6 +2385,7 @@ mod media_tests {
             lock: Mutex::default(),
             size: Mutex::new((0, 0)),
             recording: Mutex::new(None),
+            network_test: Mutex::new(None),
         })
     }
 

@@ -321,6 +321,22 @@ pub unsafe extern "C" fn sl_wake_host(dir: *const c_char, fp: *const c_char, nam
     }
 }
 
+/// Measures the network to the saved host `fp` (REACH-4). Blocks for about four seconds. JSON as
+/// `network_test::NetworkTest`, or null with `*err` set.
+///
+/// # Safety
+/// Every non-null C string must be valid and NUL-terminated, and `err` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_test_network(dir: *const c_char, fp: *const c_char, name: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    match crate::network_test::test_saved(&PathBuf::from(cstr(dir)), &cstr(fp), &cstr(name)).and_then(|test| Ok(serde_json::to_string(&test)?)) {
+        Ok(json) => out_string(json),
+        Err(error) => {
+            if !err.is_null() { unsafe { *err = out_string(format!("{error:#}")) }; }
+            ptr::null_mut()
+        }
+    }
+}
+
 /// # Safety
 /// `c` must be null or an exclusively owned live handle from `sl_connect`; no concurrent calls may use it.
 #[unsafe(no_mangle)]

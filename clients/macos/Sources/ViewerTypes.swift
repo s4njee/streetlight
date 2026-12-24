@@ -39,7 +39,7 @@ struct StreamRequest: Encodable {
     var bitrate_kbps = 20_000
     let fec_percent = 20
     let max_shard_bytes = 1_200
-    let pace_mbps = 0
+    let pace_mbps = UInt32.max // The host paces and repairs as the network needs (VIDEO-2, VIDEO-3).
     var app: String? = nil // An entry from the host's app list; nil is the desktop.
 }
 

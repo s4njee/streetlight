@@ -455,6 +455,16 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun testNetwork(host: SavedHost) = editDirectory {
+        discoveryStatus = "Testing the network to ${host.label}…"
+        try {
+            discoveryStatus = "${host.label}: ${HostProfiles.testNetwork(dataDir, host, Build.MODEL.take(60))}"
+        } catch (failure: Exception) {
+            discoveryStatus = null
+            throw failure
+        }
+    }
+
     fun forgetHost(host: SavedHost) = editDirectory {
         check(HostProfiles.forget(dataDir, host)) { "That profile no longer exists." }
     }

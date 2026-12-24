@@ -46,7 +46,7 @@ impl Default for Settings {
             codec: Codec::Hevc,
             hdr: false,
             fec_percent: 20,
-            pace_mbps: 0,
+            pace_mbps: streetlight_client_core::AUTOMATIC_PACING,
             virtual_display: true,
             privacy: Privacy::Off,
             pacing: Pacing::Latency,

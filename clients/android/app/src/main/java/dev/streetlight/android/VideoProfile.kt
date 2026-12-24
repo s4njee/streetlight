@@ -52,7 +52,8 @@ internal data class VideoProfile(val mode: VideoMode, val codec: VideoCodec) {
             .put("fps", mode.fps).put("scale", 1.0).put("virtual_display", ownMonitor != null))
         .put("codec", codec.wire).put("color", "Sdr709").put("bitrate_kbps", mode.bitrate(baseKbps))
         .put("fec_percent", 20).put("max_shard_bytes", 1200)
-        .put("pace_mbps", if (mode == VideoMode.SMOOTH) 70 else 40).put("app", JSONObject.NULL)
+        // The host paces and repairs as the network needs (VIDEO-2, VIDEO-3).
+        .put("pace_mbps", 0xFFFF_FFFFL).put("app", JSONObject.NULL)
 
     fun accepts(info: VideoSpec): Boolean =
         info.codec == codec && maxOf(info.width, info.height) <= mode.width &&

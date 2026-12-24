@@ -1320,6 +1320,23 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_wakeProfile(
     })
 }
 
+/// Measures the network to a saved host, as JSON. Takes about four seconds.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_testNetwork(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    fingerprint: JString,
+    name: JString,
+) -> jstring {
+    call(env, std::ptr::null_mut(), |env| {
+        let dir = PathBuf::from(string(env, &directory)?);
+        let (fingerprint, name) = (string(env, &fingerprint)?, string(env, &name)?);
+        let test = streetlight_client_core::network_test::test_saved(&dir, &fingerprint, &name)?;
+        Ok(env.new_string(serde_json::to_string(&test)?)?.into_raw())
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_forgetProfile(
     env: JNIEnv,

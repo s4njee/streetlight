@@ -62,8 +62,10 @@ impl Packetizer {
         }
     }
 
-    pub fn set_fec_percent(&mut self, p: u16) {
-        self.cfg.percent = p;
+    /// From the next frame on.
+    pub fn configure(&mut self, cfg: FecConfig) {
+        assert!(cfg.max_shard_bytes >= 64 && cfg.max_shard_bytes.is_multiple_of(2));
+        self.cfg = cfg;
     }
 
     pub fn packetize(
