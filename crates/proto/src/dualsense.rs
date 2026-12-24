@@ -116,7 +116,7 @@ impl Calibration {
         let sane = (0..3).all(|a| {
             let gyro = c.gyro_scale[a] * GYRO_PER_DEG_S;
             let accel = c.accel_scale[a] * ACCEL_PER_G;
-            c.gyro_bias[a].abs() <= 1024 && c.accel_bias[a].abs() <= 1024
+            c.gyro_bias[a].unsigned_abs() <= 1024 && c.accel_bias[a].unsigned_abs() <= 1024
                 && (0.5..=1.5).contains(&gyro) && (0.5..=1.5).contains(&accel)
         });
         if sane { c } else { default }

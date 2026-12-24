@@ -2,7 +2,8 @@
 # The host page's web API against `streetlight-host serve`: status, PIN, chat, the file
 # room, settings and device grants, while a viewer streams. Runs itself in a private network
 # namespace, so it can run beside an installed host. Opens no file picker and sends no input.
-# Needs a KDE Wayland session and a release build.
+# Needs a KDE Wayland session and a release build. Run it as `scripts/hidden-desktop.sh
+# scripts/web-api.sh`: the host has to hear from a lock screen that the PC isn't locked (DESK-13).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -z ${SL_IN_NETNS:-} ]]; then

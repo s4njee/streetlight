@@ -79,7 +79,7 @@ impl Packetizer {
         let max = self.cfg.max_shard_bytes as usize;
         let data_shards = payload.len().div_ceil(max).max(1);
         assert!(
-            data_shards < 30000,
+            data_shards < usize::from(MAX_SHARDS),
             "frame too large: {} bytes",
             payload.len()
         );
@@ -90,7 +90,7 @@ impl Packetizer {
             (data_shards * self.cfg.percent as usize)
                 .div_ceil(100)
                 .max(self.cfg.min_parity as usize)
-                .min(30000)
+                .min(MAX_SHARDS.into())
         };
         let total = data_shards + parity_shards;
         let packet_len = HEADER_LEN + shard_bytes + TAG_LEN;
@@ -155,6 +155,11 @@ impl Packetizer {
         }
     }
 }
+
+/// The most data shards, and the most parity shards, of one frame.
+const MAX_SHARDS: u16 = 30_000;
+/// How much unfinished frames may hold; a real frame is a few megabytes at most.
+const MAX_WAITING: usize = 64 << 20;
 
 fn round_even(n: usize) -> usize {
     (n + 1) & !1
@@ -233,6 +238,11 @@ impl Reassembler {
             || !hdr.shard_bytes.is_multiple_of(2)
             || hdr.frame_bytes as usize > hdr.data_shards as usize * hdr.shard_bytes as usize
             || hdr.shard_index as usize >= hdr.total_shards()
+            // No sender makes frames this big, and the decoder can't take every count.
+            || hdr.data_shards > MAX_SHARDS
+            || hdr.data_shards as usize * hdr.shard_bytes as usize > MAX_WAITING
+            || hdr.parity_shards > MAX_SHARDS
+            || hdr.parity_shards > 0 && !ReedSolomonDecoder::supports(hdr.data_shards.into(), hdr.parity_shards.into())
             || packet.len() != HEADER_LEN + hdr.shard_bytes as usize + TAG_LEN
         {
             self.stats.bad_packets += 1;
@@ -253,6 +263,11 @@ impl Reassembler {
             return;
         }
         let sb = hdr.shard_bytes as usize;
+        if !self.pending.contains_key(&hdr.frame_number) {
+            // A host that starts frames and never finishes them doesn't fill the memory.
+            let size = hdr.data_shards as usize * sb;
+            while self.waiting_bytes() + size > MAX_WAITING && self.pending.pop_first().is_some() {}
+        }
         let part = self
             .pending
             .entry(hdr.frame_number)
@@ -378,6 +393,12 @@ impl Reassembler {
             self.next = Some(n);
             self.gap_since = None;
         }
+    }
+
+    /// How much memory unfinished and undelivered frames take.
+    pub fn waiting_bytes(&self) -> usize {
+        self.pending.values().map(|p| p.data.len() + p.have.len() + p.recovery.iter().map(|(_, r)| r.len()).sum::<usize>()).sum::<usize>()
+            + self.complete.values().map(|c| if let Assembled::Frame { data, .. } = c { data.capacity() } else { 0 }).sum::<usize>()
     }
 
     /// Forget sequencing (e.g. after the host restarts the stream).

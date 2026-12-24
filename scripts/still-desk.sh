@@ -1,40 +1,12 @@
 #!/usr/bin/env bash
 # What a still desktop costs (VIDEO-5), and the stream's health (UX-3), against `streetlight-host
-# serve`. All of it runs in a hidden KWin with a D-Bus and a PipeWire of its own, in a private
-# network namespace, so the real desktop isn't touched. Takes about 40 seconds. Needs kwin_wayland,
-# PipeWire, WirePlumber, a GPU, and release builds of the host and the viewer.
+# serve` on a hidden desktop. Takes about 40 seconds. Needs what hidden-desktop.sh needs, and release
+# builds of the host and the viewer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z ${SL_STILL_STAGE:-} ]]; then
-    N=$(mktemp -d /tmp/sls.XXXX)
-    S=$(mktemp -d /tmp/streetlight-still.XXXXXXXX)
-    trap 'rm -rf "$N"' EXIT
-    mkdir -m700 "$N/run" "$N/config"
-    echo "Artifacts: $S"
-    export SL_STILL_STAGE=sealed SL_S="$S"
-    env -u DISPLAY -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$N/run" PIPEWIRE_RUNTIME_DIR="$N/run" \
-        XDG_CONFIG_HOME="$N/config" XDG_STATE_HOME="$N/state" timeout 100 unshare -rnm "$0" > "$S/kwin.log" 2>&1 || true
-    cat "$S/result.log" 2>/dev/null || tail -20 "$S/kwin.log"
-    grep -qx PASS "$S/result.log"
-    exit
-fi
-if [[ $SL_STILL_STAGE == sealed ]]; then
-    mount -t tmpfs none /dev/snd
-    export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
-    pipewire > "$SL_S/pipewire.log" 2>&1 & PW=$!
-    WP=
-    trap 'kill $PW $WP 2>/dev/null || true' EXIT
-    for _ in {1..50}; do [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break; sleep .1; done
-    wireplumber > "$SL_S/wireplumber.log" 2>&1 & WP=$!
-    env -u DBUS_SESSION_BUS_ADDRESS SL_STILL_STAGE=inside QT_QPA_PLATFORM=wayland KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 \
-        dbus-run-session -- kwin_wayland --virtual --socket sl-still --width 1280 --height 720 \
-        --no-kactivities --no-lockscreen --exit-with-session "$PWD/scripts/still-desk.sh"
-    exit
-fi
-
-S=$SL_S
-exec > "$S/result.log" 2> "$S/script.log"
-ip link set lo up
+if [[ -z ${SL_HIDDEN:-} ]]; then exec ./scripts/hidden-desktop.sh --seconds 100 ./scripts/still-desk.sh; fi
+S=$(mktemp -d /tmp/streetlight-still.XXXXXXXX)
+echo "Artifacts: $S"
 export RUST_LOG=info NO_COLOR=1
 HP= VP=
 trap 'kill $VP $HP 2>/dev/null || true' EXIT

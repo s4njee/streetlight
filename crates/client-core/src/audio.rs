@@ -118,4 +118,19 @@ mod tests {
         assert!(OpusDecoder::new(4).is_err());
         assert_eq!([1, 2, 5, 6, 7, 8, 16].map(|n| layout_for_speakers(n).channels()), [2, 2, 2, 6, 6, 8, 8]);
     }
+
+    /// Sound comes from the host, so any packet may arrive (TRUST-5).
+    #[test]
+    fn noise_is_refused_or_decoded_within_bounds() {
+        use rand::{Rng, SeedableRng};
+        let mut random = rand::rngs::StdRng::seed_from_u64(5);
+        for channels in [2u8, 6, 8] {
+            let mut decoder = OpusDecoder::new(channels).unwrap();
+            let mut pcm = vec![0f32; 5760 * usize::from(channels)];
+            for _ in 0..4000 {
+                let packet: Vec<u8> = (0..random.random_range(0..300)).map(|_| random.random()).collect();
+                if let Ok(frames) = decoder.decode(&packet, &mut pcm) { assert!(frames <= 5760); }
+            }
+        }
+    }
 }
