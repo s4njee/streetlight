@@ -44,6 +44,7 @@ internal object RustBindings {
     external fun touchInput(handle: Long, generation: Long, pad: Long, id: Int): Boolean
     external fun gameSettings(handle: Long, app: String, settings: String?): String
     external fun stats(handle: Long): String
+    external fun reportPlayback(handle: Long, decoded: Long, errors: Long)
     external fun poll(handle: Long, generation: Long, out: ByteBuffer, audio: Boolean): Int
     external fun pollPcm(handle: Long, generation: Long, out: ByteBuffer): Int
     external fun inputEnabled(handle: Long, generation: Long, enabled: Boolean): Boolean
@@ -171,6 +172,8 @@ internal class NativeSession {
     suspend fun recordStatus(): RecordingStatus? = operation(cancelSessionOnCancellation = false) { RustBindings.recordStatus(it)?.let(RecordingStatus::parse) }
     suspend fun recordingNotice(): Boolean = operation(cancelSessionOnCancellation = false) { RustBindings.recordingNotice(it) }
 
+    /** Pictures the decoder has given and those it couldn't, for the statistics (UX-3) */
+    suspend fun reportPlayback(decoded: Int, errors: Int) = operation { RustBindings.reportPlayback(it, decoded.toLong(), errors.toLong()) }
     suspend fun stats(): JSONObject = operation { JSONObject(RustBindings.stats(it)) }
     suspend fun displays(): JSONObject = operation { JSONObject(RustBindings.displays(it)) }
     suspend fun apps(): List<HostApp> = operation { HostApp.launchable(RustBindings.apps(it)) }

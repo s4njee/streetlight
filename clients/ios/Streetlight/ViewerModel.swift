@@ -816,6 +816,7 @@ final class ViewerModel: ObservableObject {
                     self.lastReport = now
                     let metrics = await media.performance()
                     guard self.current === attempt, self.media === media else { return }
+                    attempt.peer?.reportPlayback(shown: metrics?.presented ?? 0, errors: max(media.errorCount, metrics?.corrupted ?? 0))
                     self.network = attempt.peer?.networkStats
                     if let metrics { self.presented = max(self.presented ?? 0, metrics.presented) }
                     self.decodeErrors = max(self.decodeErrors, media.errorCount, metrics?.corrupted ?? 0)

@@ -11,7 +11,7 @@ pub mod config;
 pub mod desktop;
 pub mod encode;
 mod files;
-mod gpu;
+pub mod gpu;
 pub mod input;
 pub use streetlight_host_core::media;
 mod placement;

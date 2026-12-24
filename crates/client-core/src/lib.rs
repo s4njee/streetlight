@@ -20,6 +20,7 @@ pub mod store;
 pub mod games;
 pub mod touch;
 pub mod network_test;
+pub mod health;
 mod pacing;
 pub use pacing::Pacing;
 
@@ -239,6 +240,8 @@ pub struct Stats {
     /// Legacy platform timing (retained for C ABI compatibility).
     pub present_ms: f32,
     pub rtt_ms: f32,
+    /// The numbers and the problem for the person (UX-3)
+    pub health: health::Health,
 }
 
 enum Cmd {
@@ -304,6 +307,7 @@ struct Shared {
     early_bitmap: Mutex<Option<Arc<streetlight_proto::cursor::Bitmap>>>,
     latency: Mutex<latency::Window>,
     stats: Mutex<Stats>,
+    health: Mutex<health::Tracker>,
     clock: Mutex<clock::Clock>,
     rtt_us: AtomicU32,
     play_delay: Mutex<Option<(u64, Duration)>>,
@@ -543,6 +547,7 @@ impl Client {
             early_bitmap: Mutex::new(None),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
+            health: Mutex::default(),
             clock: Mutex::new(clock::Clock::default()),
             rtt_us: AtomicU32::new(0),
             play_delay: Mutex::new(None),
@@ -1240,6 +1245,7 @@ impl Client {
             Err(e) => { self.stop(); return Err(e); }
         };
         *self.media.lock().unwrap() = Some(rx);
+        self.shared.health.lock().unwrap().reset();
         self.shared.streaming.store(true, Ordering::Release);
         self.follow_lock();
         Ok(())
@@ -1506,6 +1512,13 @@ impl Client {
         stats.audio_output_errors = errors;
     }
 
+    /// How many pictures the platform's own player has taken so far, and how many it couldn't
+    /// decode, where it doesn't say so picture by picture.
+    pub fn report_playback(&self, decoded: u64, errors: u64) {
+        let mut stats = self.shared.stats.lock().unwrap();
+        (stats.frames_decoded, stats.decode_errors) = (decoded, errors);
+    }
+
     pub fn report_decode_error(&self) { self.shared.stats.lock().unwrap().decode_errors += 1; }
 
     /// Whether frames show as soon as they can or as evenly as they can (GAME-8), from the next
@@ -1558,6 +1571,7 @@ impl Client {
         s.queue_to_present_ms = self.shared.present_us.load(Ordering::Relaxed) as f32 / 1000.0;
         s.present_ms = s.queue_to_present_ms;
         s.rtt_ms = self.shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        s.health = self.shared.health.lock().unwrap().note(Instant::now(), &s);
         s
     }
 
@@ -2368,6 +2382,7 @@ mod media_tests {
             early_bitmap: Mutex::new(None),
             latency: Mutex::new(latency::Window::default()),
             stats: Mutex::new(Stats::default()),
+            health: Mutex::default(),
             clock: Mutex::new(clock::Clock::default()),
             rtt_us: AtomicU32::new(0),
             play_delay: Mutex::new(None),

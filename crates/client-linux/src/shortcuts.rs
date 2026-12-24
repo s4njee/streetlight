@@ -15,6 +15,8 @@ pub enum Action {
     Record,
     /// Capture the pointer for a game, or let it go
     Pointer,
+    /// How the stream does, over the picture
+    Statistics,
     /// Leave the stream
     Leave,
     /// Stop sending the keyboard and mouse until the picture is clicked. This one can't be changed,
@@ -22,7 +24,7 @@ pub enum Action {
     Release,
 }
 
-const ALL: [Action; 7] = [Action::Fullscreen, Action::Options, Action::Panel, Action::Record, Action::Pointer, Action::Leave, Action::Release];
+const ALL: [Action; 8] = [Action::Fullscreen, Action::Options, Action::Panel, Action::Record, Action::Pointer, Action::Statistics, Action::Leave, Action::Release];
 const MODIFIERS: ModifierType = ModifierType::CONTROL_MASK.union(ModifierType::ALT_MASK).union(ModifierType::SHIFT_MASK).union(ModifierType::SUPER_MASK);
 
 impl Action {
@@ -33,6 +35,7 @@ impl Action {
             Self::Panel => "<Control><Alt><Shift>c",
             Self::Record => "<Control><Alt><Shift>r",
             Self::Pointer => "<Control><Alt><Shift>m",
+            Self::Statistics => "<Control><Alt><Shift>s",
             Self::Leave => "<Control><Alt><Shift>q",
             Self::Release => "<Control><Alt><Shift>z",
         }

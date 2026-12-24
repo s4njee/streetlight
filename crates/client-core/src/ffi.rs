@@ -1009,6 +1009,14 @@ pub unsafe extern "C" fn sl_report_timing(c: *const Client, decode_us: u32, pres
     unsafe { &*c }.report_timing(decode_us, present_us);
 }
 
+/// Pictures the player has taken in all, and those it couldn't decode; 0 taken when it can't tell.
+/// # Safety
+/// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_report_playback(c: *const Client, decoded: u64, errors: u64) {
+    unsafe { &*c }.report_playback(decoded, errors);
+}
+
 /// # Safety
 /// `c` must be a non-null live handle returned by `sl_connect`, valid for the entire call.
 #[unsafe(no_mangle)]

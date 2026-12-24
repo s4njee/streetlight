@@ -216,6 +216,7 @@ struct ViewerNetworkStats: Decodable {
     let frames_lost: UInt64
     let video_frames_delivered: UInt64?
     let max_video_gap_ms: Double?
+    var health: StreamHealth?
 }
 
 struct ViewerConnectFailure: LocalizedError {
@@ -250,6 +251,8 @@ protocol ViewerPeer: PointerSource, Sendable {
     var stopReason: String? { get }
     var reconnectable: Bool { get }
     var networkStats: ViewerNetworkStats? { get }
+    /// Pictures shown and those that couldn't be decoded, 0 shown when unknown
+    func reportPlayback(shown: Int, errors: Int)
     // Requirements, so a peer's own versions are the ones called through `any ViewerPeer`; the
     // extension below gives the defaults.
     func apps() throws -> [RemoteApp]
@@ -304,6 +307,7 @@ protocol ViewerPeer: PointerSource, Sendable {
 }
 
 extension ViewerPeer {
+    func reportPlayback(shown: Int, errors: Int) {}
     func watch(_ media: ViewerMedia, quality: ViewerQuality, fullChroma: Bool) throws -> ViewerFormat {
         throw CoreError("This viewer cannot watch another's stream.")
     }
@@ -774,6 +778,7 @@ private final class NativeViewerPeer: ViewerPeer, @unchecked Sendable {
     var grant: ViewerGrant? { try? decodeViewer(ViewerGrant.self, CoreClient.take(sl_permissions_json(handle))) }
     var stopReason: String? { CoreClient.take(sl_stopped_reason(handle)) }
     var reconnectable: Bool { sl_reconnectable(handle) }
+    func reportPlayback(shown: Int, errors: Int) { sl_report_playback(handle, UInt64(max(0, shown)), UInt64(max(0, errors))) }
     var networkStats: ViewerNetworkStats? { try? decodeViewer(ViewerNetworkStats.self, CoreClient.take(sl_stats_json(handle))) }
 }
 

@@ -714,7 +714,7 @@ function chatPanel(id, say) {
 /* UX-5: the viewer's own shortcuts. Only changed ones are kept, in GTK's notation. */
 const SHORTCUTS = [["fullscreen", "Fullscreen", "F11"], ["options", "Stream menu", "<Control><Alt><Shift>v"],
   ["panel", "Clipboard and chat", "<Control><Alt><Shift>c"], ["record", "Record, or stop", "<Control><Alt><Shift>r"],
-  ["pointer", "Lock the mouse to the stream", "<Control><Alt><Shift>m"], ["leave", "Leave the stream", "<Control><Alt><Shift>q"]];
+  ["statistics", "Statistics", "<Control><Alt><Shift>s"], ["pointer", "Lock the mouse to the stream", "<Control><Alt><Shift>m"], ["leave", "Leave the stream", "<Control><Alt><Shift>q"]];
 const shortcutLabel = text => text.replace(/<(\w+)>/g, (_, name) => (name === "Control" ? "Ctrl" : name) + "+").replace(/[a-z]$/, key => key.toUpperCase());
 
 function shortcutFields(changed) {

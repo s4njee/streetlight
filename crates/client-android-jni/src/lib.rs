@@ -918,6 +918,14 @@ extern "system" fn Java_dev_streetlight_android_RustBindings_artwork(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_dev_streetlight_android_RustBindings_reportPlayback(env: JNIEnv, _: JObject, handle: jlong, decoded: jlong, errors: jlong) {
+    call(env, (), |_| {
+        lookup(handle)?.peer()?.report_playback(decoded.max(0) as u64, errors.max(0) as u64);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_dev_streetlight_android_RustBindings_stats(
     env: JNIEnv,
     _: JObject,

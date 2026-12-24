@@ -164,6 +164,10 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
     private var hadPicture = false
     private var lastDiagnostic = DiagnosticSnapshot(DiagnosticOutcome.IDLE)
     private var liveDelivery: DeliveryStats? = null
+    internal var health by mutableStateOf<StreamHealth?>(null)
+        private set
+    /** Whether the statistics show over the picture (UX-3) */
+    var showHealth by mutableStateOf(false)
     internal fun videoDelivery(): DeliveryStats? = liveDelivery
     var videoMode by mutableStateOf(VideoMode.STANDARD)
         private set
@@ -1158,11 +1162,13 @@ internal class ViewerModel(app: Application) : AndroidViewModel(app) {
                 delay(700)
                 if (session !== peer) break
                 try {
+                    if (phase == Phase.Viewing) peer.reportPlayback(metrics.decoded, metrics.errors)
                     val stats = peer.stats()
                     if (session !== peer) break
                     lockMessage = if (phase == Phase.Viewing && !stats.isNull("lock")) stats.getString("lock") else null
                     if (phase == Phase.Viewing) {
                         liveDelivery = stats.optJSONObject("stats")?.let(DeliveryStats::parse)
+                        health = stats.optJSONObject("stats")?.optJSONObject("health")?.let(StreamHealth::parse)
                         if (multiViewer && stats.isNull("stop_reason")) followRoom(peer)
                     }
                     if (!stats.isNull("stop_reason")) {

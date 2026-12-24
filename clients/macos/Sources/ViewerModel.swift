@@ -728,6 +728,8 @@ final class ViewerModel: ObservableObject {
             } else { end(reason) }
             return
         }
+        // Pictures handed to the player: it refuses them while it can't keep up.
+        if let media { peer.reportPlayback(decoded: media.counts.video, errors: 0) }
         stats = peer.stats
         // The host can change this device's grant during a stream.
         if let now = peer.access, now != access {

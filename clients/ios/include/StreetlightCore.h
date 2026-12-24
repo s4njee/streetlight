@@ -128,6 +128,9 @@ void sl_push_microphone(const SLClient *c, const float *pcm, size_t count);
 void sl_stream_size(const SLClient *c, uint32_t *width, uint32_t *height);
 void sl_request_idr(const SLClient *c);
 void sl_report_timing(const SLClient *c, uint32_t decode_us, uint32_t present_us);
+// Pictures the player has taken in all and those it couldn't decode; 0 taken when it can't tell.
+void sl_report_playback(const SLClient *c, uint64_t decoded, uint64_t errors);
+// Among the numbers, health: {lines: [text], problem: text or null}, to show as they are.
 char *sl_stats_json(const SLClient *c);
 char *sl_stopped_reason(const SLClient *c);
 char *sl_known_hosts_json(const char *data_dir);

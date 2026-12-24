@@ -33,6 +33,17 @@ internal data class DeliveryStats(
     }
 }
 
+/** How the stream does, in the words and numbers every viewer shows (UX-3). */
+internal data class StreamHealth(val lines: List<String>, val problem: String?) {
+    companion object {
+        fun parse(raw: JSONObject): StreamHealth {
+            val lines = raw.optJSONArray("lines")
+            return StreamHealth(List(lines?.length() ?: 0) { lines!!.getString(it) },
+                if (raw.isNull("problem")) null else raw.getString("problem"))
+        }
+    }
+}
+
 internal enum class DiagnosticOutcome(val label: String) {
     IDLE("No connection yet"),
     IN_PROGRESS("Connection in progress"),

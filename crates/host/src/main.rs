@@ -1,6 +1,6 @@
 //! streetlight-host: game/desktop streaming server.
 
-use streetlight_host::{capture, config, encode, input, media, server, video, web};
+use streetlight_host::{capture, config, encode, gpu, input, media, server, video, web};
 
 use std::io::Write;
 

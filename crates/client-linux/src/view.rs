@@ -268,6 +268,8 @@ pub struct StreamView {
     /// Control was released with its shortcut: nothing goes to the host until a click on the picture (UX-5).
     released: Cell<bool>,
     released_note: gtk4::Label,
+    /// How the stream does (UX-3), while asked for
+    health: gtk4::Label,
     shortcuts: RefCell<Shortcuts>,
     relative_allowed: Cell<bool>,
     pointer_lock: RefCell<Option<crate::pointer_lock::PointerLock>>,
@@ -320,6 +322,9 @@ impl StreamView {
             .margin_end(12).margin_top(12).visible(false).can_target(false).build();
         mic.set_markup("<span background=\"#c62828\" foreground=\"white\" weight=\"bold\"> ● MICROPHONE ON </span>");
         root.add_overlay(&mic);
+        let health = gtk4::Label::builder().halign(gtk4::Align::Start).valign(gtk4::Align::Start).xalign(0.0)
+            .margin_start(8).margin_top(40).wrap(true).max_width_chars(48).can_target(false).visible(false).build();
+        root.add_overlay(&health);
         let released_note = gtk4::Label::builder().halign(gtk4::Align::Center).valign(gtk4::Align::End)
             .margin_bottom(12).can_target(false).visible(false).build();
         released_note.set_markup("<span background=\"#333333\" foreground=\"white\"> Control released. Click the picture to take it back. </span>");
@@ -341,6 +346,7 @@ impl StreamView {
             input_enabled: Cell::new(true),
             released: Cell::new(false),
             released_note,
+            health,
             shortcuts: RefCell::new(Shortcuts::new(&Default::default())),
             relative_allowed: Cell::new(true),
             pointer_lock: RefCell::new(None),
@@ -457,6 +463,30 @@ impl StreamView {
 
     pub fn streaming(&self) -> bool {
         self.client.borrow().is_some()
+    }
+
+    /// Shows how the stream does over the picture, or stops (UX-3).
+    fn toggle_health(self: &Rc<Self>) {
+        let show = !self.health.is_visible();
+        self.health.set_visible(show);
+        if !show { return; }
+        self.update_health();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(view) = weak.upgrade().filter(|view| view.health.is_visible()) else { return glib::ControlFlow::Break };
+            view.update_health();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn update_health(&self) {
+        let Some(health) = self.client.borrow().as_ref().map(|client| client.stats().health) else {
+            self.health.set_visible(false);
+            return;
+        };
+        let mut text = glib::markup_escape_text(&health.lines.join("\n")).to_string();
+        if let Some(problem) = &health.problem { text += &format!("\n<b>{}</b>", glib::markup_escape_text(problem)); }
+        self.health.set_markup(&format!("<span background=\"#1c1c1c\" foreground=\"white\">{text}</span>"));
     }
 
     /// Whether the stream is being saved (DESK-15).
@@ -727,11 +757,11 @@ impl StreamView {
             "Fit to window", "Actual pixels (1:1)", "Toggle fullscreen", "Refresh picture",
             "Economy · up to 4 Mbps", "Balanced · up to 10 Mbps", "Sharp · up to 20 Mbps",
             "Send Escape", "Send Alt–Tab", "Send Super–Space", "Clipboard and chat",
-            "Record, or stop", "Return / disconnect",
+            "Record, or stop", "Return / disconnect", "Statistics",
         ];
         for (i, label) in options.into_iter().enumerate() {
             let button = gtk4::Button::with_label(label);
-            let action = match i { 2 => Some(Action::Fullscreen), 10 => Some(Action::Panel), 11 => Some(Action::Record), 12 => Some(Action::Leave), _ => None };
+            let action = match i { 2 => Some(Action::Fullscreen), 10 => Some(Action::Panel), 11 => Some(Action::Record), 12 => Some(Action::Leave), 13 => Some(Action::Statistics), _ => None };
             if let Some(action) = action {
                 let (weak, button) = (Rc::downgrade(self), button.downgrade());
                 popover.connect_show(move |_| if let (Some(view), Some(button)) = (weak.upgrade(), button.upgrade()) {
@@ -757,6 +787,7 @@ impl StreamView {
                     }
                     10 => { view.open_panel(); return; }
                     11 => view.toggle_recording(),
+                    13 => view.toggle_health(),
                     _ => if let Some(cb) = view.on_escape.borrow().as_ref() { cb(); },
                 }
                 if view.streaming() { view.root.grab_focus(); }
@@ -951,6 +982,7 @@ impl StreamView {
             Action::Panel => self.open_panel(),
             Action::Record => self.toggle_recording(),
             Action::Pointer => self.toggle_pointer_lock(),
+            Action::Statistics => self.toggle_health(),
             Action::Leave => if let Some(cb) = self.on_escape.borrow().as_ref() { cb(); },
             Action::Release => if self.input_enabled.get() { self.set_released(true); },
         }

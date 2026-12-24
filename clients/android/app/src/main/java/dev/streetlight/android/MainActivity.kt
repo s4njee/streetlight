@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -221,6 +222,13 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                                 ViewerModel.Phase.Starting -> "Starting the picture…"
                                 else -> "Waiting for a picture…"
                             }, color = Muted)
+                        }
+                    }
+                    model.health?.takeIf { model.showHealth }?.let { now ->
+                        Column(Modifier.align(Alignment.TopStart).padding(start = 10.dp, end = 10.dp, top = if (model.recording == null) 10.dp else 44.dp)
+                            .widthIn(max = 340.dp).background(Color(0xB8000000), RoundedCornerShape(6.dp)).padding(8.dp)) {
+                            now.lines.forEach { Text(it, color = Color.White, style = MaterialTheme.typography.labelMedium) }
+                            now.problem?.let { Text(it, color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium) }
                         }
                     }
                     model.recording?.let { now ->
@@ -701,6 +709,8 @@ private fun Viewer(model: ViewerModel, fullscreen: Boolean, setFullscreen: (Bool
                         HorizontalDivider(color = Rule)
                     }
                     DropdownMenuItem(text = { Text("Refresh picture") }, onClick = { options = false; model.refreshPicture() })
+                    DropdownMenuItem(text = { Text(if (model.showHealth) "Hide statistics" else "Statistics") },
+                        onClick = { options = false; model.showHealth = !model.showHealth })
                     DropdownMenuItem(text = { Text("Preview diagnostic report") }, onClick = { options = false; report() })
                     ViewerModel.Quality.entries.forEach { preset ->
                         DropdownMenuItem(

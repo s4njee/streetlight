@@ -105,6 +105,7 @@ struct ViewerWindow: View {
         }
     }
 
+    @AppStorage("showStatistics") private var showStatistics = false
     @AppStorage(ReleaseShortcut.escapeKey) private var escapeReleases = true
 
     private var toolbar: some View {
@@ -148,6 +149,7 @@ struct ViewerWindow: View {
                     Picker("Frames", selection: $model.pacing) {
                         ForEach(FramePacing.allCases) { Text($0.label).tag($0) }
                     }
+                    Toggle("Statistics", isOn: $showStatistics)
                     Toggle("Esc releases control (⌃⌥⇧Z always does)", isOn: $escapeReleases)
                     Section("Send shortcut to host") {
                         Button("Escape") { model.sendShortcut([1]) }
@@ -305,9 +307,12 @@ struct ViewerWindow: View {
                     }
                 }
                 .overlay(alignment: .topLeading) {
-                    HStack(spacing: 0) {
-                        if let recording = model.recording { RecordingMark(status: recording) }
-                        if model.microphoneOn { MicrophoneMark() }
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 0) {
+                            if let recording = model.recording { RecordingMark(status: recording) }
+                            if model.microphoneOn { MicrophoneMark() }
+                        }
+                        if showStatistics { StreamHealthOverlay(health: model.stats.health).padding(10) }
                     }
                 }
                 .overlay(alignment: .bottom) {

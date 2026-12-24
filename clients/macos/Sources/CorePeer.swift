@@ -81,6 +81,7 @@ struct LinkStats: Decodable {
     var frames_recovered: UInt64 = 0
     var idr_requests: UInt64 = 0
     var keyframes: UInt64 = 0
+    var health = StreamHealth()
 }
 
 protocol InputPeer: AnyObject {
@@ -329,6 +330,7 @@ final class CorePeer: InputPeer, ControllerPeer, PointerSource, @unchecked Senda
     var stopReason: String? { Self.take(sl_stopped_reason(handle)) }
     var reconnectable: Bool { sl_reconnectable(handle) }
     var access: AccessFlags? { try? Self.decode(AccessFlags.self, Self.take(sl_permissions_json(handle))) }
+    func reportPlayback(decoded: Int, errors: Int) { sl_report_playback(handle, UInt64(max(0, decoded)), UInt64(max(0, errors))) }
     var stats: LinkStats { (try? Self.decode(LinkStats.self, Self.take(sl_stats_json(handle)))) ?? LinkStats() }
 
     static func knownHosts() -> [HostEntry] {

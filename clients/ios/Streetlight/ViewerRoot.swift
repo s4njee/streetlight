@@ -313,6 +313,10 @@ struct ViewerRoot: View {
                             .onDrop(of: model.canSendFiles ? [.item] : [], isTargeted: nil) { model.files.dropped($0) }
                     }
                     if model.touchControlsShown { TouchControls(model: model) }
+                    if details, model.phase == .viewing, let health = model.network?.health {
+                        StreamHealthOverlay(health: health).padding(.top, model.recording == nil ? 10 : 44).padding(.leading, 10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
                     if model.phase == .viewing, model.microphoneOn {
                         MicrophoneMark().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
@@ -602,9 +606,6 @@ struct ViewerRoot: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("\(model.codec.label) SDR · \(format.width)×\(format.height) · \(format.fps) fps negotiated")
                         .accessibilityIdentifier("negotiatedVideoFormat")
-                    if let network = model.network {
-                        Text("Latency \(Int(network.rtt_ms)) ms · \(network.frames_lost) frames lost")
-                    }
                     if let first = model.firstFrameMS { Text("First picture \(first) ms from connect") }
                     if let frames = model.presented {
                         Text("\(frames) frames presented")
