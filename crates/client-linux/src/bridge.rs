@@ -391,7 +391,7 @@ fn handle(msg: Value) {
         }
         // A support file in Downloads (UX-4); returns its path.
         // Another viewer beside this one, for another host (VIEW-6)
-        "newWindow" => background(id, || std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
+        "newWindow" => background(id, move || std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
             .map(|mut child| { std::thread::spawn(move || child.wait()); json!(null) }).map_err(|e| err(e.into()))),
         "saveSupport" => background(id, || {
             let mut report = core::support::report();
