@@ -24,11 +24,11 @@ set -euo pipefail
 pacman -Syu --noconfirm --needed base-devel git namcap > /tmp/pacman.log 2>&1 || { tail -20 /tmp/pacman.log; exit 1; }
 useradd -m build
 echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
-# The PKGBUILD's own GitHub address, answered by this checkout
-git config --system url."file:///src/streetlight.git".insteadOf https://github.com/s4njee/streetlight.git
-git config --system --add safe.directory '*'
 install -d -o build /work
-cp /src/packaging/arch/* /work/ && chown build /work/*
+cp /src/packaging/arch/* /work/ && cp -r /src/streetlight.git /work/checkout.git && chown -R build /work/*
+# This checkout in place of the PKGBUILD's own GitHub address: makepkg ignores the system's Git settings.
+sed -i 's|git+$url.git|git+file:///work/checkout.git|' /work/PKGBUILD
+grep -q checkout.git /work/PKGBUILD
 cd /work
 sudo -u build env CARGO_BUILD_JOBS="$JOBS" MAKEFLAGS="-j$JOBS" PKGDEST=/out \
   makepkg --syncdeps --noconfirm --noprogressbar
@@ -48,7 +48,7 @@ pacman -Qkk streetlight-host-git streetlight-client-git
 for tool in kscreen-doctor busctl pw-dump xdg-open pactl; do command -v $tool > /dev/null || { echo "missing: $tool"; exit 1; }; done
 streetlight-host help 2>&1 | grep -q 'streetlight-host \[serve\]'
 streetlight-client --help 2>&1 | grep -qi usage
-systemd-analyze verify --user /usr/lib/systemd/user/streetlight-{host,client}.service
+mkdir -p /tmp/run && XDG_RUNTIME_DIR=/tmp/run systemd-analyze verify --user /usr/lib/systemd/user/streetlight-{host,client}.service
 udevadm verify /usr/lib/udev/rules.d/60-streetlight-uinput.rules
 pacman -S --noconfirm desktop-file-utils firewalld ufw > /tmp/pacman.log 2>&1
 desktop-file-validate /usr/share/applications/dev.streetlight.Client.desktop

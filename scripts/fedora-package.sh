@@ -20,7 +20,7 @@ set -euo pipefail
 quiet() { "$@" > /tmp/dnf.log 2>&1 || { tail -30 /tmp/dnf.log; exit 1; }; }
 quiet dnf -y install rpm-build systemd-rpm-macros cargo clang-devel cmake gcc-c++ perl-interpreter perl-FindBin perl-IPC-Cmd pkgconf-pkg-config \
   ffmpeg-free-devel libva-devel mesa-libgbm-devel mesa-libEGL-devel pipewire-devel gtk4-devel webkitgtk6.0-devel \
-  alsa-lib-devel systemd-devel wayland-devel
+  alsa-lib-devel systemd-devel wayland-devel libxkbcommon-devel
 rustc --version
 mkdir -p ~/rpmbuild/SOURCES && tar xf /work/streetlight.tar -C /tmp packaging/fedora/streetlight.spec && cp /work/streetlight.tar ~/rpmbuild/SOURCES/
 CARGO_BUILD_JOBS=$JOBS rpmbuild -bb --define "sl_version $VERSION" --define "sl_release $RELEASE" /tmp/packaging/fedora/streetlight.spec > /tmp/rpm.log 2>&1 || { grep -vE '^ +Compiling' /tmp/rpm.log | tail -60; exit 1; }

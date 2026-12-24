@@ -17,6 +17,7 @@ cat > "$W/build.sh" <<'SH'
 set -euo pipefail
 export CARGO_BUILD_JOBS=$JOBS
 cp -r /work/src /build && cd /build
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak-builder --disable-rofiles-fuse --install-deps-from=flathub --install --user --force-clean --repo=/repo --jobs="$JOBS" \
   /app-build packaging/flatpak/dev.streetlight.Client.yml > /tmp/build.log 2>&1 || { tail -60 /tmp/build.log; exit 1; }
 flatpak run --user --command=sh dev.streetlight.Client -c 'ldd /app/bin/streetlight-client | grep "not found"; streetlight-client --help 2>&1 | grep -i usage'

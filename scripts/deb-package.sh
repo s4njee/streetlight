@@ -121,7 +121,7 @@ done
 streetlight-client --help 2>&1 | grep -qi usage
 quiet apt-get install -y --no-install-recommends desktop-file-utils systemd udev
 desktop-file-validate /usr/share/applications/dev.streetlight.Client.desktop
-systemd-analyze verify --user /usr/lib/systemd/user/streetlight-*.service
+mkdir -p /tmp/run && XDG_RUNTIME_DIR=/tmp/run systemd-analyze verify --user /usr/lib/systemd/user/streetlight-*.service
 if [ -z "$PI" ]; then
   streetlight-host help 2>&1 | grep -q 'streetlight-host \[serve\]'
   for tool in kscreen-doctor busctl pw-dump xdg-open; do command -v $tool > /dev/null || { echo "missing: $tool"; exit 1; }; done
