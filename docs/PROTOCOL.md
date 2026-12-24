@@ -70,6 +70,17 @@ host enforces permissions in both. Unknown extension numbers are ignored.
   32-bit little-endian count, and one 10 ms Opus frame, mono at 48 kHz. The host fills in up to five lost frames and
   drops late ones. It sends `Microphone(false)` when it stops taking the sound: control moved, the viewer's grant
   went, the PC locked or the stream ended. The viewer then stops recording.
+- **Routes.** When the host lists extension 30, `ROUTES`, a remembered viewer may send `ListRoutes`. The host answers
+  with every address it can be reached at, those of a VPN too. The viewer saves them and tries them all when it connects.
+- **Network test.** When the host lists extension 31, `NETWORK_TEST`, a remembered viewer may send
+  `TestNetwork { run, kbps }`, up to 200,000 kbit/s. The host sends datagrams at that rate for half a second, each with
+  the tag `7F 53 4C 6E 65 74 01`, the run and a number, then `NetworkTest`. The viewer works out speed, loss and delay.
+- **Adaptive sending.** When the host lists extension 32, `ADAPTIVE_SENDING`, a stream request whose `pace_mbps` is
+  `4294967295` leaves pacing and the share of repair data to the host, which follows the viewer's feedback.
+- **Invitations.** When the host lists extension 33, `INVITATIONS`, a viewer with one of its links may pair with
+  `PairInvited`. It is `PairStart` with the link's 128-bit secret in place of the PIN, so the host answers without asking
+  anyone. The link is `streetlight://pair?f=<fingerprint>&s=<secret>&a=<address>…&n=<name>`. The viewer checks the
+  fingerprint before it sends anything. A link works once, for five minutes.
 - **App pictures.** When the host lists extension 20, `APP_ARTWORK`, a viewer may send `AppArtwork(id)` for an
   entry in the app list. The host answers with a JPEG or PNG of at most 768 KiB, or none. It reads them from files it
   already has (for Steam games, Steam's local artwork cache), so viewers never fetch pictures from the internet. Only

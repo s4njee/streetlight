@@ -30,7 +30,7 @@ A Linux PC or a Mac shares its screen. A Raspberry Pi, an iPad, a phone or anoth
 ---
 
 Streetlight streams a desktop or a game from one computer to another screen on your network. The host needs no
-account and no cloud service. You pair a device once with a four-digit PIN.
+account and no cloud service. You pair a device once, with a four-digit PIN or a QR code.
 
 ## Why
 
@@ -171,6 +171,8 @@ git clone https://github.com/s4njee/streetlight.git && cd streetlight
 cargo install --path crates/host && streetlight-host
 ```
 
+`streetlight-host check` says what the PC still needs, with a command for each fix. The host's page shows the same.
+
 **On the Pi or a Linux PC**, from a checkout there ([packages for the Pi](#raspberry-pi-5)):
 
 ```bash
@@ -260,7 +262,11 @@ streetlight-client 192.168.1.20 --record desk.mkv      # save the stream as it p
 | **Ctrl+Alt+Shift+V** | The stream menu |
 | **Ctrl+Alt+Shift+C** | Clipboard and chat, over the stream |
 | **Ctrl+Alt+Shift+R** | Record the stream into Videos, or stop |
+| **Ctrl+Alt+Shift+S** | Statistics, with what is wrong in plain words |
+| **Ctrl+Alt+Shift+Z** | Let go of the keyboard, mouse and controllers. This one always works |
 | **Ctrl+Alt+Shift+Q** | Leave |
+
+The settings change every shortcut but **Ctrl+Alt+Shift+Z**.
 
 The phone, tablet and Mac viewers start **view-only**. Choose **Take control** to use the host.
 
@@ -282,13 +288,20 @@ back into it when it reconnects, and the app list offers **Resume** and **Quit**
 
 ### On Wi-Fi
 
-The host lowers the bitrate when the network slows down and raises it again afterwards. If the picture still breaks
-up, choose your kind of Wi-Fi under **Packet pacing** in the Linux viewer's settings.
+The host follows the network by itself: bitrate, how evenly it sends, and how much repair data it adds. **Test network**
+on a saved computer measures speed, loss and delay, and recommends a bitrate. The statistics say in plain words when
+the network or the device can't keep up.
 
 ### Away from home
 
-Streetlight does not open ports or cross routers. Use a VPN such as WireGuard or Tailscale, and connect to the
-host's address there.
+Streetlight does not open ports or cross routers. Use a VPN such as WireGuard or Tailscale. A paired KDE host tells the
+viewer its VPN address, so the saved computer works at home and away. **Wake** turns on a PC with Wake-on-LAN; it is
+not yet tried on a sleeping PC.
+
+### Pairing with a code
+
+On the KDE host's page, **Pair a phone or tablet** shows a QR code to scan instead of typing a PIN. See
+[docs/DESKTOP-ACCESS.md](docs/DESKTOP-ACCESS.md#pair-with-a-code).
 
 ## How it works
 
@@ -315,11 +328,12 @@ flowchart LR
   pair. A host that shows up with a different one is blocked.
 - **The PIN cannot be guessed offline.** Each attempt allows one guess, and a person has to enter the PIN at the host.
 - **Everything you see, hear and type is encrypted**, with TLS 1.3 over QUIC and AES-128-GCM for video and audio.
-- **You decide what a device may do.** Viewing, control, audio, clipboard, chat and files are separate rights.
+- **You decide what a device may do, and for how long.** Viewing, control, audio, clipboard, chat and files are
+  separate rights. The host keeps a history of connections.
 
 > [!IMPORTANT]
-> On the KDE host, a device that you approve and remember can **see, hear and control** your desktop from then on. You
-> can take rights away on the host's web page. Clear **Remember device** to let someone only watch, once.
+> A device that you approve and remember can **see and hear** your desktop until you revoke it, and **control** it if you
+> allow that when it pairs. Choose an hour, a day or a week to let it in for a while.
 
 Nobody outside the project has reviewed the security. [What it does not protect](ARCHITECTURE.md#what-it-does-not-protect)
 lists the known gaps.
@@ -340,7 +354,7 @@ Streetlight is at version 0.1.0. It is tested on a small set of hardware, so exp
 | HDR | Off. KWin refused 10-bit capture when we last tested it |
 | NVIDIA and Intel GPUs, Windows | Not supported yet |
 
-[backlog.md](backlog.md) has the plan, in order.
+[docs/HARDWARE.md](docs/HARDWARE.md) lists what it was tested on. [backlog.md](backlog.md) has the plan, in order.
 
 ## Testing
 
@@ -362,6 +376,8 @@ scripts/reconnect-desk.sh                               # a stream's monitor and
 scripts/resize-desk.sh                                  # a stream's monitor resized with its windows on it
 scripts/privacy-desk.sh                                 # the privacy screen and its way out, in a hidden KWin
 scripts/lock-desk.sh                                    # unlocking from a viewer, with a made-up password, in a hidden KWin
+scripts/hidden-desktop.sh scripts/web-api.sh             # the host page's API, on a hidden desktop
+scripts/pair-desk.sh                                    # pairing by notification and by link, and the tray
 scripts/text-desk.sh                                    # accents, Japanese, emoji and corrections typed, in a hidden KWin
 ```
 
@@ -369,7 +385,7 @@ scripts/text-desk.sh                                    # accents, Japanese, emo
 > `e2e.sh` types and clicks in the session it runs in. It does so only while its own test window has the focus, but
 > leave the computer alone while it runs.
 
-There is no CI yet. [docs/TESTING.md](docs/TESTING.md) describes every test and records the results.
+[docs/TESTING.md](docs/TESTING.md) describes every test and records the results.
 
 ## Repository
 
@@ -399,6 +415,7 @@ streetlight/
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Ports, packets and messages |
 | [docs/APPS.md](docs/APPS.md), [docs/GAMESCOPE.md](docs/GAMESCOPE.md) | Apps, Steam and gamescope |
 | [docs/DESKTOP-DISPLAYS.md](docs/DESKTOP-DISPLAYS.md), [docs/DESKTOP-ACCESS.md](docs/DESKTOP-ACCESS.md) | Choosing displays, pairing and permissions |
+| [docs/HARDWARE.md](docs/HARDWARE.md) | Tested, expected and unsupported hardware |
 | [docs/PI.md](docs/PI.md) | Raspberry Pi 5 |
 | [docs/TESTING.md](docs/TESTING.md) | Tests and measurements |
 | [backlog.md](backlog.md) | What comes next |

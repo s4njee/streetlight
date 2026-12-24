@@ -3,6 +3,25 @@
 P0 verification on **2026-11-08** on the development desktop (KWin/Wayland,
 RX 9070 XT). The P0 results apply to this machine. Pi P1 results follow below; iPad remains unverified.
 
+## What runs on every push
+
+`.github/workflows/checks.yml` builds and tests the Linux host and viewer, the shared crates on Windows, the Apple
+apps and the Android app. It has not run yet: the first run comes with the first push that has it.
+
+| Check | What it shows |
+|---|---|
+| `cargo test -p streetlight-proto --test fuzz` | Random and damaged input to everything that reads the network. `SL_FUZZ_SECS=45 SL_FUZZ_SEED=7` with `--release` for a long run |
+| `cargo test -p streetlight-proto --test wire` | The bytes of every message in both protocol versions. A change that breaks old peers fails here. `SL_WIRE_WRITE=1` rewrites the files after a deliberate addition |
+| `node scripts/check-pages.mjs` | The two web pages' scripts parse |
+
+On 2026-12-24 fuzzing found three bugs, all fixed: a host could crash a viewer's video with an error-correction header
+that no decoder takes, or fill up to 1.8 GB of its memory with frames it never finished, and a controller's calibration
+could overflow a check. Three seeds then ran 40 to 45 seconds each without a failure.
+
+`scripts/hidden-desktop.sh <command>` runs any check in a KWin, PipeWire and D-Bus of its own, so it neither shows on
+nor touches the desktop. `scripts/pair-desk.sh` checks pairing from a notification and by link, the tray menu and the
+setup check that way, and `scripts/still-desk.sh` what a still desktop costs.
+
 ## Host web API
 
 `cargo test -p streetlight-host --test web_api` serves the actual router on an ephemeral

@@ -8,9 +8,25 @@ Discover computers on the LAN or enter a hostname, IP address, or `host:port`. U
 
 After a timeout or transport reset, the desktop GUI waits 1, 2, 4, then 8 seconds between attempts. Cancel stops the retries. A new connection must prove the same saved identity and already be paired on the host. A successful automatic reconnect begins view-only and never replays input, pairs in the background, or relaunches a Linux app. An explicit disconnect, revocation, or policy change stops the session instead of triggering automatic reconnect.
 
+**Every address.** A KDE host tells a remembered viewer all of its addresses, those of Tailscale or WireGuard too. The viewer tries them all, so a saved computer connects at home and through the VPN without an edit. Streetlight still opens no ports.
+
+**Wake** turns on a saved PC that sleeps or is off. The viewer sends the wake-up packet itself, or asks another saved PC that is on and in the same network. Wake-on-LAN has to be enabled in the PC's firmware and for its network connection, for example `nmcli connection modify <name> 802-3-ethernet.wake-on-lan magic`. It has not been tried on a sleeping PC yet.
+
+**Test network** on a saved computer measures speed, loss and delay for about four seconds and recommends a bitrate.
+
+## Pair with a code
+
+On the host's page, **Pair a phone or tablet** shows a QR code. Choose first whether the device may use the keyboard and mouse, and how long to remember it. Scan it with the device's camera; Streetlight opens there and asks before it pairs. Every viewer also takes the link in place of an address. The code works once, for five minutes, and carries a 128-bit secret and the PC's identity. Whoever has it is let in, so show it to nobody else.
+
+## Tray, notifications and history
+
+`streetlight-host` has a tray icon in Plasma that names who is connected and can disconnect them or pause sharing. When a new device wants to pair, a notification takes its PIN; a device approved there may see and hear, and no more. A notification also says when a stream starts. **Connection history** on the host's page lists who connected, when and with what access.
+
 ## Host consent and permissions
 
 Approve the PIN shown in the viewer. Keep **Remember device** checked to authorize the device again in the future, or uncheck it to grant only this connection. A pair-once guest gets view-only access without audio. Denying a prompt does not overwrite another pending request.
+
+Pairing asks whether the device may use the keyboard and mouse, and whether to remember it for an hour, a day, a week or until you revoke it. A device whose time is up is disconnected and has to pair again.
 
 For remembered devices, edit **View**, **Keyboard and mouse**, and **Audio** in the host's paired-device list. Granting control or audio never overrides a denied view. On macOS, input additionally requires macOS Accessibility permission and the host's local **Allow keyboard and mouse control** switch, and is paused while Streetlight or its file picker is active. Changes to view, control, or audio end the old connection. **Disconnect viewer** stops the current connection without forgetting trust. **Revoke** removes the paired device and ends any of its connections. Legacy viewers are subject to the same host checks even though they do not display every permission.
 

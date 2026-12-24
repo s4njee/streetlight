@@ -32,7 +32,7 @@ are well ahead of the apps**. `host-core` and `client-core` already implement fe
 | Controller rumble | Yes | Yes | Linux/Pi, iOS. Not tried on real pads (NOW-1) |
 | App details and artwork | Yes | Yes (Steam library, from xv) | All, pictures from the host |
 | Images and HTML on the clipboard | Yes | No | None |
-| Wake-on-LAN, and wake through another host | Yes | No | None |
+| Wake-on-LAN, and wake through another host | Yes | Yes | All (REACH-1). Not tried on a sleeping PC |
 | Live frame-rate change, resize without restarting | Yes | Yes | Bitrate only |
 | Curtain mode (privacy screen) | Yes | Yes | All, as Privacy screen (DESK-8) |
 | Input-only sessions | Yes | Yes (from xv) | Android, iPhone and iPad, as a trackpad (DESK-14) |
@@ -93,10 +93,11 @@ picked, on its own monitor, or go back to the desktop. A reconnect never relaunc
 Builds and unit checks pass; the iOS simulator tests and the Android device tests didn't run.
 *Done when:* each shows the host's app list and can start an entry.
 
-**NOW-6 · Automated checks on every push (M).**
+**NOW-6 · Automated checks on every push (M). Built 2026-12-24.**
 There's no CI. Build and test Linux, macOS, Windows (shared crates) and Android, plus
 protocol compatibility fixtures for v3 and v4.
 *Done when:* a broken build or wire change is caught before merge.
+`.github/workflows/checks.yml` builds and tests Linux, the shared crates on Windows, the Apple apps and Android. The wire format of both protocol versions is pinned by tests. Left: its first run, after a push to GitHub.
 
 ---
 
@@ -357,20 +358,23 @@ Mac, iPad and Android viewers are not tried with a host.
 
 ## REACH: connecting from anywhere
 
-**REACH-1 · Wake a sleeping PC (M).** Store the host's network address when paired and offer
+**REACH-1 · Wake a sleeping PC (M). Built 2026-12-24; not yet tried on a sleeping PC.** Store the host's network address when paired and offer
 **Wake**. The messages exist, including relaying through another host that's awake.
 Related: WIN-702.
+Every viewer offers **Wake** on a saved PC, directly or through another paired PC. Left: enable Wake-on-LAN on a PC and wake it.
 
-**REACH-2 · Guided VPN setup (S).** Streaming over Tailscale or WireGuard is the supported
+**REACH-2 · Guided VPN setup (S). Done 2026-12-24.** Streaming over Tailscale or WireGuard is the supported
 route today. Detect those addresses, try every known route, and set packet size and bitrate
 to suit.
+The host tells paired viewers all its addresses, a VPN's too, and they try them all. Not yet tried over a real VPN.
 
 **REACH-3 · Direct internet connections (XL).** Connect through home routers without a VPN,
 with an optional self-hosted relay that can't read the stream. The current plans rule this
 out, so it needs a decision first.
 
-**REACH-4 · Connection test (S).** Measure speed, loss and delay before streaming, then
+**REACH-4 · Connection test (S). Done 2026-12-24.** Measure speed, loss and delay before streaming, then
 recommend settings.
+**Test network** on a saved computer, in every viewer.
 
 ---
 
@@ -381,16 +385,19 @@ which can cause more loss on weak Wi-Fi. Try intra refresh or reference invalida
 the VA-API driver allows it.
 *Done when:* recovery traffic and stall length beat the current loss matrix.
 
-**VIDEO-2 · Adaptive error correction (M).** The repair percentage is fixed for a stream.
+**VIDEO-2 · Adaptive error correction (M). Done 2026-12-24.** The repair percentage is fixed for a stream.
 Raise it on lossy links and lower it on clean ones, within the same bitrate budget.
+The host sets the repair share from the viewer's feedback when pacing is automatic.
 
-**VIDEO-3 · Automatic pacing (S).** Users must currently know to set pacing for Wi-Fi. Derive
+**VIDEO-3 · Automatic pacing (S). Done 2026-12-24.** Users must currently know to set pacing for Wi-Fi. Derive
 it from bitrate and measured link behaviour.
+Automatic is the standard choice against hosts with `ADAPTIVE_SENDING`.
 
 **VIDEO-4 · Skip a conversion for games (S).** Take NV12 straight from gamescope. Same as G4.
 
-**VIDEO-5 · Idle desktop savings (S).** Measure bitrate, GPU and battery use on a still
+**VIDEO-5 · Idle desktop savings (S). Done 2026-12-24, but for battery use.** Measure bitrate, GPU and battery use on a still
 desktop, then lower the frame rate when nothing changes.
+A still picture is repeated once a second (`scripts/still-desk.sh`).
 
 **VIDEO-6 · Quality benchmarks (M).** Compare codecs and rate control with a repeatable test.
 Covers the unfinished QVBR and VMAF work in plan.md.
@@ -405,8 +412,9 @@ already sustains 4K60, so this is an improvement rather than a blocker.
 **HOST-1 · NVIDIA and Intel GPUs (L).** Encoding is VA-API and tested only on AMD. Verify
 Intel first, since it also uses VA-API, then add NVENC.
 
-**HOST-2 · Choose the GPU automatically (S).** The default is fixed to `renderD128`, which
+**HOST-2 · Choose the GPU automatically (S). Done 2026-12-24.** The default is fixed to `renderD128`, which
 can be the wrong GPU on a laptop or multi-GPU PC.
+The host takes the GPU that draws the desktop. Not yet tried on a PC with two that both encode.
 
 **HOST-3 · GNOME, Hyprland and other desktops (L).** The portal mode is limited to 1080p30
 with no audio, gamepads or app launch. Lift those limits one at a time. gamescope streams
@@ -443,40 +451,50 @@ DT-802.
 
 ## UX: easy to use and understand
 
-**UX-1 · First-run setup (M).** Check the GPU, input permission, audio, firewall and desktop
+**UX-1 · First-run setup (M). Built 2026-12-24.** Check the GPU, input permission, audio, firewall and desktop
 support, and explain how to fix each problem.
 *Done when:* a new user reaches a first stream without editing a file.
+`streetlight-host check` and **This PC's setup** on the host's page. Left: someone new following it on a PC that isn't set up.
 
-**UX-2 · Host tray app (M).** Show who's connected, approve pairing from a notification, and
+**UX-2 · Host tray app (M). Built 2026-12-24; tested on a hidden desktop.** Show who's connected, approve pairing from a notification, and
 pause or disconnect. Today that needs a browser page or terminal.
+A tray icon, pairing from a notification, pause and disconnect. Left: a look at it in a real Plasma panel.
 
-**UX-3 · One stats overlay (S).** Show the same numbers on every viewer, plus a plain
+**UX-3 · One stats overlay (S). Done 2026-12-24.** Show the same numbers on every viewer, plus a plain
 explanation such as "Wi-Fi is dropping packets" or "this device can't decode fast enough".
+The core writes the lines and the explanation for every viewer (`health.rs`).
 
-**UX-4 · Support bundle (S).** Export logs and stats from both ends without PINs, keys,
+**UX-4 · Support bundle (S). Done 2026-12-24.** Export logs and stats from both ends without PINs, keys,
 addresses or screen contents.
+**Save support file** in the viewers and on the host's page.
 
-**UX-5 · Customizable shortcuts (S).** Including one to release control that always works.
+**UX-5 · Customizable shortcuts (S). Done 2026-12-24, for the Linux viewer.** Including one to release control that always works.
+Ctrl+Alt+Shift+Z always releases control and can't be changed.
 
 **UX-6 · Accessibility and translation (M).** Full keyboard, controller and screen-reader use.
 Move text into translation files before there's much more of it.
 
 ## TRUST: security
 
-**TRUST-1 · Safer permissions for new devices (S).** A device paired with the KDE host gets
+**TRUST-1 · Safer permissions for new devices (S). Done 2026-12-24.** A device paired with the KDE host gets
 view, **control** and audio at once. The shared service defaults to view and audio only.
 Ask during pairing instead.
+Pairing asks; without an answer a device sees and hears only.
 
-**TRUST-2 · QR pairing (S).** Faster than typing a PIN, and it can carry a much stronger
+**TRUST-2 · QR pairing (S). Built 2026-12-24; the link tested on a hidden desktop.** Faster than typing a PIN, and it can carry a much stronger
 secret than four digits. Keep the PIN as a fallback.
+A code on the host's page, for five minutes and one device. Left: scan it with a real phone.
 
-**TRUST-3 · Connection history and alerts (S).** Record who connected, when and with what
+**TRUST-3 · Connection history and alerts (S). Done 2026-12-24.** Record who connected, when and with what
 access. Notify the host when a session starts.
+**Connection history** on the host's page, and a notification when a stream starts.
 
-**TRUST-4 · Expiring access (S).** Allow a device for an hour, a day or until revoked.
+**TRUST-4 · Expiring access (S). Done 2026-12-24.** Allow a device for an hour, a day or until revoked.
+An hour, a day, a week or until revoked.
 
-**TRUST-5 · Fuzzing and outside review (M).** Fuzz every parser that sees network data. Get a
+**TRUST-5 · Fuzzing and outside review (M). Fuzzing done 2026-12-24; the outside review is to come.** Fuzz every parser that sees network data. Get a
 review before REACH-3 or DESK-13 ships.
+`crates/proto/tests/fuzz.rs` found three bugs, now fixed. **Connect while locked** and **Start locked** should stay off until the review.
 
 ## SHIP: install and update
 
@@ -486,13 +504,15 @@ Fedora, Debian and Raspberry Pi OS. Today every install builds from source.
 **SHIP-2 · Signed mobile and Mac apps (M).** TestFlight, a Play testing track and a notarized
 Mac app. Signing accounts and keys are yours to provide.
 
-**SHIP-3 · Versions and updates (S).** Publish releases with notes, show both versions in the
+**SHIP-3 · Versions and updates (S). Versions done 2026-12-24.** Publish releases with notes, show both versions in the
 app, and explain which side needs updating when they don't match.
+Every viewer shows both versions and says which side to update. [CHANGELOG.md](CHANGELOG.md) has the notes for a first release. Left: publishing one.
 
-**SHIP-4 · Tested hardware list (S).** Combine the device matrices into one public page that
+**SHIP-4 · Tested hardware list (S). Done 2026-12-24.** Combine the device matrices into one public page that
 separates tested, expected and unsupported.
+[docs/HARDWARE.md](docs/HARDWARE.md).
 
-**SHIP-5 · Update the README (S).** It's behind the code. For example, it says the iOS app
+**SHIP-5 · Update the README (S). Done 2026-12-24.** It's behind the code. For example, it says the iOS app
 hasn't been built, but the device matrix records it running on an iPad.
 
 ---
