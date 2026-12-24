@@ -21,6 +21,8 @@ case ${SL_HIDDEN_STAGE:-} in
     sealed)
         mount -t tmpfs none /dev/snd
         ip link set lo up
+        # An address like a network's, which the host gives to viewers
+        ip link add sl0 type dummy && ip addr add 10.77.0.1/24 dev sl0 && ip link set sl0 up
         export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
         pipewire > "$SL_HIDDEN/pipewire.log" 2>&1 & PW=$!
         WP=

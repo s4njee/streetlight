@@ -25,7 +25,7 @@ timeout 90 ./target/release/streetlight-host serve --games > "$S/host.log" 2>&1 
 for _ in {1..150}; do [[ -f "$XDG_RUNTIME_DIR/streetlight/token" ]] && break; kill -0 "$HP" || fail "the host did not start"; sleep .1; done
 TOKEN=$(cat "$XDG_RUNTIME_DIR/streetlight/token")
 api() { curl -sf -H "X-Streetlight-Token: $TOKEN" -H 'content-type: application/json' "$@"; }
-link=$(api http://127.0.0.1:47990/api/invite -d '{"control": true}' | python3 -c 'import json, re, sys; print(re.sub("&a=[^&]*", "", json.load(sys.stdin)["link"]) + "&a=127.0.0.1:47800")')
+link=$(api http://127.0.0.1:47990/api/invite -d '{"control": true}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["link"])')
 viewer=(timeout 30 ./target/release/streetlight-client --no-input --no-audio --size 1280x720)
 "${viewer[@]}" "$link" --dump "$S/desk.hevc" --seconds 2 > "$S/desk.log" 2>&1 && fail "it streamed a desktop"
 grep -qi 'games only' "$S/desk.log" || fail "the refusal doesn't say why: $(tail -3 "$S/desk.log")"

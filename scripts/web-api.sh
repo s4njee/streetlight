@@ -91,6 +91,6 @@ code, _ = call("PUT", "/api/clients/" + dev["fingerprint"], {**dev["permissions"
 after = call("GET", "/api/status")[1]["clients"][0]
 check("control off leaves controllers, which are their own grant (GAME-13)", code == 204 and not after["permissions"]["control"] and after["gamepad"])
 PY
-./target/release/streetlight-host files status | head -3
+./target/release/streetlight-host files status | sed -n 1,3p
 if grep -E 'WARN|ERROR' "$S/host.log"; then echo "FAIL: the host logged warnings"; exit 1; fi
 echo "PASS: web API on the desktop service"

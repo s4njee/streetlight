@@ -84,9 +84,7 @@ check("Deny refuses", until(lambda: second.poll() is not None) and len(api("/api
 
 made = api("/api/invite", {"control": True, "keep_secs": 3600})
 check("a pairing code is made", made["link"].startswith("streetlight://pair?") and made["path"].startswith("M4,4"))
-# The viewer in this network of its own reaches only this address.
-local = re.sub(r"&a=[^&]*", "", made["link"]) + "&a=127.0.0.1:47800"
-third = viewer("Scanner", local, "12")
+third = viewer("Scanner", made["link"], "12")
 devices = until(lambda: [d for d in api("/api/status")["clients"] if d["name"] == "Scanner"])
 check("its link pairs without a PIN, with control and an end", devices and devices[0]["permissions"]["control"] and devices[0]["expires_at"])
 check("and is used up", api("/api/status")["status"]["invitation"] is None and len(notes) == 2)
