@@ -316,6 +316,30 @@ impl FramePacer {
     }
 }
 
+/// When to send a still picture again (VIDEO-5). The compositor sends none while nothing changes.
+/// At first a few repeats a second sharpen the picture and make up for a lost last frame; after
+/// that, one a second is enough to keep the stream alive.
+#[derive(Default)]
+pub struct Still { changed: Option<Instant>, sent: Option<Instant> }
+
+impl Still {
+    const SETTLES: Duration = Duration::from_secs(5);
+
+    /// A frame went out: a new picture, or the last one again.
+    pub fn sent(&mut self, now: Instant, new: bool) {
+        self.sent = Some(now);
+        if new { self.changed = Some(now); }
+    }
+
+    /// Whether the last picture is due again.
+    pub fn due(&self, now: Instant) -> bool {
+        let settled = self.changed.is_none_or(|changed| now.duration_since(changed) >= Self::SETTLES);
+        // The timer that asks isn't exact.
+        let every = Duration::from_millis(if settled { 900 } else { 200 });
+        self.sent.is_none_or(|sent| now.duration_since(sent) >= every)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +491,23 @@ mod tests {
         controller.observe(fb(60, 0, 1000), secs(now, 1));
         controller.observe(fb(120, 0, 1000), secs(now, 2));
         assert_eq!(controller.observe(fb(180, 0, 1000), secs(now, 3)), Some(3_300));
+    }
+
+    #[test]
+    fn a_still_picture_is_repeated_quickly_at_first_and_then_rarely() {
+        let start = Instant::now();
+        let mut still = Still::default();
+        still.sent(start, true);
+        let mut repeats = Vec::new();
+        for tick in 1..=80u64 {
+            let now = start + Duration::from_millis(250 * tick);
+            if still.due(now) { still.sent(now, false); repeats.push(tick * 250); }
+        }
+        assert_eq!(repeats.iter().filter(|&&t| t < 5_000).count(), 19);
+        assert_eq!(repeats.iter().filter(|&&t| t > 5_000).count(), 15, "one a second");
+        let later = start + Duration::from_secs(21);
+        still.sent(later, true);
+        assert!(still.due(later + Duration::from_millis(250)), "quick again once something changed");
     }
 
     #[test]

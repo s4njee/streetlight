@@ -1179,7 +1179,10 @@ impl Host for State {
         let value = if self.config.adaptive_bitrate { video.adaptive.observe(fb, now) } else { None };
         if linked || value.is_some() {
             let kbps = video.rate(value.unwrap_or(video.kbps));
-            self.bitrate.store(kbps, Ordering::Release);
+            // The encoder starts over with a full picture to change its rate, so a few percent wait
+            // until they add up.
+            let now = self.bitrate.load(Ordering::Acquire);
+            if value.is_some() || now.abs_diff(kbps) > now / 10 { self.bitrate.store(kbps, Ordering::Release); }
         }
         if let Some(link) = &video.link {
             let (fec, pace) = (link.fec_percent(), link.pace_mbps(video.kbps));

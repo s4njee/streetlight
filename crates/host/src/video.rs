@@ -159,7 +159,7 @@ impl VideoPipeline {
             if synthetic_cursor {tracing::warn!("TEST ONLY: synthetic moving cursor metadata enabled (no input injection)");}
             let mut fixture_frame=0u32;
             let mut upload: Option<va::RgbUpload> = None;
-            let mut last_encoded = std::time::Instant::now();
+            let mut still = streetlight_host_core::adaptive::Still::default();
             let mut pacer = streetlight_host_core::adaptive::FramePacer::default();
             let hdr_capture = cfg.encoder.color == ColorSpace::Hdr10;
             pwcap::run(node, remote, &formats, capture_size.unwrap_or(size), desktop, cfg.encoder.fps, cfg.encoder.ten_bit, hdr_capture, stop_rx, move |ev| match ev {
@@ -203,7 +203,7 @@ impl VideoPipeline {
                 frame @ (pwcap::Event::Frame(_) | pwcap::Event::Idle) => {
                     let t0 = streetlight_proto::now_us();
                     if matches!(&frame, pwcap::Event::Idle)
-                        && last_encoded.elapsed() < std::time::Duration::from_millis(200)
+                        && !still.due(std::time::Instant::now())
                         && !idr.load(Ordering::Relaxed) { return; }
                     if !pacer.allow(std::time::Instant::now(), fps.load(Ordering::Relaxed), cfg.encoder.fps) {
                         return;
@@ -278,7 +278,7 @@ impl VideoPipeline {
                     };
                     match r {
                         Ok(()) => {
-                            last_encoded = std::time::Instant::now();
+                            still.sent(std::time::Instant::now(), surface.is_some());
                             if portal && surface.is_some() && let Some(ready) = format_ready.take() { let _ = ready.send(Ok(())); }
                         }
                         Err(e) => {

@@ -39,9 +39,10 @@ impl Host {
     /// Opens the service on the KDE host's ports, identity and trusted devices
     /// (`~/.config/streetlight`). Must not run inside a Tokio runtime: the service has its own.
     pub fn open(settings: Settings) -> Result<Self> {
-        let kde = Arc::new(Kde::probe(&settings.render_node).map(|kde| kde.configure(&settings))?);
+        let node = crate::gpu::choose::resolve(&settings.render_node)?;
+        let kde = Arc::new(Kde::probe(&node).map(|kde| kde.configure(&settings))?);
         lock::lock_at_start(settings.start_locked, settings.lock_after_remote)?;
-        let config = config(&settings, &kde)?;
+        let config = config(&settings, &node, &kde)?;
         let service = Arc::new(Service::open(config, kde.clone())?);
         // With the ports ours, no other host of this user is streaming.
         crate::audio::AudioCapture::recover_default();
@@ -93,8 +94,7 @@ impl crate::files::LocalFiles for Host {
 }
 
 /// The service's settings from the KDE host's `settings.json`.
-fn config(settings: &Settings, kde: &Kde) -> Result<Config> {
-    let node = &settings.render_node;
+fn config(settings: &Settings, node: &str, kde: &Kde) -> Result<Config> {
     let profiles = hardware_encode_profiles(node).with_context(|| format!("cannot probe encoders on {node}"))?;
     anyhow::ensure!(!profiles.is_empty(), "no hardware H.264, HEVC or AV1 encoder on {node}");
     let mut config = Config::new(&settings.host_name, config_dir(), kde.size.0, kde.size.1);

@@ -57,6 +57,21 @@ pub(crate) fn opt(dict: &mut *mut ff::AVDictionary, k: &str, v: &str) {
     unsafe { ff::av_dict_set(dict, k.as_ptr(), v.as_ptr(), 0) };
 }
 
+/// The GPU in a VA driver's description, as in "Mesa Gallium driver 26.1 for AMD Radeon RX 9070 XT
+/// (radeonsi, navi48, …)" or "Intel iHD driver for Intel(R) Gen Graphics - 26.2".
+fn gpu_name(vendor: &str) -> String {
+    let name = vendor.split_once(" for ").map_or(vendor, |(_, name)| name);
+    name.split_once(" (").map_or(name, |(name, _)| name).split(" - ").next().unwrap_or(name).trim().to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn a_drivers_description_has_the_gpus_name() {
+    assert_eq!(gpu_name("Mesa Gallium driver 26.1.2 for AMD Radeon RX 9070 XT (radeonsi, navi48, LLVM 21.1.0, DRM 3.64)"), "AMD Radeon RX 9070 XT");
+    assert_eq!(gpu_name("Intel iHD driver for Intel(R) Gen Graphics - 26.2.0 ()"), "Intel(R) Gen Graphics");
+    assert_eq!(gpu_name("Some driver"), "Some driver");
+}
+
 impl Encoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         if cfg.color == ColorSpace::Hdr10 {
@@ -187,6 +202,13 @@ impl Encoder {
     }
 
     pub fn supported_codecs(render_node: &str, ten_bit: bool) -> Result<Vec<Codec>> {
+        Ok(Self::probe(render_node, ten_bit)?.1)
+    }
+
+    /// The GPU as its driver calls it, and what it encodes.
+    pub fn describe(render_node: &str) -> Result<(String, Vec<Codec>)> { Self::probe(render_node, false) }
+
+    fn probe(render_node: &str, ten_bit: bool) -> Result<(String, Vec<Codec>)> {
         unsafe {
             let mut device = ptr::null_mut();
             let node = CString::new(render_node)?;
@@ -205,8 +227,10 @@ impl Encoder {
                 if va::ffi::vaQueryConfigEntrypoints(display, profile, entries.as_mut_ptr(), &mut count) == 0
                     && entries.iter().take(count.max(0) as usize).any(|&e| e == 6 || e == 8) { result.push(codec); }
             }
+            let vendor = va::ffi::vaQueryVendorString(display);
+            let name = if vendor.is_null() { String::new() } else { gpu_name(&std::ffi::CStr::from_ptr(vendor).to_string_lossy()) };
             ff::av_buffer_unref(&mut device);
-            Ok(result)
+            Ok((name, result))
         }
     }
 

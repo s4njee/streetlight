@@ -93,7 +93,7 @@ pub(super) fn start(
                 };
                 let mut source_size = capture_size;
                 let mut has_image = false;
-                let mut last_encoded = Instant::now();
+                let mut still = streetlight_host_core::adaptive::Still::default();
                 let mut pacer = streetlight_host_core::adaptive::FramePacer::default();
                 pwcap::run_shared(node, capture_size, cfg.encoder.fps, stop_rx, move |event| {
                     let now = streetlight_proto::now_us();
@@ -119,7 +119,7 @@ pub(super) fn start(
                         }
                         pwcap::Event::Idle
                             if has_image
-                                && (last_encoded.elapsed() >= Duration::from_millis(200)
+                                && (still.due(Instant::now())
                                     || idr.load(Ordering::Relaxed)) =>
                         {
                             if !pacer.allow(Instant::now(), fps.load(Ordering::Relaxed), cfg.encoder.fps) {
@@ -160,7 +160,7 @@ pub(super) fn start(
                     );
                     match result {
                         Ok(()) if produced => {
-                            last_encoded = Instant::now();
+                            still.sent(Instant::now(), origin == FrameOrigin::Capture);
                             applied.store(kbps, Ordering::Relaxed);
                             if let Some(ready) = ready.take() {
                                 let _ = ready.send(Ok(()));

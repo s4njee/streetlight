@@ -365,8 +365,8 @@ impl Host for AppState {
     fn new_device_permissions(&self) -> Permissions { Permissions::basic(true, false, true) }
     fn sharing_allowed(&self) -> bool { self.sharing.load(Ordering::Acquire) }
     fn capabilities(&self) -> DesktopCapabilities {
-        let node = self.settings.lock().unwrap().render_node.clone();
-        let codecs = crate::encode::Encoder::supported_codecs(&node, false).unwrap_or_default();
+        let setting = self.settings.lock().unwrap().render_node.clone();
+        let codecs = crate::gpu::choose::node(&setting).and_then(|node| crate::encode::Encoder::supported_codecs(&node, false)).unwrap_or_default();
         if let Some(portal) = self.portal {
             DesktopCapabilities { codecs, mirror: true, keyboard_mouse: portal.keyboard_mouse, extensions: vec![SESSION_CHAT, FILE_TRANSFER, SEALED_PROBE], ..Default::default() }
         } else {
@@ -491,7 +491,8 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
     if req.color==ColorSpace::Hdr10 {
         settings.hdr_metadata.as_ref().context("HDR requires configured mastering metadata")?.validate()?;
     }
-    let supported = crate::encode::Encoder::supported_codecs(&settings.render_node, req.color == ColorSpace::Hdr10)?;
+    let render_node = crate::gpu::choose::node(&settings.render_node)?;
+    let supported = crate::encode::Encoder::supported_codecs(&render_node, req.color == ColorSpace::Hdr10)?;
     req.codec = negotiate_codec(req.codec, &caps.codecs, &supported)?;
     anyhow::ensure!(req.app.as_ref().is_none_or(|id| settings.apps.iter().any(|a| &a.id == id)), "unknown app");
     anyhow::ensure!(access.control || !settings.apps.iter().any(|a| req.app.as_ref() == Some(&a.id) && a.command.is_some()),
@@ -595,7 +596,7 @@ fn start_session(state: &AppState, req: StreamRequest, selection: Option<Display
             ten_bit,
             hdr_metadata: if ten_bit {settings.hdr_metadata.clone()} else {None},
             color: req.color,
-            render_node: settings.render_node.clone(),
+            render_node: render_node.clone(),
             rc_mode: settings.rc_mode.clone(),
         },
         force_idr: Default::default(),

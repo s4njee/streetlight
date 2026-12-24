@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
                                         8h or 7d forgets it after that time
   streetlight-host steam-run %command%  Steam launch options for a game the host may stream: runs it in the
                                         stream's headless gamescope, or as usual when no stream asked for it
+  streetlight-host gpus                 list this PC's GPUs, the one a stream uses first
   streetlight-host files status         inspect the active file exchange
   streetlight-host files offer <path>   offer one local file or folder
   streetlight-host files approve <id> <folder> [--as <name>]
@@ -43,6 +44,14 @@ fn main() -> Result<()> {
                     if access.keep_secs.is_some() { " until its time is over" } else { "" });
             } else {
                 println!("No pairing request is waiting (or the host isn't running).");
+            }
+            Ok(())
+        }
+        Some("gpus") => {
+            for (index, gpu) in gpu::choose::gpus().iter().enumerate() {
+                let facts = [(index == 0, "chosen unless the settings name another"), (gpu.compositor, "draws the desktop"), (gpu.codecs.is_empty(), "can't encode")];
+                let facts: Vec<_> = facts.iter().filter(|(is, _)| *is).map(|(_, fact)| *fact).collect();
+                println!("{}  {}  {:?}  {}", gpu.node, gpu.name, gpu.codecs, facts.join(", "));
             }
             Ok(())
         }
@@ -193,7 +202,7 @@ fn capture_test(args: &[String]) -> Result<()> {
             ten_bit: hdr,
             hdr_metadata: metadata,
             color: if hdr {streetlight_proto::control::ColorSpace::Hdr10}else{streetlight_proto::control::ColorSpace::Sdr709},
-            render_node: settings.render_node,
+            render_node: gpu::choose::resolve(&settings.render_node)?,
             rc_mode: settings.rc_mode,
         },
         force_idr: Default::default(),

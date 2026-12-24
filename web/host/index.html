@@ -118,7 +118,7 @@
     <h2>Settings</h2>
     <form class="grid2" id="settings">
       <label for="host_name">Host name</label><input id="host_name">
-      <label for="render_node">GPU render node</label><input id="render_node">
+      <label for="render_node">GPU</label><select id="render_node"><option value="">Automatic</option></select>
       <label for="max_bitrate_kbps">Max bitrate (kbps)</label><input id="max_bitrate_kbps" type="number" min="1000" step="1000">
       <label for="rc_mode">Rate control</label>
       <select id="rc_mode"><option>VBR</option><option>CBR</option><option>QVBR</option></select>
@@ -578,8 +578,18 @@ async function loadWake() {
     : `Viewers may be able to wake this PC. ${cards.map(card => card.name).join(" and ")} doesn't say whether it can.`);
 }
 
+async function loadGpus() {
+  // Portal mode has no list of them.
+  const gpus = await api("/api/gpus").catch(() => []);
+  const options = [["", gpus.length ? `Automatic (${gpus[0].name})` : "Automatic"],
+    ...gpus.map(gpu => [gpu.node, `${gpu.name}${gpu.codecs.length ? "" : ", can't encode"}`])];
+  if (settings.render_node && !gpus.some(gpu => gpu.node === settings.render_node)) options.push([settings.render_node, settings.render_node]);
+  $("render_node").replaceChildren(...options.map(([value, name]) => new Option(name, value)));
+}
+
 async function loadSettings() {
   settings = await api("/api/settings");
+  await loadGpus();
   savedCommands = commands();
   for (const k of ["host_name", "render_node", "max_bitrate_kbps", "rc_mode", "game_keepalive_secs"]) $(k).value = settings[k];
   for (const k of ["private_audio", "lock_after_remote", "start_locked", "notify_connections"]) $(k).checked = settings[k];

@@ -14,6 +14,7 @@ pub fn config_dir() -> PathBuf {
 #[serde(default)]
 pub struct Settings {
     pub host_name: String,
+    /// The GPU that captures and encodes; empty chooses the one that draws the desktop (HOST-2)
     pub render_node: String,
     /// Upper bound applied to client bitrate requests.
     pub max_bitrate_kbps: u32,
@@ -85,7 +86,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             host_name: hostname(),
-            render_node: "/dev/dri/renderD128".into(),
+            render_node: String::new(),
             max_bitrate_kbps: 300_000,
             rc_mode: "VBR".into(),
             embed_cursor: true,
