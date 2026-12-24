@@ -48,6 +48,7 @@
   .app-cell { position: relative; display: grid; }
   .gear { position: absolute; top: 8px; right: 8px; width: 34px; height: 34px; border: 0; border-radius: 50%; cursor: pointer;
     background: rgb(0 0 0 / .55); color: #fff; font-size: 17px; line-height: 1; }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: .01s !important; transition: none !important; } }
   .app-tile.running { outline: 3px solid var(--ok); outline-offset: -3px; }
   .app-tile.art { min-height: 0; aspect-ratio: 460 / 215; background:
     linear-gradient(180deg, transparent 45%, #000b), var(--art) center / cover no-repeat, #1a1f29; }
@@ -81,9 +82,9 @@
 </style>
 </head>
 <body class="ui">
-<div id="app"></div>
+<main id="app"></main>
 <div id="panel" role="dialog" aria-label="Clipboard and chat"></div>
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 
 <script>
 /* ---- Native bridge (identical on WebKitGTK and WKWebView) ---------------------------- */
@@ -194,7 +195,7 @@ let current = {}, connected = null, activeApp = null, flow = 0;
 async function showHosts() {
   connected = null;
   current = {};
-  const manual = h("input", { type: "text", placeholder: "Host address (e.g. 192.168.1.20) or pairing link", enterkeyhint: "go",
+  const manual = h("input", { type: "text", "aria-label": "Host address or pairing link", placeholder: "Host address (e.g. 192.168.1.20) or pairing link", enterkeyhint: "go",
     onkeydown: e => { if (e.key === "Enter" && manual.value.trim()) connect(manual.value.trim()); } });
   const list = h("div", { class: "grid" }, h("div", { class: "muted" }, h("span", { class: "spinner" }), "  Looking for hosts…"));
   screen("Streetlight", "Hosts",
@@ -264,8 +265,8 @@ async function testNetwork(host, button) {
 
 function editHost(host) {
   current = {back:showHosts};
-  const name = h("input", {type:"text", value:host.name, placeholder:"Saved name"});
-  const address = h("input", {type:"text", value:host.addr, placeholder:"Hostname or IP"});
+  const name = h("input", {type:"text", value:host.name, "aria-label":"Saved name", placeholder:"Saved name"});
+  const address = h("input", {type:"text", value:host.addr, "aria-label":"Hostname or IP", placeholder:"Hostname or IP"});
   screen("Edit saved host", host.name, name, address, h("p", {class:"hint"}, "The saved identity must match the host at the new address."),
     h("div", {class:"row"}, h("button", {class:"btn", onclick:showHosts}, "Cancel"),
       h("button", {class:"btn primary", onclick:async () => {
@@ -688,7 +689,7 @@ function filesPanel(f, run, say) {
 function chatPanel(id, say) {
   const log = h("div", { class: "chat-log", "aria-live": "polite" },
     h("p", { class: "muted" }, "No messages yet. Messages stay in this session."));
-  const input = h("input", { type: "text", placeholder: "Message the host", onkeydown: e => { if (e.key === "Enter") send(); } });
+  const input = h("input", { type: "text", "aria-label": "Message the host", placeholder: "Message the host", onkeydown: e => { if (e.key === "Enter") send(); } });
   const sendButton = h("button", { class: "btn primary", onclick: () => send() }, "Send");
   let after = 0, shown = 0, closed = false, offline = false;
   const end = msg => { closed = true; input.disabled = sendButton.disabled = true; say(msg); };
