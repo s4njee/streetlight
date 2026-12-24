@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn tells_vpns_and_leaves_out_what_no_one_else_can_reach() {
         let vpn = |name: &str, address: &str| route(name, address.parse().unwrap()).map(|r| r.vpn);
-        assert_eq!(vpn("enp18s0", "192.168.1.96"), Some(false));
+        assert_eq!(vpn("enp4s0", "192.168.1.30"), Some(false));
         assert_eq!(vpn("en0", "2001:db8::5"), Some(false));
         assert_eq!(vpn("tailscale0", "100.101.102.103"), Some(true));
         assert_eq!(vpn("utun4", "100.64.0.1"), Some(true));

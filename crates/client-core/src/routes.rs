@@ -380,21 +380,21 @@ mod tests {
     }
 
     fn saved(routes: &[(&str, bool)]) -> crate::store::KnownHost {
-        serde_json::from_value(serde_json::json!({ "fingerprint": "fp", "name": "PC", "last_addr": "192.168.1.96:47800",
+        serde_json::from_value(serde_json::json!({ "fingerprint": "fp", "name": "PC", "last_addr": "192.168.1.30:47800",
             "routes": routes.iter().map(|(address, vpn)| serde_json::json!({ "address": address, "vpn": vpn })).collect::<Vec<_>>() })).unwrap()
     }
 
     #[test]
     fn a_saved_hosts_other_addresses_are_tried_nearest_first() {
-        let host = saved(&[("192.168.1.96", false), ("10.1.0.5", false), ("100.64.0.8", true)]);
+        let host = saved(&[("192.168.1.30", false), ("10.1.0.5", false), ("100.64.0.8", true)]);
         let network = |address: &str| streetlight_proto::wake::LocalNetwork { address: address.parse().unwrap(), mask: "255.255.255.0".parse().unwrap() };
         let to = |first: &[&str], networks: &[streetlight_proto::wake::LocalNetwork]| {
             let first: Vec<SocketAddr> = first.iter().map(|a| a.parse().unwrap()).collect();
             known_routes_on(&host, &first, networks).into_iter().map(|a| a.to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(to(&["100.64.0.8:47800"], &[network("10.1.0.20")]), ["192.168.1.96:47800", "10.1.0.5:47800"]);
-        assert_eq!(to(&[], &[network("10.1.0.20")]), ["192.168.1.96:47800", "10.1.0.5:47800", "100.64.0.8:47800"]);
-        assert_eq!(to(&["192.168.1.96:5000"], &[])[1], "10.1.0.5:5000", "the same port everywhere");
+        assert_eq!(to(&["100.64.0.8:47800"], &[network("10.1.0.20")]), ["192.168.1.30:47800", "10.1.0.5:47800"]);
+        assert_eq!(to(&[], &[network("10.1.0.20")]), ["192.168.1.30:47800", "10.1.0.5:47800", "100.64.0.8:47800"]);
+        assert_eq!(to(&["192.168.1.30:5000"], &[])[1], "10.1.0.5:5000", "the same port everywhere");
     }
 
     #[tokio::test]
