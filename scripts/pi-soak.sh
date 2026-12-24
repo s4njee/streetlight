@@ -46,7 +46,7 @@ timeout "$((SECONDS_TO_RUN+55))" ssh -o BatchMode=yes "$PI" "$remote" > "$S/clie
 for _ in {1..120}; do
     ssh -o BatchMode=yes "$PI" "head -n 30 '$R/client.log' 2>/dev/null" > "$S/startup.log" || true
     pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/startup.log" | head -1)
-    if [[ -n $pin ]]; then ./target/release/streetlight-host pair "$pin" >> "$S/pair.log" || true; fi
+    if [[ -n $pin ]]; then ./target/release/streetlight-host pair "$pin" --control >> "$S/pair.log" || true; fi
     if rg -q '^stream:' "$S/startup.log"; then break; fi
     kill -0 "$CP" 2>/dev/null || { cat "$S/startup.log"; cat "$S/client.ssh.log"; exit 1; }
     sleep .1

@@ -55,7 +55,7 @@ for mode in "${MODES[@]}"; do
         ssh -o BatchMode=yes "$PI" "cat '$R/$mode.log' 2>/dev/null" > "$S/$mode.log" || true
         if [[ $mode == decode1080 ]]; then
             pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/$mode.log" | head -1)
-            if [[ -n $pin ]]; then ./target/release/streetlight-host pair "$pin" >> "$S/pair.log" || true; fi
+            if [[ -n $pin ]]; then ./target/release/streetlight-host pair "$pin" --control >> "$S/pair.log" || true; fi
         fi
         if rg -q '^stream:' "$S/$mode.log"; then break; fi
         kill -0 "$CP" 2>/dev/null || { cat "$S/$mode.log"; cat "$S/$mode.ssh.log"; exit 1; }

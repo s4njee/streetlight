@@ -70,7 +70,7 @@ V=(./target/release/streetlight-client 127.0.0.1 --windowed --no-input --no-audi
 timeout 40 "${V[@]}" --dump "$S/pair.hevc" --seconds 2 --size 1280x720 > "$S/pair.log" 2>&1 & CP=$!
 for _ in {1..100}; do
     pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/pair.log" | head -1)
-    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" | grep -q 'PIN accepted'; then break; fi
+    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" --control | grep -q 'PIN accepted'; then break; fi
     sleep .1
 done
 wait "$CP" || fail "pairing"

@@ -2,6 +2,7 @@
 pub mod adaptive;
 pub mod chat;
 pub mod control;
+pub mod history;
 pub mod media;
 pub mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

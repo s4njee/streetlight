@@ -62,7 +62,7 @@ timeout 30 ./target/release/streetlight-client 127.0.0.1 --windowed --no-input -
 for _ in {1..100}; do
     pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/video.log" | head -1)
     if [[ -n $pin ]]; then
-        if ./target/release/streetlight-host pair "$pin" | tee "$S/pair.log" | rg -q 'PIN accepted'; then break; fi
+        if ./target/release/streetlight-host pair "$pin" --control | tee "$S/pair.log" | rg -q 'PIN accepted'; then break; fi
     fi
     kill -0 "$CP"; sleep .1
 done

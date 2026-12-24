@@ -88,7 +88,7 @@ check "$(own)" 2 "the PC starts with its two monitors on"
 viewer pair --seconds 1
 for _ in {1..100}; do
     pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/pair.log" | head -1)
-    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" | grep -q 'PIN accepted'; then break; fi
+    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" --control | grep -q 'PIN accepted'; then break; fi
     sleep .1
 done
 finished || true

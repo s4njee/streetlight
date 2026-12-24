@@ -18,6 +18,7 @@ use crate::clipboard::DesktopClipboard;
 use crate::placement::{self, Placement};
 use crate::video::{VideoConfig, VideoPipeline};
 use streetlight_host_core::desktop::{DesktopPlatform, LockKey, Service, StreamFormat};
+use streetlight_host_core::history::VisitKind;
 use streetlight_proto::control::{
     AppDetails, ClipboardAction, ClipboardReply, Codec, CurtainMode, DisplayInfo, DisplayList,
     DisplayTarget, InputEvent,
@@ -53,6 +54,7 @@ pub fn hardware_encode_profiles(render_node: &str) -> Result<Vec<VideoProfile>> 
 pub struct Kde {
     /// Viewers recording, shown on the desktop (DESK-15)
     notices: super::notice::Notices,
+    notify_connections: AtomicBool,
     /// The PC's microphone while a viewer's is on (GAME-10)
     microphone: Mutex<Option<crate::audio::Microphone>>,
     lock: Arc<super::lock::Watch>,
@@ -454,6 +456,7 @@ impl Kde {
         );
         Ok(Self {
             notices: Default::default(),
+            notify_connections: Default::default(),
             microphone: Mutex::new(None),
             lock: super::lock::Watch::start(),
             lock_keys: Default::default(),
@@ -496,6 +499,7 @@ impl Kde {
         self.embed_cursor.store(settings.embed_cursor, Ordering::Relaxed);
         *self.rc_mode.lock().unwrap() = settings.rc_mode.clone();
         self.lock_again.store(settings.lock_after_remote, Ordering::Relaxed);
+        self.notify_connections.store(settings.notify_connections, Ordering::Relaxed);
         *self.keep_game.lock().unwrap() = Duration::from_secs(settings.game_keepalive_secs.into());
         *self.keep_desk.lock().unwrap() = Duration::from_secs(settings.reconnect_grace_secs.into());
     }
@@ -1574,6 +1578,17 @@ impl DesktopPlatform for Kde {
     fn shows_recording(&self) -> bool { true }
 
     fn recording(&self, viewer: &str, on: bool) { self.notices.recording(viewer, on); }
+
+    fn joined(&self, viewer: &str, kind: VisitKind, control: bool) {
+        if !self.notify_connections.load(Ordering::Relaxed) { return; }
+        let (doing, body) = match kind {
+            VisitKind::Stream if control => ("sees and controls this PC", "It is streaming through Streetlight."),
+            VisitKind::Stream => ("sees this PC", "It is streaming through Streetlight, without the keyboard and mouse."),
+            VisitKind::Watch => ("watches this PC", "The viewer in control let it in, through Streetlight."),
+            VisitKind::Input => ("is this PC's trackpad and keyboard", "It is connected through Streetlight, without the picture."),
+        };
+        self.notices.say_with("video-display", format!("{viewer} {doing}"), body);
+    }
 
     fn supports_microphone(&self) -> bool { true }
 

@@ -340,7 +340,18 @@ impl AppState {
 pub async fn run(state: Arc<AppState>, port: u16) -> Result<()> {
     let endpoint = hostwire::bind(&state.identity, port)?;
     tracing::info!("control server on UDP {port}, host fingerprint {}", pair::fingerprint_hex(&state.identity.fingerprint()));
-    hostwire::serve(state, endpoint).await;
+    let expiring = state.clone();
+    let expiry = async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let expired: Vec<_> = expiring.trust.lock().unwrap().clients.iter().filter(|c| c.expired()).map(|c| c.fingerprint.clone()).collect();
+            for fp in expired {
+                if let Err(error) = expiring.set_device(&fp, None) { tracing::warn!("could not forget a device whose access expired: {error:#}"); }
+            }
+        }
+    };
+    tokio::select! { () = hostwire::serve(state, endpoint) => {}, () = expiry => {} }
     Ok(())
 }
 
@@ -349,9 +360,9 @@ impl Host for AppState {
     fn name(&self) -> String { self.settings.lock().unwrap().host_name.clone() }
     fn is_trusted(&self, fp: &str) -> bool { self.trust.lock().unwrap().is_trusted(fp) }
     fn device_permissions(&self, fp: &str) -> Option<Permissions> {
-        self.trust.lock().unwrap().clients.iter().find(|client| client.fingerprint == fp).map(|c| c.permissions)
+        self.trust.lock().unwrap().clients.iter().find(|client| client.fingerprint == fp && !client.expired()).map(|c| c.permissions)
     }
-    fn new_device_permissions(&self) -> Permissions { Permissions::legacy() }
+    fn new_device_permissions(&self) -> Permissions { Permissions::basic(true, false, true) }
     fn sharing_allowed(&self) -> bool { self.sharing.load(Ordering::Acquire) }
     fn capabilities(&self) -> DesktopCapabilities {
         let node = self.settings.lock().unwrap().render_node.clone();
@@ -1048,6 +1059,7 @@ mod tests {
             curtain: false,
             unlock: false,
             microphone: false,
+            expires_at: None,
         });
         let server = quinn::Endpoint::server(net::desktop_server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = server.local_addr().unwrap();
@@ -1121,7 +1133,7 @@ mod tests {
     async fn connect(state: Arc<AppState>, id: u64, trusted: bool) -> (quinn::Endpoint, quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let client_id = identity();
         if trusted {
-            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), certificate_der: Vec::new(), paired_at: 0, permissions: Permissions::legacy(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false, microphone: false });
+            state.trust.lock().unwrap().clients.push(PairedClient { name: "test".into(), fingerprint: pair::fingerprint_hex(&client_id.fingerprint()), certificate_der: Vec::new(), paired_at: 0, permissions: Permissions::legacy(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false, microphone: false, expires_at: None });
         }
         let server = quinn::Endpoint::server(net::server_config(&state.identity).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();

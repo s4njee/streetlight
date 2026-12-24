@@ -59,7 +59,7 @@ for mode in none random2 random10 burst reorder; do
             pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/$mode.log" | head -1)
             if [[ -n $pin ]]; then
                 # PairStart may still be in flight after printing the PIN.
-                if ./target/release/streetlight-host pair "$pin" | tee "$S/pair.log" | rg -q 'PIN accepted'; then break; fi
+                if ./target/release/streetlight-host pair "$pin" --control | tee "$S/pair.log" | rg -q 'PIN accepted'; then break; fi
             fi
         else break; fi
         kill -0 "$CP" 2>/dev/null || { cat "$S/$mode.log"; exit 1; }

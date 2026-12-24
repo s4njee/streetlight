@@ -45,6 +45,8 @@ pub struct Settings {
     /// The desktop starts locked, for a PC that signs in by itself: Plasma's `LockOnStart`. The
     /// host lets no device in before it has seen the lock.
     pub start_locked: bool,
+    /// A notification here when a device connects (TRUST-3)
+    pub notify_connections: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +102,7 @@ impl Default for Settings {
             reconnect_grace_secs: 90,
             lock_after_remote: true,
             start_locked: false,
+            notify_connections: true,
         }
     }
 }
@@ -147,6 +150,6 @@ impl Trust {
     }
 
     pub fn is_trusted(&self, fp: &str) -> bool {
-        self.clients.iter().any(|c| c.fingerprint == fp)
+        self.clients.iter().any(|c| c.fingerprint == fp && !c.expired())
     }
 }

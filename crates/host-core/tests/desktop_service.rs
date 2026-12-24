@@ -6,7 +6,8 @@
 use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use streetlight_client_core::{Client, ClientCaps, Codec, ColorSpace, ConnectOptions, DisplayRequest, MediaSink, StreamRequest, VideoFrame};
-use streetlight_host_core::desktop::{Config, DesktopPlatform, LockKey, Service, StreamFormat};
+use streetlight_host_core::history::VisitKind;
+use streetlight_host_core::desktop::{Approval, Config, DesktopPlatform, LockKey, Service, StreamFormat};
 use streetlight_proto::control::{AppDetails, ChatAction, ChatReply, ClipboardAction, ClipboardContent, ClipboardReply, CurtainMode, DisplayInfo, DisplayList, DisplayTarget, InputEvent, Permissions, WakeRelayReply, WakeTarget};
 
 #[derive(Default)]
@@ -56,6 +57,8 @@ struct Fake {
     resized: Mutex<Vec<(u64, u64, StreamFormat)>>,
     /// Viewers said to start or stop recording (DESK-15)
     notices: Mutex<Vec<(String, bool)>>,
+    /// Viewers said to be here, and whether they control (TRUST-3)
+    joined: Mutex<Vec<(VisitKind, bool)>>,
 }
 
 impl DesktopPlatform for Fake {
@@ -82,6 +85,7 @@ impl DesktopPlatform for Fake {
     }
     fn stop(&self, epoch: u64) { self.stopped.lock().unwrap().push(epoch); }
     fn shows_recording(&self) -> bool { true }
+    fn joined(&self, _viewer: &str, kind: VisitKind, control: bool) { self.joined.lock().unwrap().push((kind, control)); }
     fn recording(&self, viewer: &str, on: bool) { self.notices.lock().unwrap().push((viewer.to_owned(), on)); }
     fn supports_microphone(&self) -> bool { true }
     fn start_microphone(&self, viewer: &str) -> Result<(), String> { self.microphones.lock().unwrap().push((viewer.to_owned(), true)); Ok(()) }
@@ -1073,6 +1077,81 @@ fn new_devices_with_control_can_get_controllers_and_apps() {
     assert_eq!(grants(|config| (config.new_device_permissions, config.new_device_controllers_and_apps) = (Permissions::legacy(), true)), (true, true));
 }
 
+/// Pairs a new viewer with this answer, and gives its device as the host keeps it.
+fn paired_with(service: &Service, approval: Approval) -> (tempfile::TempDir, streetlight_host_core::control::PairedClient) {
+    let viewer = tempfile::tempdir().unwrap();
+    let (port, dir) = (service.port(), viewer.path().to_path_buf());
+    let pairing = std::thread::spawn(move || connect(port, &dir).pair("4821").unwrap());
+    wait("pairing prompt", || service.status().pending.is_some());
+    assert!(service.approve(service.status().pending.unwrap().owner, Approval { pin: "4821".into(), remember: true, ..approval }));
+    assert!(pairing.join().unwrap());
+    (viewer, service.status().devices.pop().unwrap())
+}
+
+#[test]
+fn the_answer_to_a_pairing_request_decides_control() {
+    for (default, control, expected) in [(false, None, false), (true, None, true), (false, Some(true), true), (true, Some(false), false)] {
+        let host = tempfile::tempdir().unwrap();
+        let mut config = Config::new("answers", host.path(), 640, 360);
+        (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+        config.new_device_permissions = Permissions::basic(true, default, true);
+        config.new_device_controllers_and_apps = true;
+        let fake = Arc::new(Fake::default());
+        fake.has_apps.store(true, Ordering::Relaxed);
+        let service = Service::open(config, fake).unwrap();
+        let (_viewer, device) = paired_with(&service, Approval { control, ..Default::default() });
+        assert_eq!((device.permissions, device.gamepad, device.apps), (Permissions::basic(true, expected, true), expected, expected));
+        assert_eq!(device.expires_at, None);
+    }
+}
+
+#[test]
+fn a_device_kept_for_a_time_is_cut_off_and_forgotten_when_it_is_over() {
+    let host = tempfile::tempdir().unwrap();
+    let mut config = Config::new("a while", host.path(), 640, 360);
+    (config.loopback_only, config.control_port, config.media_port, config.audio) = (true, 0, 0, false);
+    let fake = Arc::new(Fake::default());
+    let service = Service::open(config, fake.clone()).unwrap();
+    let (viewer, device) = paired_with(&service, Approval { keep_secs: Some(3600), ..Default::default() });
+    assert_eq!(device.expires_at, Some(device.paired_at + 3600));
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let epoch = fake.started.lock().unwrap().last().unwrap().0;
+
+    // More time, then no end, then a moment.
+    service.set_device_expiry(&device.fingerprint, Some(7200)).unwrap();
+    assert!(service.status().devices[0].expires_at.unwrap() >= device.paired_at + 7200);
+    service.set_device_expiry(&device.fingerprint, None).unwrap();
+    assert_eq!(service.status().devices[0].expires_at, None);
+    assert!(fake.stopped.lock().unwrap().is_empty(), "a new time leaves the stream alone");
+    service.set_device_expiry(&device.fingerprint, Some(1)).unwrap();
+    wait("the device to be forgotten", || service.status().devices.is_empty());
+    wait("its stream to end", || fake.stopped.lock().unwrap().contains(&epoch));
+    assert!(!connect_with_welcome(service.port(), viewer.path()).1.paired);
+    assert!(service.set_device_expiry(&device.fingerprint, Some(60)).is_err());
+}
+
+#[test]
+fn visits_are_kept_with_their_access_and_told_once() {
+    let fake = Arc::new(Fake::default());
+    let (service, _host, viewer, fingerprint) = paired(&fake, |_| {});
+    assert!(service.history().is_empty(), "pairing alone is no visit");
+    let client = connect(service.port(), viewer.path());
+    client.start(small_request(), Count(Default::default())).unwrap();
+    let (visit, live) = service.history().remove(0);
+    assert!(live && visit.ended.is_none() && visit.control && visit.app.is_none());
+    assert_eq!((visit.kind, visit.fingerprint), (VisitKind::Stream, fingerprint));
+    client.stop();
+    wait("the visit to end", || !service.history()[0].1);
+    client.start(small_request(), Count(Default::default())).unwrap();
+    assert_eq!(service.history().len(), 1, "soon back: the same visit");
+    assert_eq!(*fake.joined.lock().unwrap(), [(VisitKind::Stream, true)]);
+    drop(client);
+    wait("the visit to end", || !service.history()[0].1);
+    service.clear_history().unwrap();
+    assert!(service.history().is_empty());
+}
+
 /// From the KDE host's tests: another viewer's start is refused before it touches the running
 /// capture, and chat answers only the current stream.
 #[test]
@@ -1869,6 +1948,11 @@ fn a_second_viewer_watches_asks_for_control_and_keeps_the_stream() {
     assert!(typed(&b, 35));
     b.stop();
     wait("the stream's end", || fake.stopped.lock().unwrap().len() == 1);
+    // Both were here, the second first as a watcher and then in control (TRUST-3).
+    let visits = service.history();
+    let of = |fingerprint: &str| visits.iter().filter(|(v, _)| v.fingerprint == fingerprint).map(|(v, _)| (v.kind, v.control)).collect::<Vec<_>>();
+    assert!(of(&first).contains(&(VisitKind::Stream, true)), "{visits:?}");
+    assert!(of(&second).contains(&(VisitKind::Watch, true)), "{visits:?}");
 }
 
 #[test]

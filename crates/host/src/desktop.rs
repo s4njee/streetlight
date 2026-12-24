@@ -111,8 +111,9 @@ fn config(settings: &Settings, kde: &Kde) -> Result<Config> {
     config.max_bitrate_kbps = settings.max_bitrate_kbps;
     config.adaptive_bitrate = settings.adaptive_bitrate;
     config.live_video_quality = true;
-    // Devices paired here have always been able to control (TRUST-1 decides whether that changes).
-    config.new_device_permissions = Permissions::legacy();
+    // Control is given in the answer to the pairing request (TRUST-1); without it a device sees and
+    // hears.
+    config.new_device_permissions = Permissions::basic(true, false, true);
     config.new_device_controllers_and_apps = true;
     config.mdns_txt.insert("v".into(), env!("CARGO_PKG_VERSION").into());
     config.files = true;

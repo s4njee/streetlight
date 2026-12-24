@@ -23,6 +23,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{adaptive::Controller, control::{self, Host, PairPrompt, PairedClient, Pairing}, media::{MediaMsg, MediaServer, SessionKeys}};
 use crate::chat::{ChatRoom, LocalRequest as LocalChat};
+use crate::history::{History, Visit, VisitKind};
+pub use crate::control::Approval;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use crate::transfer::SessionFiles;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -114,6 +116,9 @@ pub trait DesktopPlatform: Send + Sync + 'static {
     fn shows_recording(&self) -> bool { false }
     /// Viewer `viewer` started or stopped saving the stream: say so on the host's desktop.
     fn recording(&self, _viewer: &str, _on: bool) {}
+    /// Viewer `viewer` is here, with the keyboard and mouse if `control`: say so on the host's
+    /// desktop (TRUST-3). Not called for one back from a dropout.
+    fn joined(&self, _viewer: &str, _kind: VisitKind, _control: bool) {}
     /// Whether this computer can have a microphone that plays a viewer's (GAME-10).
     fn supports_microphone(&self) -> bool { false }
     /// Makes that microphone, for `viewer`, and shows the host's user that it's on.
@@ -496,6 +501,7 @@ struct State {
     identity: Identity,
     pairing: Pairing,
     trust: Mutex<Vec<PairedClient>>,
+    history: History,
     /// `clients.json` was written by the KDE host (`{"clients": [...]}`); keep that form.
     trust_wrapped: bool,
     wake_sent: Mutex<BTreeMap<String, Instant>>,
@@ -656,7 +662,37 @@ impl State {
         }
     }
 
+    /// Unpairs the devices whose time is over, which ends their connections (TRUST-4).
+    fn forget_expired(&self) {
+        let expired: Vec<_> = self.trust.lock().unwrap().iter().filter(|c| c.expired()).cloned().collect();
+        for device in expired {
+            tracing::info!(device = %device.name, "its access has expired");
+            if let Err(error) = self.replace_device(&device.fingerprint, None, None, None, None, None) {
+                tracing::warn!(device = %device.name, "could not forget the device: {error:#}");
+            }
+        }
+    }
+
+    /// Notes that connection `owner` is here (TRUST-3).
+    fn visits(&self, owner: u64, device: &str, fingerprint: &str, kind: VisitKind, control: bool, app: Option<&str>) {
+        let visit = Visit { device: device.into(), fingerprint: fingerprint.into(), kind, control, app: app.map(str::to_owned),
+            started: crate::history::now(), ended: None };
+        if self.history.began(owner, visit) { self.platform.joined(device, kind, control); }
+    }
+
+    /// Ends the visits of the viewers no longer in the room.
+    fn end_visits(&self) {
+        let here: Vec<u64> = self.session.lock().unwrap().iter()
+            .flat_map(|s| std::iter::once(s.owner).chain(s.watchers.iter().map(|w| w.owner))).collect();
+        self.history.ended_except(&here);
+    }
+
     fn stop_locked(&self, owner: Option<u64>, reason: SessionEnd) {
+        self.end_stream(owner, reason);
+        self.end_visits();
+    }
+
+    fn end_stream(&self, owner: Option<u64>, reason: SessionEnd) {
         if let Some(owner) = owner && self.leave_room(owner, reason) { return; }
         let session = {
             let mut s = self.session.lock().unwrap();
@@ -723,9 +759,9 @@ impl Host for State {
     fn identity(&self) -> &Identity { &self.identity }
     fn name(&self) -> String { self.config.name.clone() }
     fn pairing(&self) -> &Pairing { &self.pairing }
-    fn is_trusted(&self, fp: &str) -> bool { self.trust.lock().unwrap().iter().any(|p| p.fingerprint == fp) }
+    fn is_trusted(&self, fp: &str) -> bool { self.trust.lock().unwrap().iter().any(|p| p.fingerprint == fp && !p.expired()) }
     fn device_permissions(&self, fp: &str) -> Option<Permissions> {
-        self.trust.lock().unwrap().iter().find(|c| c.fingerprint == fp).map(|c| c.permissions)
+        self.trust.lock().unwrap().iter().find(|c| c.fingerprint == fp && !c.expired()).map(|c| c.permissions)
     }
     fn new_device_permissions(&self) -> Permissions { self.config.new_device_permissions }
     fn sharing_allowed(&self) -> bool { !self.paused.load(Ordering::Acquire) }
@@ -1005,8 +1041,14 @@ impl Host for State {
             self.stop_locked(Some(owner), SessionEnd::Replaced);
             bail!("this device is not allowed to control the desktop");
         }
-        self.session.lock().unwrap().as_mut().unwrap().ready = true;
+        let client = {
+            let mut session = self.session.lock().unwrap();
+            let session = session.as_mut().unwrap();
+            session.ready = true;
+            session.client.clone()
+        };
         self.platform.session_ready(epoch, peer);
+        self.visits(owner, &client, fingerprint, VisitKind::Input, true, None);
         self.pairing.notify();
         Ok((epoch, access))
     }
@@ -1171,6 +1213,7 @@ impl Host for State {
 
     fn answer_viewer(&self, owner: u64, asker: u64, allow: bool) -> Result<()> {
         let _gate = self.lifecycle.lock().unwrap();
+        let mut joined = None;
         {
             let mut session = self.session.lock().unwrap();
             let s = session.as_mut().filter(|s| s.owner == owner).context("only the viewer in control can answer")?;
@@ -1202,8 +1245,10 @@ impl Host for State {
                     s.watchers.retain(|w| w.owner != asker);
                     self.media.unwatch(asker);
                 }
+                joined = s.watchers.iter().find(|w| w.owner == asker).map(|w| (w.client.clone(), w.fingerprint.clone()));
             }
         }
+        if let Some((client, fingerprint)) = joined { self.visits(asker, &client, &fingerprint, VisitKind::Watch, false, None); }
         self.settle_pads();
         self.settle_microphone();
         self.apply_if_locked();
@@ -1528,13 +1573,15 @@ impl State {
             tracing::warn!(asked, fps, "the capture gives fewer frames a second than asked for");
             self.fps.store(fps, Ordering::Release);
         }
-        {
+        let client = {
             let mut session = self.session.lock().unwrap();
             let session = session.as_mut().unwrap();
             if let Some(video) = session.video.as_mut() { video.format.fps = fps; }
             session.ready = true;
-        }
+            session.client.clone()
+        };
         self.platform.session_ready(epoch, peer);
+        self.visits(owner, &client, fingerprint, VisitKind::Stream, granted.control, app.as_ref().map(|app| app.name.as_str()));
         self.apply_if_locked();
         self.pairing.notify();
         Ok((StreamInfo { codec, color: req.color, width, height, fps, media_port: self.media.port,
@@ -1608,6 +1655,7 @@ impl State {
         s.asks.retain(|a| a.owner != new.owner);
         s.watchers.push(old);
         self.feedback.lock().unwrap().take();
+        if s.access.control { self.history.controls(s.owner); }
         tracing::info!(viewer = %s.client, "control handed over");
         Ok(())
     }
@@ -1761,7 +1809,7 @@ impl Service {
                 .map_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok())
             .flatten();
         let control = config.control;
-        let state = Arc::new(State { lock: Default::default(), pad_gate: Mutex::new(()), play_followers: Mutex::default(), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
+        let state = Arc::new(State { lock: Default::default(), pad_gate: Mutex::new(()), play_followers: Mutex::default(), history: History::open(&config.data_dir), config, platform, identity, trust: Mutex::new(trust), trust_wrapped, media,
             wake_sent: Mutex::default(),
             pairing: Pairing::new(watch::channel(0).0),
             session: Mutex::new(None), followers: Mutex::default(), recording: Mutex::default(), microphone: Mutex::default(), kept_files: Arc::default(), lifecycle: Mutex::new(()), audio: Mutex::new(None),
@@ -1771,6 +1819,18 @@ impl Service {
         let _ = state.lock.service.set(Arc::downgrade(&state));
         state.apply_lock();
         runtime.spawn(control::serve(state.clone(), endpoint.clone()));
+        let expiring = Arc::downgrade(&state);
+        runtime.spawn(async move {
+            // Short steps of the wall clock, as a timer stands still while the PC sleeps.
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                let Some(state) = expiring.upgrade() else { return };
+                if state.trust.lock().unwrap().iter().any(PairedClient::expired) {
+                    let _ = tokio::task::spawn_blocking(move || state.forget_expired()).await;
+                }
+            }
+        });
         Ok(Self { endpoint, state, runtime: Some(runtime), discovery })
     }
 
@@ -1857,6 +1917,31 @@ impl Service {
     pub fn respond(&self, owner: u64, pin: Option<&str>, remember: bool, guest_chat: bool) -> bool {
         self.state.pairing.respond_with_chat(Some(owner), pin.map(str::to_owned), remember, guest_chat)
     }
+
+    /// [`Self::respond`] with what the device may do and for how long.
+    pub fn approve(&self, owner: u64, approval: Approval) -> bool {
+        self.state.pairing.answer(Some(owner), Some(approval))
+    }
+
+    /// Keeps a trusted device for `keep_secs` from now, or until it is unpaired (TRUST-4).
+    pub fn set_device_expiry(&self, fingerprint: &str, keep_secs: Option<u64>) -> Result<()> {
+        let state = &self.state;
+        {
+            let mut guard = state.trust.lock().unwrap();
+            let mut next = guard.clone();
+            let device = next.iter_mut().find(|c| c.fingerprint == fingerprint && !c.expired()).context("paired device not found")?;
+            device.expires_at = keep_secs.map(|secs| crate::history::now().saturating_add(secs));
+            state.save_trust(&next)?;
+            *guard = next;
+        }
+        state.pairing.notify();
+        Ok(())
+    }
+
+    /// Who has connected, the newest first, and whether each still is (TRUST-3).
+    pub fn history(&self) -> Vec<(Visit, bool)> { self.state.history.visits() }
+
+    pub fn clear_history(&self) -> std::io::Result<()> { self.state.history.clear() }
 
     /// Changes a trusted device's permissions, or with `None` revokes it. Narrowing chat or file
     /// grants applies at once; other changes end the device's connection.

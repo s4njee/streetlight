@@ -28,7 +28,9 @@ const MICROPHONE: Doing = Doing { icon: "audio-input-microphone", on: "has its m
 
 impl Notices {
     /// Shows a note that goes by itself.
-    pub fn say(&self, summary: String, body: &'static str) {
+    pub fn say(&self, summary: String, body: &'static str) { self.say_with("system-lock-screen", summary, body); }
+
+    pub fn say_with(&self, icon: &'static str, summary: String, body: &'static str) {
         tracing::info!("{summary}");
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         runtime.spawn(async move {
@@ -36,7 +38,7 @@ impl Notices {
                 let bus = zbus::Connection::session().await?;
                 let hints = HashMap::from([("urgency", Value::from(1u8)), ("desktop-entry", Value::from("streetlight-host"))]);
                 bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify",
-                    &("Streetlight", 0u32, "system-lock-screen", summary.as_str(), body, Vec::<&str>::new(), hints, -1)).await
+                    &("Streetlight", 0u32, icon, summary.as_str(), body, Vec::<&str>::new(), hints, -1)).await
             };
             if let Err(error) = shown.await { tracing::warn!("could not show {summary:?}: {error}"); }
         });

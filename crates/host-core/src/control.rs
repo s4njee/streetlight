@@ -41,6 +41,31 @@ pub struct PairedClient {
     /// Its microphone may be the PC's while it's in control (GAME-10)
     #[serde(default)]
     pub microphone: bool,
+    /// When the host forgets the device, in seconds since 1970; None keeps it until it is unpaired
+    /// (TRUST-4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl PairedClient {
+    /// Its time is over, whether or not the host has forgotten it yet.
+    pub fn expired(&self) -> bool { self.expires_at.is_some_and(|at| at <= crate::history::now()) }
+}
+
+/// What the person at the host answers a pairing request with.
+#[derive(Clone, Debug, Default)]
+pub struct Approval {
+    /// The PIN the viewer shows
+    pub pin: String,
+    /// Keep the device, rather than let this connection only
+    pub remember: bool,
+    /// Chat, for a connection that isn't remembered
+    pub guest_chat: bool,
+    /// Whether a remembered device may use the keyboard and mouse; None leaves it to the host's
+    /// `new_device_permissions` (TRUST-1)
+    pub control: Option<bool>,
+    /// How many seconds a remembered device is kept for; None until it is unpaired (TRUST-4)
+    pub keep_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -50,7 +75,6 @@ pub struct PairPrompt {
     pub fingerprint: String,
 }
 
-struct Approval { pin: String, remember: bool, guest_chat: bool }
 struct PairGrant { remember: bool, guest_chat: bool }
 struct Pending { prompt: PairPrompt, pin: Option<oneshot::Sender<Approval>> }
 
@@ -90,11 +114,17 @@ impl Pairing {
     }
 
     pub fn respond_with_chat(&self, owner: Option<u64>, pin: Option<String>, remember: bool, guest_chat: bool) -> bool {
-        if pin.as_ref().is_some_and(|p| p.len() != 4 || !p.bytes().all(|b| b.is_ascii_digit())) { return false; }
+        self.answer(owner, pin.map(|pin| Approval { pin, remember, guest_chat, ..Default::default() }))
+    }
+
+    /// Answers the waiting request (the one from `owner`, or the only one): None refuses it. False
+    /// if there is none, or the PIN is not four digits.
+    pub fn answer(&self, owner: Option<u64>, approval: Option<Approval>) -> bool {
+        if approval.as_ref().is_some_and(|a| a.pin.len() != 4 || !a.pin.bytes().all(|b| b.is_ascii_digit())) { return false; }
         let mut pending = self.pending.lock().unwrap();
         let Some(p) = pending.as_mut().filter(|p| owner.is_none_or(|id| id == p.prompt.owner)) else { return false; };
         let Some(channel) = p.pin.take() else { return false; };
-        let responded = pin.is_none_or(|pin| channel.send(Approval { pin, remember, guest_chat: guest_chat && !remember }).is_ok());
+        let responded = approval.is_none_or(|a| channel.send(Approval { guest_chat: a.guest_chat && !a.remember, ..a }).is_ok());
         self.notify();
         responded
     }
@@ -910,10 +940,13 @@ async fn pair_client<H: Host>(state: &H, conn: &quinn::Connection, tx: &mut quin
     let key = side.finish(spake).filter(|k| k.verify(pair::CLIENT_ID, peer_fp, &host_fp, &mac));
     if let Some(key) = key {
         if approval.remember {
+            let mut permissions = state.new_device_permissions();
+            if let Some(control) = approval.control { permissions.control = control; }
+            let paired_at = crate::history::now();
             state.remember(PairedClient { name: prompt.client_name, fingerprint: prompt.fingerprint,
                 certificate_der: certificate.to_vec(),
-                paired_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                permissions: state.new_device_permissions().supported(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false, microphone: false })?;
+                paired_at, expires_at: approval.keep_secs.map(|secs| paired_at.saturating_add(secs)),
+                permissions: permissions.supported(), gamepad: false, apps: false, wake: false, curtain: false, unlock: false, microphone: false })?;
         }
         net::send_msg(tx, &HostMsg::PairResult { ok: true, mac: key.mac(pair::HOST_ID, peer_fp, &host_fp) }).await?;
         Ok(Some(PairGrant { remember: approval.remember, guest_chat: approval.guest_chat }))

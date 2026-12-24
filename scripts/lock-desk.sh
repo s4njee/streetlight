@@ -83,7 +83,7 @@ check "$(active)" locked "with Start locked on, the host locks it before it list
 probe pair & VP=$!
 for _ in {1..100}; do
     pin=$(sed -n 's/.*Pairing PIN: \([0-9]\{4\}\).*/\1/p' "$S/pair.log" | head -1)
-    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" | grep -q 'PIN accepted'; then break; fi
+    if [[ -n $pin ]] && ./target/release/streetlight-host pair "$pin" --control | grep -q 'PIN accepted'; then break; fi
     sleep .1
 done
 wait $VP || true

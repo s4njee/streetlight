@@ -557,7 +557,8 @@ mod tests {
         // The viewer's control connection comes from 127.0.0.1. Another machine is 127.0.0.2.
         server.begin(keys.clone(), "::ffff:127.0.0.1".parse().unwrap());
         let viewer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let other = UdpSocket::bind("127.0.0.2:0").unwrap();
+        // macOS has only 127.0.0.1 unless someone adds the rest.
+        let Ok(other) = UdpSocket::bind("127.0.0.2:0") else { return eprintln!("skipped: no second loopback address") };
         let peer = || server.peer(FIRST_VIEWER);
         let mut checked = 0;
         let mut send = |from: &UdpSocket, packet: &[u8]| {

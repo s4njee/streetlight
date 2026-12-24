@@ -22,6 +22,7 @@ use streetlight_proto::pair;
 use crate::config::Settings;
 use crate::files;
 use crate::server::AppState;
+use streetlight_host_core::control::Approval;
 
 #[derive(Embed)]
 #[folder = "../../web/host/"]
@@ -205,15 +206,51 @@ struct PinBody {
     owner: Option<u64>,
     remember: Option<bool>,
     guest_chat: Option<bool>,
+    /// The device may use the keyboard and mouse (TRUST-1). Absent: only see and hear.
+    control: Option<bool>,
+    /// Forget the device after so many seconds (TRUST-4)
+    keep_secs: Option<u64>,
+}
+
+impl PinBody {
+    /// None without a PIN: a refusal.
+    fn approval(self) -> Option<Approval> {
+        Some(Approval { pin: self.pin?, remember: self.remember.unwrap_or(true), guest_chat: self.guest_chat.unwrap_or(false),
+            control: self.control, keep_secs: self.keep_secs })
+    }
+}
+
+/// What `streetlight-host pair` gives the device.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PairAccess { pub control: bool, pub keep_secs: Option<u64> }
+
+impl PairAccess {
+    pub fn from_args(args: &[String]) -> Option<Self> {
+        let mut access = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--control" => access.control = true,
+                "--for" => access.keep_secs = Some(duration_secs(args.next()?)?),
+                _ => return None,
+            }
+        }
+        Some(access)
+    }
+}
+
+/// `30m`, `8h` or `7d`, in seconds.
+fn duration_secs(text: &str) -> Option<u64> {
+    let unit = match text.chars().last()? { 'm' => 60, 'h' => 3600, 'd' => 86_400, _ => return None };
+    text[..text.len() - 1].parse::<u64>().ok()?.checked_mul(unit).filter(|&secs| secs > 0)
 }
 
 async fn submit_pin(
     State(s): State<Arc<AppState>>,
     Json(b): Json<PinBody>,
 ) -> Json<serde_json::Value> {
-    let ok = b.pin.is_some() || b.owner.is_some();
-    Json(json!({ "ok": ok && s.pairing.respond_with_chat(
-        b.owner, b.pin, b.remember.unwrap_or(true), b.guest_chat.unwrap_or(false)) }))
+    let (ok, owner) = (b.pin.is_some() || b.owner.is_some(), b.owner);
+    Json(json!({ "ok": ok && s.pairing.answer(owner, b.approval()) }))
 }
 
 async fn chat(State(s): State<Arc<AppState>>, Json(request): Json<streetlight_host_core::chat::LocalRequest>)
@@ -323,8 +360,9 @@ fn app_commands(settings: &Settings) -> std::collections::BTreeMap<String, Vec<L
 }
 
 /// `streetlight-host pair 1234` — submit a PIN to a running host without a browser.
-pub fn submit_pin_cli(pin: &str, port: u16) -> anyhow::Result<bool> {
-    Ok(local_post(port, "/api/pair", json!({ "pin": pin }))?["ok"].as_bool().unwrap_or(false))
+pub fn submit_pin_cli(pin: &str, access: &PairAccess, port: u16) -> anyhow::Result<bool> {
+    let body = json!({ "pin": pin, "control": access.control, "keep_secs": access.keep_secs });
+    Ok(local_post(port, "/api/pair", body)?["ok"].as_bool().unwrap_or(false))
 }
 
 pub fn files_cli(args: &[String], port: u16) -> anyhow::Result<()> {
@@ -402,6 +440,8 @@ pub async fn run_desktop(host: Arc<crate::desktop::Host>, port: u16) -> anyhow::
         .route("/api/sign-in", get(service_sign_in))
         .route("/api/library", get(service_library))
         .route("/api/game/quit", post(service_quit_game))
+        .route("/api/history", get(service_history).delete(service_clear_history))
+        .route("/api/clients/{fp}/expiry", post(service_expiry))
         .fallback(get(static_file).with_state(token))
         .with_state(host)
         .layer(middleware::from_fn_with_state(api, guard));
@@ -450,7 +490,8 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
         "pending": pending,
         "clients": s.devices.iter().map(|d| json!({ "name": d.name, "fingerprint": d.fingerprint,
             "paired_at": d.paired_at, "permissions": d.permissions, "gamepad": d.gamepad, "apps": d.apps,
-            "curtain": d.curtain, "unlock": d.unlock, "microphone": d.microphone })).collect::<Vec<_>>(),
+            "curtain": d.curtain, "unlock": d.unlock, "microphone": d.microphone,
+            "expires_at": d.expires_at })).collect::<Vec<_>>(),
         // The grants beyond `permissions` this host offers
         "grants": { "gamepad": host.kde.accepts_gamepads(), "apps": host.kde.supports_apps(),
             "curtain": host.kde.supports_curtain(), "unlock": host.kde.supports_unlock(), "microphone": host.kde.supports_microphone() },
@@ -464,8 +505,11 @@ async fn service_status(State(host): State<Arc<crate::desktop::Host>>) -> Json<s
 /// without a PIN refuses it.
 async fn service_pin(State(host): State<Arc<crate::desktop::Host>>, Json(b): Json<PinBody>) -> Json<serde_json::Value> {
     let owner = b.owner.or_else(|| host.service.status().pending.map(|p| p.owner));
-    let ok = owner.is_some_and(|owner| (b.pin.is_some() || b.owner.is_some())
-        && host.service.respond(owner, b.pin.as_deref(), b.remember.unwrap_or(true), b.guest_chat.unwrap_or(false)));
+    let answers = b.pin.is_some() || b.owner.is_some();
+    let ok = owner.is_some_and(|owner| answers && match b.approval() {
+        Some(approval) => host.service.approve(owner, approval),
+        None => host.service.respond(owner, None, false, false),
+    });
     Json(json!({ "ok": ok }))
 }
 
@@ -544,6 +588,36 @@ async fn service_device(State(host): ServiceHost, Path(fp): Path<String>, Json(p
     }
 }
 
+#[derive(Deserialize)]
+struct Expiry {
+    /// From now; null keeps the device until it is unpaired.
+    keep_secs: Option<u64>,
+}
+
+async fn service_expiry(State(host): ServiceHost, Path(fp): Path<String>, Json(expiry): Json<Expiry>) -> StatusCode {
+    if !host.service.status().devices.iter().any(|d| d.fingerprint == fp) { return StatusCode::NOT_FOUND; }
+    match tokio::task::spawn_blocking(move || host.service.set_device_expiry(&fp, expiry.keep_secs)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Who has connected, the newest first (TRUST-3).
+async fn service_history(State(host): ServiceHost) -> Json<serde_json::Value> {
+    Json(host.service.history().into_iter().map(|(visit, live)| {
+        let mut entry = json!(visit);
+        entry["live"] = live.into();
+        entry
+    }).collect())
+}
+
+async fn service_clear_history(State(host): ServiceHost) -> StatusCode {
+    match tokio::task::spawn_blocking(move || host.service.clear_history()).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 async fn service_unpair(State(host): ServiceHost, Path(fp): Path<String>) -> StatusCode {
     if !host.service.status().devices.iter().any(|d| d.fingerprint == fp) {
         return StatusCode::NOT_FOUND;
@@ -591,5 +665,20 @@ async fn service_save_settings(State(host): ServiceHost, Json(update): Json<Sett
     match tokio::task::spawn_blocking(move || host.save_settings(next)).await {
         Ok(Ok(restart)) => Json(json!({ "restart": restart })).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_arguments_give_control_and_time_only_when_asked() {
+        let parse = |args: &str| PairAccess::from_args(&args.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(parse(""), Some(PairAccess { control: false, keep_secs: None }));
+        assert_eq!(parse("--for 8h --control"), Some(PairAccess { control: true, keep_secs: Some(28_800) }));
+        for wrong in ["--for", "--for 8", "--for h", "--for 0m", "--for -1d", "--for 8é", "--for 99999999999999999999d", "--controls"] {
+            assert_eq!(parse(wrong), None, "{wrong}");
+        }
     }
 }

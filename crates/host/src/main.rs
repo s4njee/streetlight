@@ -10,7 +10,10 @@ use streetlight_proto::control::{CONTROL_PORT, Codec, MDNS_SERVICE, MEDIA_PORT, 
 const USAGE: &str = "usage:
   streetlight-host [serve]              run the host on KDE Plasma (QUIC 47800, media 47801, web UI 127.0.0.1:47990)
   streetlight-host serve --portal       run the host through the XDG desktop portal, for other desktops
-  streetlight-host pair <PIN>           approve a pending pairing with the PIN shown on the client
+  streetlight-host pair <PIN> [--control] [--for <time>]
+                                        approve a pending pairing with the PIN shown on the client: the device sees
+                                        and hears this PC, and uses its keyboard and mouse with --control; --for 30m,
+                                        8h or 7d forgets it after that time
   streetlight-host steam-run %command%  Steam launch options for a game the host may stream: runs it in the
                                         stream's headless gamescope, or as usual when no stream asked for it
   streetlight-host files status         inspect the active file exchange
@@ -33,8 +36,11 @@ fn main() -> Result<()> {
         Some("serve") if args.get(1).is_some_and(|a| a == "--portal") && args.len() == 2 => serve_portal(),
         Some("pair") => {
             let pin = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
-            if web::submit_pin_cli(pin, WEB_PORT)? {
-                println!("PIN accepted; the client will finish pairing.");
+            let access = web::PairAccess::from_args(&args[2..]).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+            if web::submit_pin_cli(pin, &access, WEB_PORT)? {
+                println!("PIN accepted; the client will finish pairing. It {} this PC{}.",
+                    if access.control { "sees and controls" } else { "sees, but doesn't control," },
+                    if access.keep_secs.is_some() { " until its time is over" } else { "" });
             } else {
                 println!("No pairing request is waiting (or the host isn't running).");
             }
