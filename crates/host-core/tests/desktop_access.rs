@@ -204,3 +204,45 @@ async fn apple_abi_cancel_releases_pending_pin_without_saving_a_host() {
     server.close(0u32.into(), b"done");
     service.await.unwrap();
 }
+
+/// Anyone on the network can connect before pairing (TRUST-5). Whatever they send, the host drops
+/// them at most, and goes on serving others.
+#[tokio::test(flavor = "multi_thread")]
+async fn noise_from_a_stranger_leaves_the_host_serving() {
+    use rand::{Rng, SeedableRng};
+    let state = Arc::new(Lab { identity: id(), pairing: Pairing::new(tokio::sync::watch::channel(0).0), rules: Mutex::new(None), starts: Mutex::new(vec![]) });
+    let server = control::bind(&state.identity, 0).unwrap();
+    let addr = ([127, 0, 0, 1], server.local_addr().unwrap().port()).into();
+    let service = tokio::spawn(control::serve(state.clone(), server.clone()));
+    let hello = streetlight_proto::control::encode(&ClientMsg::Hello { name: "stranger".into(), caps: caps() });
+    let mut random = rand::rngs::StdRng::seed_from_u64(4);
+    for round in 0..60 {
+        let mut viewer = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = id();
+        viewer.set_default_client_config(if round % 2 == 0 { net::desktop_client_config(&client) } else { net::client_config(&client) }.unwrap());
+        // The host may refuse one that comes too often; that is an answer too.
+        let Ok(conn) = viewer.connect(addr, "streetlight").unwrap().await else { continue };
+        let Ok((mut tx, _rx)) = conn.open_bi().await else { continue };
+        if round % 3 != 0 { let _ = tx.write_all(&hello).await; }
+        for _ in 0..random.random_range(1..12) {
+            let body: Vec<u8> = (0..random.random_range(0..200)).map(|_| random.random()).collect();
+            let length = match random.random_range(0..4) { 0 => u32::MAX, 1 => 0, _ => body.len() as u32 };
+            if tx.write_all(&length.to_le_bytes()).await.is_err() || tx.write_all(&body).await.is_err() { break; }
+            let _ = conn.send_datagram(body.into());
+        }
+        if round % 4 == 0 { let _ = tx.finish(); }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        conn.close(0u32.into(), b"");
+        viewer.wait_idle().await;
+    }
+    assert!(!service.is_finished(), "the host stopped serving");
+    assert!(state.starts.lock().unwrap().is_empty() && state.rules.lock().unwrap().is_none());
+    let mut viewer = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    viewer.set_default_client_config(net::desktop_client_config(&id()).unwrap());
+    let conn = viewer.connect(addr, "streetlight").unwrap().await.unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    net::send_msg(&mut tx, &ClientMsg::Hello { name: "viewer".into(), caps: caps() }).await.unwrap();
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), net::recv_msg::<HostMsg>(&mut rx)).await.unwrap().unwrap(), Some(HostMsg::Welcome { paired: false, .. })));
+    server.close(0u32.into(), b"done");
+    service.await.unwrap();
+}

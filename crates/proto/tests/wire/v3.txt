@@ -1,0 +1,23 @@
+streetlight/3
+
+ClientMsg
+  Hello#0{name: &str, caps: ClientCaps{codecs: [Hevc#1], hdr: bool, max_width: u32, max_height: u32, max_fps: u32, cursor_metadata: bool, audio_channels: u8}}
+  PairStart#1{client_name: &str, spake: [u8]}
+  PairConfirm#2{mac: [u8]}
+  ListApps#3
+  Start#4(StreamRequest{display: DisplayRequest{width: u32, height: u32, fps: u32, scale: f32, virtual_display: bool}, codec: Hevc#1, color: Hdr10#1, bitrate_kbps: u32, fec_percent: u16, max_shard_bytes: u16, pace_mbps: u32, app: Option<&str>})
+  Stop#5
+  RequestIdr#6
+  SetBitrate#7{kbps: u32}
+  Ping#8{client_us: u64}
+
+HostMsg
+  Welcome#0{host_name: &str, paired: bool, host_version: &str}
+  PairAwaitingPin#1
+  PairSpake#2{spake: [u8]}
+  PairResult#3{ok: bool, mac: [u8]}
+  Apps#4([AppInfo{id: &str, name: &str}])
+  StreamStarted#5(StreamInfo{codec: Hevc#1, color: Hdr10#1, width: u32, height: u32, fps: u32, media_port: u16, key: (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8), token: (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8), cursor_metadata: bool, audio_channels: u8, audio_sample_rate: u32})
+  StreamStopped#6{reason: &str}
+  Pong#7{client_us: u64, host_us: u64}
+  Error#8(&str)

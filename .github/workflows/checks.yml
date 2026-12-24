@@ -1,0 +1,78 @@
+# Builds and tests every part on every push (NOW-6). Wire changes fail crates/proto/tests/wire.rs.
+# What needs a real KDE session, GPU, phone or controller is in docs/TESTING.md, not here.
+name: Checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux:
+    name: Linux host and viewer
+    runs-on: ubuntu-latest
+    # As the tested hosts: FFmpeg 8, GTK 4.16 or newer
+    container: archlinux:latest
+    steps:
+      - run: >-
+          pacman -Syu --noconfirm --needed base-devel git rustup clang cmake ninja pkgconf gtk4 webkitgtk-6.0
+          ffmpeg libva libdrm mesa pipewire opus alsa-lib systemd-libs libxkbcommon wayland dbus nodejs python
+      - run: rustup default stable
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace --features streetlight-host-core/desktop,streetlight-client/webview
+      - name: A longer run of malformed input
+        run: SL_FUZZ_SECS=30 SL_FUZZ_SEED=$GITHUB_RUN_ID cargo test --locked --release -p streetlight-proto --test fuzz -- --nocapture
+      - name: Pages' scripts
+        run: node scripts/check-pages.mjs
+      - run: for f in scripts/*.sh clients/*/*.sh; do bash -n "$f"; done
+
+  windows:
+    name: Windows, shared crates
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: >-
+          cargo test --locked -p streetlight-proto -p streetlight-file-io -p streetlight-client-core
+          -p streetlight-host-core --features streetlight-host-core/desktop
+
+  apple:
+    name: Mac, iPhone and iPad
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - run: >-
+          cargo test --locked -p streetlight-proto -p streetlight-file-io -p streetlight-client-core
+          -p streetlight-host-core --features streetlight-host-core/desktop
+      - run: bash clients/macos/build.sh --checks
+      - run: rustup target add aarch64-apple-ios-sim
+      - run: bash build-rust.sh --simulator-only
+        working-directory: clients/ios
+      - run: >-
+          xcodegen && xcodebuild -project Streetlight.xcodeproj -scheme Streetlight
+          -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build-for-testing
+        working-directory: clients/ios
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: Swatinem/rust-cache@v2
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - run: cargo test --locked -p streetlight-client-android-jni --lib
+      - run: ./gradlew --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
+        working-directory: clients/android

@@ -1,0 +1,225 @@
+streetlight/4, besides what is in v3.txt
+
+ClientMsg
+  ListDisplays#9
+  StartDisplay#10(StreamRequest{display: DisplayRequest{width: u32, height: u32, fps: u32, scale: f32, virtual_display: bool}, codec: Hevc#1, color: Hdr10#1, bitrate_kbps: u32, fec_percent: u16, max_shard_bytes: u16, pace_mbps: u32, app: Option<&str>}, All#1)
+  VideoCapabilities#11([H264Main#1])
+  ListAppDetails#12
+  ListWakeTargets#13
+  SetVideoQuality#14{epoch: u64, bitrate_kbps: u32, fps: u32}
+  RelayWake#15([WakeTarget{address: &str, mac: (u8, u8, u8, u8, u8, u8)}])
+  StartCurtain#16(StreamRequest{display: DisplayRequest{width: u32, height: u32, fps: u32, scale: f32, virtual_display: bool}, codec: Hevc#1, color: Hdr10#1, bitrate_kbps: u32, fec_percent: u16, max_shard_bytes: u16, pace_mbps: u32, app: Option<&str>}, Option<All#1>, CurtainMode{local_input: bool})
+  StartInputOnly#17
+  SetPlayVideoQuality#18{epoch: u64, bitrate_kbps: u32, fps: u32}
+  ResizePlayVideo#19{epoch: u64, width: u32, height: u32}
+  AppArtwork#20(&str)
+  AppSession#21
+  QuitApp#22(&str)
+  ResizeDisplay#23{epoch: u64, width: u32, height: u32}
+  FollowViewers#24
+  Watch#25{request: StreamRequest{display: DisplayRequest{width: u32, height: u32, fps: u32, scale: f32, virtual_display: bool}, codec: Hevc#1, color: Hdr10#1, bitrate_kbps: u32, fec_percent: u16, max_shard_bytes: u16, pace_mbps: u32, app: Option<&str>}, full_chroma: bool}
+  AskControl#26
+  AnswerViewer#27{id: u64, allow: bool}
+  GiveControl#28{id: u64}
+  Recording#29(bool)
+  FollowLock#30
+  FollowPlayers#31
+  AskToPlay#32
+  LetPlay#33{id: u64, play: bool}
+  Microphone#34(bool)
+  ListRoutes#35
+  TestNetwork#36{run: u32, kbps: u32}
+
+HostMsg
+  DesktopCapabilities#9(DesktopCapabilities{codecs: [Hevc#1], mirror: bool, virtual_display: bool, keyboard_mouse: bool, touch: bool, gamepad: bool, audio: bool, extensions: [u16]})
+  SessionAccess#10(Permissions{view: bool, control: bool, audio: bool, clipboard_read: bool, clipboard_write: bool, file_send: bool, file_receive: bool, chat: bool})
+  Displays#11(DisplayList{displays: [DisplayInfo{id: &str, name: &str, x: i32, y: i32, width: u32, height: u32, pixel_width: u32, pixel_height: u32, rotation: u16}], default_id: Option<&str>, all: bool, max_width: u32, max_height: u32})
+  VideoCapabilities#12([H264Main#1])
+  AppDetails#13([AppDetails{id: &str, name: &str, launch_uri: Option<&str>, artwork_url: Option<&str>}])
+  WakeTargets#14([WakeTarget{address: &str, mac: (u8, u8, u8, u8, u8, u8)}])
+  WakeRelayResult#15(NoMatchingLan#1)
+  InputOnlyStarted#16{epoch: u64}
+  AppArtwork#17(AppArtwork{id: &str, image: Option<[u8]>})
+  AppSession#18(Option<AppSession{id: &str, name: &str, live: bool, keep_seconds: Option<u32>}>)
+  Viewers#19(ViewerRoom{viewers: [RoomViewer{id: u64, name: &str, control: bool, you: bool, recording: bool}], asking: [ViewerAsk{id: u64, name: &str, control: bool}], waiting: bool})
+  Lock#20(PcLock{locked: bool, shown: bool, types: bool, waits: bool, unknown_character: bool})
+  Players#21(Players{playing: [u64], asking: [u64], you: bool, waiting: bool, allowed: bool})
+  Microphone#22(bool)
+  Routes#23([HostRoute{address: &str, vpn: bool}])
+  NetworkTest#24{sent: u32, size: u32}
+
+InputEvent
+  Key#0{code: u16, down: bool}
+  MouseMove#1{dx: i32, dy: i32}
+  MouseAbs#2{x: u16, y: u16}
+  MouseButton#3{button: Right#1, down: bool}
+  Scroll#4{dx: i32, dy: i32}
+  Touch#5{id: u8, phase: Move#1, x: u16, y: u16}
+  Gamepad#6(GamepadState{id: u8, buttons: u32, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8})
+  GamepadDisconnected#7{id: u8}
+  Scoped#8{epoch: u64, body: [u8]}
+  PadState#9{kind: DualSense#1, state: GamepadState{id: u8, buttons: u32, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8}}
+  PadMotion#10(PadMotion{id: u8, timestamp_us: u32, gyro: (f32, f32, f32), accel: (f32, f32, f32)})
+  PadTouchpad#11{id: u8, fingers: (Option<(u16, u16)>, Option<(u16, u16)>)}
+  PadBattery#12{id: u8, percent: u8, charging: bool}
+  Text#13(&str)
+  Pen#14(PenState{x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, near: bool, touching: bool, eraser: bool, button: bool, button2: bool})
+
+Codec
+  H264#0
+  Hevc#1
+  Av1#2
+  Auto#3
+  H264444#4
+
+ColorSpace
+  Sdr709#0
+  Hdr10#1
+  Sdr601Full#2
+  Sdr70910#3
+
+DisplayTarget
+  Display#0(&str)
+  All#1
+  Match#2(DisplayLayout{monitors: [VirtualMonitor{x: i32, y: i32, pixel_width: u32, pixel_height: u32, scale_120: u16}]})
+
+WakeRelayReply
+  Sent#0
+  NoMatchingLan#1
+  Denied#2
+  RateLimited#3
+  Failed#4
+
+MouseButton
+  Left#0
+  Right#1
+  Middle#2
+  Back#3
+  Forward#4
+
+PadKind
+  Xbox#0
+  DualSense#1
+  DualSenseEdge#2
+
+TouchPhase
+  Down#0
+  Move#1
+  Up#2
+
+ChatAction
+  Since#0(u64)
+  Post#1(&str)
+
+ChatAuthor
+  Host#0
+  Viewer#1
+
+ChatReply
+  Page#0([ChatMessage{id: u64, author: Viewer#1, text: &str}])
+  Posted#1(u64)
+  Denied#2
+  InvalidText#3
+  RateLimited#4
+  Closed#5
+
+ClipboardAction
+  Read#0
+  Write#1(&str)
+  ReadRich#2{known: Option<(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)>}
+  WriteRich#3(Png#1([u8]))
+
+ClipboardReply
+  Text#0(Option<&str>)
+  Written#1
+  Denied#2
+  InvalidText#3
+  Unavailable#4
+  Content#5(Option<Png#1([u8])>)
+  InvalidContent#6
+  Unchanged#7
+
+ClipboardContent
+  Text#0(&str)
+  Png#1([u8])
+  Html#2{html: &str, plain_text: Option<&str>}
+
+cursor::Datagram
+  Cursor#0(Position{epoch: u64, serial: u32, shape_id: u32, x: i32, y: i32, source_width: u32, source_height: u32, visible: bool})
+  GamepadRumble#1(GamepadRumble{epoch: u64, serial: u32, id: u8, low: u16, high: u16, duration_ms: u16})
+  GamepadLight#2(GamepadLight{epoch: u64, serial: u32, id: u8, rgb: (u8, u8, u8), player: u8})
+
+video_caps::VideoProfile
+  H264ConstrainedBaseline#0
+  H264Main#1
+  H264High#2
+  HevcMain#3
+  HevcMain10#4
+  Av1Main8#5
+  Av1Main10#6
+
+transfer::Contents
+  File#0{size: u64}
+  Folder#1([Entry{path: [&str], kind: File#1{size: u64}}])
+
+transfer::EntryKind
+  Directory#0
+  File#1{size: u64}
+
+transfer::Direction
+  ToHost#0
+  ToViewer#1
+
+transfer::Action
+  Offered#0
+  Offer#1(Manifest{name: &str, contents: Folder#1([Entry{path: [&str], kind: File#1{size: u64}}])})
+  Status#2{direction: ToViewer#1, id: u64}
+  Push#3{id: u64, index: u16, offset: u64, bytes: [u8]}
+  Pull#4{id: u64, index: u16, offset: u64, limit: u32}
+  Finish#5{direction: ToViewer#1, id: u64}
+  Cancel#6{direction: ToViewer#1, id: u64}
+  ClaimDrag#7
+
+transfer::Failure
+  Denied#0
+  NotFound#1
+  Busy#2
+  InvalidManifest#3
+  TooLarge#4
+  NotReady#5
+  InvalidChunk#6
+  SourceChanged#7
+  DestinationExists#8
+  Io#9
+  Cancelled#10
+
+transfer::Phase
+  Pending#0
+  Ready#1
+  Complete#2
+  Failed#3(NotFound#1)
+
+transfer::Reply
+  Offered#0(Option<Offer{id: u64, manifest: Manifest{name: &str, contents: Folder#1([Entry{path: [&str], kind: File#1{size: u64}}])}}>)
+  Accepted#1(u64)
+  Progress#2{phase: Ready#1, done: u64}
+  Chunk#3([u8])
+  Failed#4(NotFound#1)
+
+Feedback
+  Feedback{last_frame: u32, idr_requests: u32, frames_lost: u32, frames_recovered: u32, decode_us_avg: u32, present_us_avg: u32, rtt_us: u32}
+
+ChatRequest
+  ChatRequest{epoch: u64, action: Post#1(&str)}
+
+ClipboardRequest
+  ClipboardRequest{epoch: u64, action: Write#1(&str)}
+
+cursor::Bitmap
+  Bitmap{epoch: u64, id: u32, width: u32, height: u32, hotspot_x: i32, hotspot_y: i32, rgba: [u8]}
+
+transfer::Request
+  Request{epoch: u64, action: Offer#1(Manifest{name: &str, contents: Folder#1([Entry{path: [&str], kind: File#1{size: u64}}])})}
+
+transfer::Manifest
+  Manifest{name: &str, contents: Folder#1([Entry{path: [&str], kind: File#1{size: u64}}])}
