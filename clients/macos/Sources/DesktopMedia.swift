@@ -175,6 +175,44 @@ final class DesktopMedia: @unchecked Sendable {
     }
 }
 
+/// How much sound waits before it plays, in 5 ms packets, so that packets arriving unevenly leave no
+/// gaps. It grows when the sound ran dry and shrinks again after a while without that.
+struct AudioCushion {
+    enum Step: Equatable { case hold, play, drop }
+    static let smallest = 6, largest = 16
+    private(set) var target = smallest
+    private var held = 0, queued = 0
+    private var waiting = true
+    private var ranDry = -Double.infinity, arrived = -Double.infinity, settled = -Double.infinity
+
+    /// Whether packets held so far belong to a sound that ended.
+    func stale(at now: Double) -> Bool { waiting && held > 0 && now - arrived > 0.3 }
+
+    /// A packet came: `play` is it and all held ones.
+    mutating func packet(at now: Double, quiet: Bool) -> Step {
+        if stale(at: now) { held = 0 }
+        arrived = now
+        if waiting {
+            // A PC that plays nothing sends nothing; only a short gap is the network's.
+            if held == 0, now - ranDry < 0.3 { (target, settled) = (min(Self.largest, target + 2), now) }
+            held += 1
+            guard held >= target else { return .hold }
+            (queued, held, waiting) = (held, 0, false)
+            return .play
+        }
+        if target > Self.smallest, now - settled > 30 { (target, settled) = (target - 1, now) }
+        // Late sound is cut where nobody hears it, or when there is far too much.
+        if queued >= target + 12 || (quiet && queued > target + 4) { return .drop }
+        queued += 1
+        return .play
+    }
+
+    mutating func played(at now: Double) {
+        queued = max(0, queued - 1)
+        if queued == 0 { (waiting, ranDry) = (true, now) }
+    }
+}
+
 /// The host's sound, decoded by the core and played in the stream's layout; macOS mixes it to
 /// the Mac's speakers.
 private final class DesktopAudio: @unchecked Sendable {
@@ -184,8 +222,11 @@ private final class DesktopAudio: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.streetlight.audio")
     private let lock = NSLock()
     private var processed = 0
-    // Include both decode jobs and submitted playback buffers in the limit (≈50 ms).
-    private var inFlight = 0
+    // Packets waiting for the decoder; more than this means it is stuck.
+    private var waiting = 0
+    // On `queue`
+    private var cushion = AudioCushion()
+    private var held: [AVAudioPCMBuffer] = []
 
     init?(channels: Int, muted: Bool) {
         guard let decoder = SpeakerLayout.Decoder(channels: channels) else { return nil }
@@ -206,8 +247,8 @@ private final class DesktopAudio: @unchecked Sendable {
 
     func push(_ bytes: UnsafeBufferPointer<UInt8>) {
         let accepted = lock.withLock {
-            guard inFlight < 10 else { return false }
-            inFlight += 1
+            guard waiting < 64 else { return false }
+            waiting += 1
             return true
         }
         guard accepted else { return }
@@ -215,11 +256,41 @@ private final class DesktopAudio: @unchecked Sendable {
         queue.async { [weak self] in self?.decode(data) }
     }
 
-    private func releaseSlot() { lock.withLock { inFlight -= 1 } }
+    private static var now: Double { ProcessInfo.processInfo.systemUptime }
 
     private func decode(_ bytes: Data) {
-        guard let out = decoder.decode(bytes) else { releaseSlot(); return }
-        lock.withLock { processed += 1 }
-        node.scheduleBuffer(out, completionCallbackType: .dataPlayedBack) { [weak self] _ in self?.releaseSlot() }
+        // Dropped packets are decoded too, or the next one would click.
+        let decoded = decoder.decode(bytes)
+        lock.withLock { waiting -= 1; if decoded != nil { processed += 1 } }
+        guard let out = decoded else { return }
+        let now = Self.now
+        if cushion.stale(at: now) { held.removeAll() }
+        switch cushion.packet(at: now, quiet: Self.isQuiet(out)) {
+        case .drop: return
+        case .hold: held.append(out)
+        case .play:
+            if let first = held.first { Self.fadeIn(first) }
+            for buffer in held + [out] {
+                node.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
+                    self?.queue.async { self?.cushion.played(at: Self.now) }
+                }
+            }
+            held.removeAll()
+        }
+    }
+
+    private static func isQuiet(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let planes = buffer.floatChannelData else { return true }
+        return (0..<Int(buffer.format.channelCount)).allSatisfy { channel in
+            (0..<Int(buffer.frameLength)).allSatisfy { abs(planes[channel][$0]) < 0.003 }
+        }
+    }
+
+    private static func fadeIn(_ buffer: AVAudioPCMBuffer) {
+        guard let planes = buffer.floatChannelData else { return }
+        let frames = Int(buffer.frameLength)
+        for channel in 0..<Int(buffer.format.channelCount) {
+            for frame in 0..<frames { planes[channel][frame] *= Float(frame) / Float(frames) }
+        }
     }
 }

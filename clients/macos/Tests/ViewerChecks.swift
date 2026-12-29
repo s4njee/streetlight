@@ -651,6 +651,29 @@ struct ViewerChecks {
             precondition(frames == 240 && pcm[..<(240 * channels)].allSatisfy { abs($0) < 0.01 }, "a lost packet: 5 ms of quiet")
             sl_audio_decoder_free(decoder)
         }
+        // 5 ms packets that come unevenly play without a gap once the cushion fits them.
+        var cushion = AudioCushion()
+        precondition((0..<5).allSatisfy { cushion.packet(at: Double($0) * 0.005, quiet: false) == .hold })
+        precondition(cushion.packet(at: 0.025, quiet: false) == .play)
+        (0..<6).forEach { _ in cushion.played(at: 0.06) }
+        precondition(cushion.packet(at: 0.08, quiet: false) == .hold && cushion.target == 8, "a short gap asks for more")
+        precondition(cushion.packet(at: 5, quiet: false) == .hold && cushion.target == 8, "silence on the PC doesn't")
+        precondition((0..<7).map { cushion.packet(at: 5 + Double($0) * 0.005, quiet: false) }.last == .play)
+        precondition((0..<5).allSatisfy { _ in cushion.packet(at: 5.04, quiet: true) == .play })
+        precondition(cushion.packet(at: 5.04, quiet: true) == .drop && cushion.packet(at: 5.04, quiet: false) == .play)
+        // Bursts 40 ms apart, as over a mesh, for 20 s: gaps only while the cushion learns.
+        var uneven = AudioCushion(), playing = 0, dry: [Double] = []
+        for tick in 0..<4000 {
+            let now = Double(tick) * 0.005
+            if tick % 8 == 0 { for _ in 0..<8 {
+                switch uneven.packet(at: now, quiet: false) {
+                case .play: playing = playing == 0 ? uneven.target : playing + 1
+                default: break
+                }
+            } }
+            if playing > 0 { playing -= 1; uneven.played(at: now); if playing == 0 { dry.append(now) } }
+        }
+        precondition(dry.allSatisfy { $0 < 1 }, "sound still ran dry at \(dry)")
         print("Speaker checks passed: stereo, 5.1 and 7.1 asked for, laid out and decoded.")
     }
 
