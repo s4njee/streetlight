@@ -11,7 +11,9 @@ enum SpeakerLayout {
         #if os(iOS)
         let speakers = AVAudioSession.sharedInstance().maximumOutputNumberOfChannels
         #else
-        let speakers = Int(AVAudioEngine().outputNode.outputFormat(forBus: 0).channelCount)
+        // The node does not keep its engine alive.
+        let engine = AVAudioEngine()
+        let speakers = withExtendedLifetime(engine) { Int(engine.outputNode.outputFormat(forBus: 0).channelCount) }
         #endif
         return Int(sl_audio_channels_for_speakers(UInt32(max(0, speakers))))
     }
