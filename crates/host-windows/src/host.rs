@@ -106,7 +106,7 @@ fn serve() -> Result<()> {
             reported = Instant::now();
             let status = service.status();
             if let (Some(format), Some(feedback)) = (&status.format, &status.feedback) {
-                tracing::info!("{:?} {}x{} at {}, {} kbit/s, viewer: {feedback:?}", format.codec, format.width, format.height, format.fps, status.bitrate_kbps.unwrap_or(0));
+                tracing::info!("{:?} {}x{} at {}, {} kbit/s, viewer: {feedback:?}, {:?}", format.codec, format.width, format.height, format.fps, status.bitrate_kbps.unwrap_or(0), crate::input::counts());
             }
         }
     }

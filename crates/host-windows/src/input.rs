@@ -1,5 +1,6 @@
 //! Keyboard and mouse through SendInput. From xv's Windows host.
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use streetlight_proto::control::{InputEvent, MouseButton};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -11,11 +12,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::held::Held;
 use streetlight_proto::control::DisplayInfo;
 
+/// How many key presses, clicks and refusals by Windows there were, for the log. Never which keys.
+#[derive(Debug)]
+pub struct Counts { pub keys: u32, pub clicks: u32, pub refused: u32 }
+
+static KEYS: AtomicU32 = AtomicU32::new(0);
+static CLICKS: AtomicU32 = AtomicU32::new(0);
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+
+pub fn counts() -> Counts {
+    let read = |count: &AtomicU32| count.load(Ordering::Relaxed);
+    Counts { keys: read(&KEYS), clicks: read(&CLICKS), refused: read(&REFUSED) }
+}
+
 /// Returns true when Windows rejected an attempted input injection.
 pub(super) fn deliver(held: &mut Held, region: &DisplayInfo, event: InputEvent) -> bool {
+    match event {
+        InputEvent::Key { down: true, .. } => { KEYS.fetch_add(1, Ordering::Relaxed); }
+        InputEvent::MouseButton { down: true, .. } => { CLICKS.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
     match send(&event, Some(region)) {
         Some(true) => held.record(&event),
-        Some(false) => return true,
+        Some(false) => { REFUSED.fetch_add(1, Ordering::Relaxed); return true }
         None => {}
     }
     false
