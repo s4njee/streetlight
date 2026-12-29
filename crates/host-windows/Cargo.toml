@@ -1,0 +1,36 @@
+[package]
+name = "streetlight-host-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Everywhere but on Windows this builds to a program that says so, so that `--workspace` works.
+[target.'cfg(windows)'.dependencies]
+streetlight-host-core = { path = "../host-core", features = ["desktop"] }
+streetlight-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json = "1"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec"] }
+steamlocate = "2.1.1"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Power",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
